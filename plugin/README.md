@@ -30,3 +30,7 @@ Native `billion-context` (Bili) context compression for authorized Cindy compani
 - Requires **Cindy 0.1.161** or later.
 - Each plugin package bundles one verified Bili component for initial setup and recovery. Plugin updates preserve your active local Bili component and its state.
 - Use the plugin settings page to view the active version, check for upstream stable releases, and manage local versions (restore a retained version or delete unused components; the active version is protected).
+
+## Feedback
+
+Report bugs or suggest improvements in the [cindy-bilictx issue tracker](https://github.com/RuisongZhou/cindy-bilictx/issues).
