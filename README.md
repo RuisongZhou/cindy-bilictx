@@ -1,65 +1,131 @@
 # Billion Candy
 
-Cindy 伙伴主对话的 Bili 原生上下文插件。采用逐伙伴授权，保留聊天原文和原生历史，不增加摘要模型调用。普通任务、伙伴独立任务和 ACP 不参与。
+面向 [Cindy](https://github.com/makecindy/cindy) 伙伴主对话和单独启用的任务的原生 [`billion-context`](https://github.com/ranxianglei/billion-context)（Bili）上下文压缩插件。
 
-## 运行范围
+Billion Candy 直接复用上游 `billion-context` 原生 `compress` 流程与本地配置，由当前对话模型自主生成摘要并折叠较早上下文。授权通过 Cindy 的「主对话插件」或「任务插件」完成。完整聊天原文保留，无需额外的摘要模型，模型凭据也不会交给插件。
 
-Pi / Anthropic 的原生 compress 已验证；Claude Code、Codex 的 Bili 接收已验证。Responses 或缺少已注册工具绑定时原样放行，不把“收到消息”当作“压缩成功”。完整行为见 plugin/README.zh-CN.md。
+## 核心特性
 
-## 开发
+- **原生 Bili 压缩流程**：直接复用锁定的上游 `billion-context` 引擎与原生 `compress` 工具机制，不引入额外的摘要模型调用或第二套模型配置。
+- **按伙伴或任务授权**：主对话在「主对话插件」中授权，独立任务在各自的「任务插件」中手动启用。
+- **完整保留原文**：压缩仅作用于发往模型的上下文视图，Cindy 聊天记录与 Bili 本地状态均完整保留原文。
+- **安全隔离与自动降级**：本地状态按账号、伙伴、会话、协议与历史一致性隔离；取消授权、历史修订、超时、内容过大或异常时均自动原样放行。
+- **独立组件与版本回退**：内置经校验的 Bili 引擎组件，支持校验完整性、故障自动回退，并可在插件设置页检查上游更新及管理本地保留版本。
 
-要求 Node.js 22.13+、npm、Git。仓库不依赖 Cindy 源码或独立的 Cindy 开发环境。
+## 支持范围
+
+| 通道 / 场景 | 当前状态 | 说明 |
+| --- | --- | --- |
+| Pi / Anthropic Messages | 已支持原生压缩 | 模型调用 `compress` 暂存摘要，在下一次仍获授权且历史未变更的请求中生效 |
+| Claude Code / Codex | 已验证原生接收 | 使用 Anthropic 协议且具备 Cindy 工具网关时可准备折叠；Responses 协议或缺少工具绑定时原样放行 |
+| ACP、SSH、设备托管、Claude 直连订阅 | 不介入 | 不支持正文接入，请求原样放行 |
+| 普通任务、伙伴独立任务 | 逐任务启用 | 只作用于在「任务插件」中选中 Billion Candy 的任务 |
+
+> 当前仅绑定原生 `compress` 工具，未接入 `decompress`、`search_context` 与 `acp_status`。详细插件说明见 [plugin/README.zh-CN.md](plugin/README.zh-CN.md) 与 [plugin/README.md](plugin/README.md)。
+
+## 环境要求
+
+- **运行环境**：Cindy `0.1.161` 及以上
+- **本地开发与构建**：Node.js `22.13+`、npm、Git（不依赖 Cindy 宿主源码）
+
+## 安装与使用
+
+1. **安装插件**：在 Cindy 中导入构建好的 `.cindy` 安装包并启用 **Billion Candy**。
+2. **选择生效范围**：伙伴主对话在该伙伴的 **主对话插件** 中授权。独立任务打开任务菜单的 **任务插件**，在「模型请求控制」中选择 **Billion Candy**，失败处理选择「照常运行」。
+3. **调整压缩配置（可选）**：编辑原生 Bili 配置文件 `~/.config/billion-context/billion-context.json`（支持 `XDG_CONFIG_HOME` 与 JSONC）中的 `compress` 段。
+   - 未创建配置文件时自动使用上游默认值。
+   - 仅读取 `compress` 段，不读取或转发 `providers`、凭据、远程存储或 `externalSummary`。
+   - 修改配置后将在后台 worker 空闲重启时生效。
+4. **管理组件版本**：在 Cindy 插件设置页可查看当前 Bili 引擎版本、检查上游稳定版更新，以及恢复历史保留版本或删除未使用的旧组件（当前使用版本受保护）。
+
+> 如本机另行安装了独立 Bili CLI，`bili update` 仅作用于独立 CLI，不会替换本插件内置的 Bili 组件；使用本插件无需单独安装 Bili CLI。
+
+## 本地开发
+
+### 快速开始
 
 ```sh
-git submodule update --init
+git clone --recurse-submodules https://github.com/RuisongZhou/billion-candy.git
+cd billion-candy
 npm ci --ignore-scripts
 npm run build
 npm test
 ```
 
-- plugin/：插件清单、电子脑、配置页和中英文说明。
-- src/native/：真实上游引擎适配、独立组件管理与私有 Node worker。
-- scripts/：构建及先验证再变更的上游更新器。
-- test/：六个集成测试，覆盖原生折叠、隔离旁路、真实版本切换、重启恢复、完整性检查、故障回滚及配置页动作。组件测试使用固定的官方 v0.1.216 与 v0.1.218；缺少历史标签时先执行 `git -C upstream/billion-context fetch --no-tags origin tag v0.1.216 tag v0.1.218`。
-- upstream/billion-context/：唯一上游源码子模块；版本由 upstream.lock.json 固定。
-
-构建只生成 plugin/node/、上游版本信息及许可证。安装包输出保留在 dist/，这些生成文件不入 Git。测试仅使用合成数据，在系统临时目录创建自清理夹具，不留下请求日志或测试数据库。
-
-## 升级
-
-安装包只包含一个经过验证的 Bili 组件，供首次启动和恢复使用。更新 Billion Candy 时继续读取已选的本地 Bili 组件及其状态。配置页可检查更新和管理本地版本。列表标明当前使用的组件和含有回退状态的版本。可以恢复保留的版本，也可以逐个删除旧组件。删除只移除对应组件文件和恢复入口，保留折叠状态文件。
-
-如果另外安装了独立 Bili CLI，可在终端运行 `bili update`，再重启其 Bili 进程。它不会升级本插件内置引擎；使用本插件无需单独安装 CLI。
-
-维护者更新上游：
+如果已克隆仓库但尚未拉取子模块：
 
 ```sh
-npm run upstream:check
-npm run upstream:update
+git submodule update --init
 ```
 
-更新器拒绝预发布版本；构建与测试失败就回滚锁定版本，成功后才更新 gitlink、锁文件和插件版本，不提交或推送。
+组件切换与回退测试使用固定的官方上游标签 `v0.1.216` 与 `v0.1.218`。若本地子模块缺少这两个历史标签，先执行：
 
-## 独立组件适配层
+```sh
+git -C upstream/billion-context fetch --no-tags origin tag v0.1.216 tag v0.1.218
+```
+
+### 常用命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `npm run build` | 校验 `upstream.lock.json` 与子模块提交，构建 `plugin/node/` 与内置 Bili 组件 |
+| `npm test` | 执行构建并运行 `test/` 下的全部 6 项集成测试 |
+| `npm run component:build` | 从干净且处于发行标签的上游源码构建独立的 Bili 组件目录并输出清单 SHA-256 |
+| `npm run upstream:check` | 检查上游 `billion-context` 最新稳定版本（只读，不改动文件） |
+| `npm run upstream:update` | 验证并更新上游锁定版本；若构建或测试失败则自动回滚 |
+
+测试仅使用合成数据并在系统临时目录创建自清理夹具，不产生持久日志或测试数据库。构建产物（`plugin/node/`、`plugin/upstream.json`、`plugin/*.cindy`、`dist/`）均由 `.gitignore` 忽略，不提交至 Git。
+
+## 项目结构
+
+```text
+billion-candy/
+├── plugin/                  # Cindy 插件源码（清单、电子脑、设置页、多语言与说明）
+│   ├── ghost.json           # 插件身份卡与能力声明（schemaVersion 3）
+│   ├── main.js              # 插件逻辑入口（Hook 调度、MCP 工具桥接与维护通道）
+│   ├── settings.{html,css,js} # 插件设置页（引擎状态、更新检查与本地版本管理）
+│   ├── locales/             # 清单与工具文案本地化（en / zh-CN）
+│   └── README*.md           # 插件详情页中英文介绍
+├── src/native/              # 原生上游引擎适配、独立组件管理与私有 stdio worker
+├── scripts/                 # 构建脚本、独立组件打包与上游更新器
+├── test/                    # 原生折叠、隔离边界、版本切换、恢复与更新集成测试
+├── upstream/billion-context/# 唯一上游源码子模块
+├── upstream.lock.json       # 上游版本与精确 commit 锁定文件
+└── .github/workflows/       # 每日自动检查上游发行版并发起 PR 的工作流
+```
+
+## 上游跟踪与独立组件机制
+
+### 上游版本更新
+
+- 上游源码由 Git 子模块与 `upstream.lock.json` 精确锁定，仅跟踪官方稳定发行版（拒绝 draft 与预发布版本）。
+- `npm run upstream:update` 会先拉取目标发行标签并执行完整构建与测试；验证失败自动恢复原版本，验证通过后更新子模块指针、`upstream.lock.json` 与 `plugin/ghost.json` 版本号，并暂存改动但不自动提交或推送。
+- 仓库配置了 `.github/workflows/upstream-check.yml`，每日定时检查上游新版本，验证通过后自动发起 Pull Request 供人工评审。
+
+### 独立组件适配层
+
+每个插件包内置一个经验证的 Bili 组件，用于首次初始化与故障恢复；插件自身更新时会保留用户当前本地使用的组件版本及其状态。
+
+独立构建组件包（供测试或离线验证）：
 
 ```sh
 npm run component:build
-# 或从另一个干净且处于准确发行标签的上游源码目录构建：
+# 或指定处于精确发行标签的上游源码目录与输出路径：
 npm run component:build -- --upstream /path/to/billion-context --out /path/to/component
 ```
 
-输出目录包含 engine.cjs、package.json、许可证和 component.json；命令返回清单的 SHA-256。组件由本项目用未改动的官方源码和兼容适配器构建，并非官方 CLI/npm 包的新名称；本机独立 CLI 的 `bili update` 不会替换它。
+组件切换与容错约定：
 
-私有 Node 适配接口在 `runtime/open` 后提供 `component/status`、`component/activate`（directory、manifestSha256）及 `component/rollback`。这些方法没有注册为模型工具。配置页只请求当前版本和回退，不接受目录、下载地址或代码。
+- **预检与隔离激活**：激活前校验稳定版本、官方来源字段、Node 最低版本、接口与状态格式以及清单与全量文件 SHA-256，并在隔离 Worker 中运行真实原生 `compress` 合成探针；通过后刷新旧引擎、复制检查点到新代际，新 Worker 就绪后原子提交切换。
+- **自动与手动回退**：启动或运行失败、切换中断或选择文件损坏时自动回退至上一可用组件或随包内置组件，出错当轮原样放行原请求；手动回退与清理旧组件时，当前运行版本受保护，且删除组件仅移除组件包与恢复入口，不删除历史状态目录。
+- **权限边界**：私有适配接口（`component/status`、`component/versions`、`component/activate`、`component/rollback`、`component/remove`）仅在 `runtime/open` 后供内部使用，不注册为模型工具；设置页仅发起状态查询、版本恢复与删除，不接收外部路径、下载地址或代码。
 
-激活先校验稳定版本、官方源身份字段、Node 最低版本、组件 API/状态格式、清单及全部文件摘要，再在独立 Worker 中运行真实原生 compress 合成检查。检查通过后刷新旧引擎，将其状态复制到新代际，在新 Worker 启动成功后原子提交选择。旧组件、旧检查点和原始聊天保持可恢复；不复制供应商凭据。组件切换使旧版浏览器待提交压缩失效，下一请求重新核对宿主授权。
+## 数据与安全边界
 
-启动或运行失败回到上一组件及它切换前的状态；出错的当轮不重放 compress，而是交回原请求。旧检查点不合并新版写入，回退后可能重新生成近期折叠；Cindy 聊天原文始终保留。切换中断恢复旧选择，选择文件损坏退回随附组件，损坏组件可用同摘要的正确制品重新激活。SHA-256 提供一致性校验，不替代发布来源认证。账号之间不共享组件选择、状态或回滚目录。
+- **本地数据目录**：`~/.local/share/billion-candy/`，折叠状态按账号、主对话或任务会话、协议与历史指纹隔离。账号间不共享组件选择、状态或回滚目录。
+- **无凭据暴露**：不复制或转发任何模型供应商凭据；设置页维护请求与状态查询不向 Bili 提交聊天正文。
+- **失败即放行**：任一环节超时、撤权、校验失败或组件不可用时均原样返回请求，确保对话不中断。
 
-检查更新读取官方稳定版。上游发布新版本后，现有维护流程获取源码并验证适配器，生成包含新版组件的插件包，供新安装使用。现有安装继续使用本地组件，独立在线升级尚未接入。维护期间新模型请求原样放行，设置页的状态请求不向 Bili 提交聊天正文。
+## 上游与许可
 
-## 数据与权限
-
-原生 compress 配置读取 ~/.config/billion-context/billion-context.json（支持 XDG_CONFIG_HOME 与 JSONC），不复制 providers、凭据、远程存储或 externalSummary。账号隔离键、伙伴、canonical 会话、协议和已校验历史谱系隔离本地状态；撤权或故障时原样放行。
-
-当前最低宿主：Cindy 0.1.161。插件自身只依赖锁定的上游与打包工具；运行时不下载依赖。
+本插件基于开源项目 [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 构建，未修改上游源码逻辑。执行 `npm run build` 或 `npm run component:build` 时会自动将上游 `billion-context` 与 `acp-kernel` 的许可证文件打包至组件目录的 `licenses/` 中。

@@ -72,14 +72,18 @@ async function dispatch(method,params){
   }
   if(method!=='bridge/prepare')throw Error('Unknown method');
   const upload=uploads.get(params.id);uploads.delete(params.id);if(!upload)throw Error('Missing upload');
-  const {sessionId,botId,wireName,request,pending}=JSON.parse(upload.text);
-  if(typeof sessionId!=='string'||!sessionId||typeof botId!=='string'||!botId)throw Error('Missing canonical binding');
+  const {sessionId,target,wireName,request,pending}=JSON.parse(upload.text);
+  if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
+    (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
   const receipt=await api.receive({request});
   // Only the already-verified Anthropic native tool binding transforms. Other
   // dialects really enter Bili's decoder but stay byte-for-byte unchanged.
   if(receipt.format!=='anthropic'||!wireName)return {receipt,state:'received',blocks:0};
   if(request.previous_response_id||request.conversation)throw Error('Incremental request');
-  const scope=hash(JSON.stringify([owner,botId,sessionId,receipt.format]));
+  // Keep the existing canonical keys and store individually enabled tasks separately.
+  const scope=hash(JSON.stringify(target.kind==='bot'
+    ? [owner,target.id,sessionId,receipt.format]
+    : {owner,kind:'task',sessionId,format:receipt.format}));
   const file=path.join(manager.dataRoot,'anchors',scope+'.json');
   const prints=fingerprints(request.messages),prior=read(file);
   const same=prior?.fingerprints?.every((value,i)=>value===prints[i]);
@@ -95,8 +99,8 @@ async function dispatch(method,params){
   const view=await api.prepare({sessionId:binding,request:body});
   view.request.tools=request.tools;
   rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway);
-  const target='{ghost_id:"billion-candy",namespace:"local",tool:"compress",args:{content:...}}';
-  const args=pi?'{server:"cindy",tool:"ghost_call",args:'+target+'}':gateway?target:'{args:{content:...}}';
+  const toolTarget='{ghost_id:"billion-candy",namespace:"local",tool:"compress",args:{content:...}}';
+  const args=pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
   const note=(pi?'First inspect cindy/ghost_call using cindy_mcp_list_tools with {server:"cindy",tool:"ghost_call"}. ':'')+
     'Cindy transport: use the already registered tool '+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');

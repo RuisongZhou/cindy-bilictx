@@ -1,25 +1,32 @@
-# Billion Candy 0.1.12
+# Billion Candy
 
-沿用 Cindy 逐伙伴「主对话插件」授权，默认不处理普通任务，保留聊天与原生历史。不另外调用摘要模型，不转交 Cindy 的模型凭据。
+将上游 `billion-context`（Bili）原生上下文压缩能力接入 Cindy 伙伴主对话和单独启用的任务。由当前对话模型撰写摘要并折叠较早上下文，Cindy 聊天原文保留。
 
-## 当前支持
+## 快速开始
 
-- Pi / Anthropic Messages：真实 billion-context 原生 compress；模型撰写摘要，下一次仍获授权且原文未变的请求提交。原生工具返回 pending 时不代表已经折叠。
-- Claude Code、Codex：已验证 Bili 原生接收。Anthropic 且已声明 Cindy 工具网关时可准备折叠；Responses 及没有工具绑定的路线只接收、原样放行，不宣称完整压缩已适配。
-- ACP、SSH、设备托管、Claude 直连订阅：不支持正文接入。伙伴独立任务不参与。
+1. 安装并启用 **Billion Candy**。
+2. 伙伴主对话在该伙伴的 **主对话插件** 中授权。独立任务打开任务菜单的 **任务插件**，在「模型请求控制」中选择 **Billion Candy**，失败处理选择「照常运行」。
+3. 如需调整触发阈值或保留轮数，编辑原生 Bili 配置文件 `~/.config/billion-context/billion-context.json`（支持 `XDG_CONFIG_HOME`）中的 `compress` 段；未配置时自动采用上游默认值，修改后将在后台进程空闲重启时生效。
 
-## 配置与隐私
+## 支持范围
 
-授权在 Cindy 每位伙伴的原生能力界面完成，插件不另造授权。此包不更改既有伙伴授权。
+| 通道 / 场景 | 当前状态 | 说明 |
+| --- | --- | --- |
+| Pi / Anthropic Messages | 已支持原生压缩 | 模型调用 `compress` 提交摘要，在下一次仍获授权且历史未变更的请求中生效 |
+| Claude Code / Codex | 已验证原生接收 | 使用 Anthropic 协议且具备 Cindy 工具网关时可准备折叠；Responses 协议或缺少工具绑定时原样放行 |
+| ACP、SSH、设备托管、Claude 直连订阅 | 不介入 | 不支持正文接入，请求原样放行 |
+| 普通任务、伙伴独立任务 | 逐任务启用 | 只作用于在「任务插件」中选中 Billion Candy 的任务 |
 
-读取原生 Bili 配置 ~/.config/billion-context/billion-context.json 的 compress 段；XDG_CONFIG_HOME 生效。未设置时使用上游默认值。更改后在 worker 空闲重启时加载。不复制 providers、凭据、远程存储或 externalSummary；摘要由当前对话模型生成。插件页没有第二套模型或摘要参数。
+> 当前仅提供原生 `compress` 压缩绑定，暂未接入 `decompress`、`search_context` 与 `acp_status`。如需查阅完整原文，可直接在 Cindy 聊天记录中查看。
 
-状态保存在 ~/.local/share/billion-candy/ 下，由账号隔离 KV 的随机键、伙伴、canonical 会话、协议及已验证历史谱系隔离。历史指纹与代际元数据原子写入；历史修订或校验失败重新准备，不复用旧摘要。未伪称拥有宿主未公开的原生 generation id。
+## 配置与数据安全
 
-撤权后不再派发或应用折叠；错误、超过处理时限、外置/过大正文均原样放行。MCP 工具只暂存建议，不能凭一次工具调用读取或执行已撤权正文。压缩后原文仍保存在 Cindy 原生聊天历史及 Bili 的本地状态。
+- **复用原生配置，无第二套模型设置**：仅读取原生 Bili 配置文件中的 `compress` 段，不读取或转发 `providers`、模型凭据、远程存储及 `externalSummary` 配置；摘要由当前对话模型直接生成。
+- **保留原始历史**：压缩仅作用于发送给模型的上下文视图，完整对话原文始终保留在 Cindy 聊天记录与 Bili 本地状态中。
+- **隔离存储与安全降级**：运行状态保存在 `~/.local/share/billion-candy/`，按账号、主对话或任务会话、协议与历史一致性隔离。取消授权后模型请求恢复原样，关闭后的任务可继续发送。
 
-只提供原生 compress 绑定；decompress、search_context、acp_status 未接入。需要原文时查看原生聊天记录，不能假设模型具备这些工具。
+## 运行环境与组件版本
 
-## 依赖
-
-需要 Cindy 0.1.161 或更高版本。每个插件包只含一个已验证的 Bili 组件。插件更新后继续使用当前本地组件及其状态。随附组件用于首次启动和故障恢复。设置页显示当前版本，提供上游版本检查和可用时的回退操作。
+- 需要 **Cindy 0.1.161** 及以上版本。
+- 每个插件包随附一个经过验证的 Bili 组件，用于首次初始化与故障恢复；升级插件时会保留当前本地使用的 Bili 组件及其状态。
+- 可在插件设置页查看当前组件版本、检查上游稳定版更新，并管理本地保留的版本（恢复历史版本或删除未使用的旧组件，当前使用版本受保护）。

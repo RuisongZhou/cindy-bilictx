@@ -48,7 +48,7 @@ function request() {
 
 test('independent components: real 0.1.216 -> 0.1.218 folding, fresh authorization, restart and rollback state',async()=>{
   const f=await fixture(),current=f.current;let worker=startWorker(f.env,{entry:f.entry,timeoutMs:15000});
-  const resolveSession=id=>id==='canonical'?{kind:'bot',id:'synthetic-bot'}:{kind:'task',id};
+  const resolveSession=id=>id==='canonical'?{kind:'bot',id:'synthetic-bot'}:undefined;
   let host=createHost({worker,resolveSession});
   const raw=request(),original=JSON.stringify(raw);
   const emit=async body=>(await host.emit(payloadEvent('canonical',body,{deadlineMs:10000})))[0];
@@ -74,7 +74,7 @@ test('independent components: real 0.1.216 -> 0.1.218 folding, fresh authorizati
     assert.equal(last.outcome,null,'old-version browser pending call must not be executed');
     for(const [name,bytes]of anchors)assert.equal(fs.readFileSync(path.join(ownerRoot,'anchors',name),'utf8'),bytes);
     const calls=host.nodeCalls.length;
-    assert.equal((await host.emit(payloadEvent('ordinary',raw)))[0].action,'allow');assert.equal(host.nodeCalls.length,calls);
+    assert.equal((await host.emit(payloadEvent('unknown',raw)))[0].action,'allow');assert.equal(host.nodeCalls.length,calls);
     await worker.stop();worker=startWorker(f.env,{entry:f.entry});host=createHost({worker,kv:host.kv,resolveSession});
     assert(JSON.stringify((await emit(next)).request).includes('REAL_COMPONENT_HISTORY'));
     assert.equal((await worker.request('component/status',{})).result.version,'0.1.218');

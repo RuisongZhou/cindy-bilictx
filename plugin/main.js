@@ -1,4 +1,4 @@
-// Native Bili adapter. Only freshly authorized canonical main-chat bodies enter.
+// Native Bili adapter for Cindy-authorized main chats and individually selected tasks.
 const channel=new BroadcastChannel('billion-candy');
 const stats={requests:0,received:0,transforms:0,blocks:0,errors:0,state:'waiting'};
 const views=new Map();let config,runtimeGeneration,queue=Promise.resolve();
@@ -33,7 +33,7 @@ async function handle(msg){
     if(msg.tool==='status')return answer(msg,{...stats});
     const view=views.get(msg.args?.session_context?.session_id);
     if(msg.tool!=='compress'||!view||Date.now()-view.created>60000||typeof msg.args?.content!=='string'||msg.args.content.length>128000)
-      return answer(msg,{status:'unavailable',applied:false,message:'No fresh authorized main-chat view. Continue normally.'});
+      return answer(msg,{status:'unavailable',applied:false,message:'No fresh authorized Bili view for this conversation. Continue normally.'});
     view.pending={content:msg.args.content};
     return answer(msg,{status:'pending',applied:false,message:'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.'});
   }
@@ -42,10 +42,11 @@ async function handle(msg){
   stats.requests++;
   try{
     if(msg.data.route?.agentKind&&!['pi','claude-code','codex'].includes(msg.data.route.agentKind))return allow(msg.hookId);
-    // Host provides canonical-only, per-companion grants. No defaultOn and no
-    // ordinary-task selection exist. Recheck the canonical target defensively.
-    const target=await cindy.targets.resolve({session:msg.data.sessionId});
-    if(target?.kind!=='bot')return allow(msg.hookId);
+    // With no defaultOn, Cindy sends payloads only for an explicit task
+    // selection or a companion main-chat grant. Resolve the storage boundary.
+    const sessionId=msg.data.sessionId;
+    const target=await cindy.targets.resolve({session:sessionId});
+    if(!target?.id||(target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))return allow(msg.hookId);
     const request=msg.data.request;
     if(msg.data.retained?.length||JSON.stringify(request).length>950000){stats.state='oversized';return allow(msg.hookId);}
     const cfg=await settings();
@@ -55,10 +56,10 @@ async function handle(msg){
     stats.engineVersion=runtime.component?.version;
     stats.lastRollback=runtime.component?.lastRollback??null;
     const wireName=Array.isArray(request.messages)&&request.max_tokens?binding(request):undefined;
-    const prior=views.get(msg.data.sessionId);
-    const pending=wireName&&prior?.botId===target.id&&Date.now()-prior.created<60000&&identity(request.messages.slice(0,prior.count))===prior.prefix?prior.pending:undefined;
+    const prior=views.get(sessionId);
+    const pending=wireName&&prior?.target.kind===target.kind&&prior.target.id===target.id&&Date.now()-prior.created<60000&&identity(request.messages.slice(0,prior.count))===prior.prefix?prior.pending:undefined;
     if(prior)prior.pending=undefined;
-    const id=crypto.randomUUID(),text=JSON.stringify({sessionId:msg.data.sessionId,botId:target.id,wireName,request,pending});
+    const id=crypto.randomUUID(),text=JSON.stringify({sessionId,target:{kind:target.kind,id:target.id},wireName,request,pending});
     for(let offset=0;offset<text.length;offset+=16000){
       if(Date.now()+40>=msg.deadline)throw Error('Deadline');
       await rpc('bridge/upload',{id,offset,text:text.slice(offset,offset+16000)});
@@ -70,7 +71,7 @@ async function handle(msg){
     stats.ranges=(result.ranges??[]).map(({startRef,endRef,count})=>({startRef,endRef,count}));
     if(!result.request)return allow(msg.hookId);
     if(Date.now()+20>=msg.deadline)throw Error('Deadline');
-    views.set(msg.data.sessionId,{botId:target.id,count:request.messages.length,prefix:identity(request.messages),created:Date.now()});
+    views.set(sessionId,{target:{kind:target.kind,id:target.id},count:request.messages.length,prefix:identity(request.messages),created:Date.now()});
     // This diagnostic contains only the native apply flag/count, no summary text.
     if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=outcome.outcome==='applied';}catch{stats.lastApplied=false;}}
     stats.transforms++;

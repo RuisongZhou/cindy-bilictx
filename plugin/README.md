@@ -1,15 +1,32 @@
-# Billion Candy 0.1.12
+# Billion Candy
 
-Native Bili integration for explicitly authorized companion main chats. Original Cindy history is preserved. No extra summary model, global task grant, provider credential forwarding or automatic upstream update.
+Native `billion-context` (Bili) context compression for authorized Cindy companion main chats and individually enabled tasks. The active conversation model writes summaries to fold earlier context while preserving the original Cindy chat history.
 
-Pi/Anthropic native compress is verified. Claude Code and Codex native receipt is verified; Responses and missing registered tool bindings pass through without folding. ACP, SSH, hosted devices and direct Claude subscription routes have no supported payload entry. Independent companion tasks are excluded.
+## Getting Started
 
-The current model writes the summary. A compress tool call returns pending; only the next freshly authorized unchanged-history request can apply it. Only compress is bound; decompress, search_context and acp_status are unavailable.
+1. Install and enable **Billion Candy**.
+2. For a companion’s main chat, authorize Billion Candy under **Main Chat Plugins**. For an individual task, open its **Task Plugins** menu, choose **Billion Candy** under model request controls, and choose to continue normally on failure.
+3. To customize thresholds or retention behavior, edit the `compress` section in `~/.config/billion-context/billion-context.json` (supports `XDG_CONFIG_HOME`). Upstream defaults apply when absent, and changes take effect after the background worker restarts from idle.
 
-Native settings: ~/.config/billion-context/billion-context.json (XDG_CONFIG_HOME supported), compress section only. Native defaults apply when absent. Changes load after the worker restarts. Providers, credentials, remote stores and externalSummary are excluded. No duplicate model configuration is exposed.
+## Compatibility
 
-Private state under ~/.local/share/billion-candy/ is isolated by an account-partitioned opaque KV key, companion, canonical session, protocol and validated history lineage. Atomic checked history anchors invalidate stale folds. This adapter does not claim an unavailable host-native generation id.
+| Route / Scope | Status | Behavior |
+| --- | --- | --- |
+| Pi / Anthropic Messages | Native compression | The model calls `compress` to queue a summary; it applies on the next freshly authorized request with unchanged history |
+| Claude Code / Codex | Native receipt verified | Prepares folding on Anthropic routes with Cindy tool gateway bindings; passes through unchanged on Responses or without tool bindings |
+| ACP, SSH, hosted devices, direct Claude subscription | Not intercepted | Requests pass through unchanged |
+| Ordinary tasks & independent companion tasks | Per-task opt-in | Applies to tasks that select Billion Candy under Task Plugins |
 
-Revocation, retained/oversized input, deadline failures and errors preserve the original request. Bili keeps local state; Cindy keeps the original chat.
+> Only the native `compress` tool is bound (`decompress`, `search_context`, and `acp_status` are not exposed). Refer to your Cindy chat history whenever you need the full original messages.
 
-Requires Cindy 0.1.161 or later. Each plugin build includes one verified Bili component. Plugin updates keep the active local Bili version and its state. The included component is used for first-time setup and recovery. Settings shows the active version and offers an upstream version check and rollback when available.
+## Configuration & Privacy
+
+- **Native configuration only**: Reads only the `compress` section of your Bili config. `providers`, model credentials, remote stores, and `externalSummary` are never read or forwarded, and no duplicate summary model settings are introduced.
+- **Original history preserved**: Folding applies only to the context view sent to the model; original messages stay intact in Cindy's chat history and local Bili state.
+- **Isolated state & safe fallback**: Local state under `~/.local/share/billion-candy/` is isolated by account, main-chat or task session, protocol, and verified history lineage. Revoking authorization restores the original request path.
+
+## Requirements & Bili Components
+
+- Requires **Cindy 0.1.161** or later.
+- Each plugin package bundles one verified Bili component for initial setup and recovery. Plugin updates preserve your active local Bili component and its state.
+- Use the plugin settings page to view the active version, check for upstream stable releases, and manage local versions (restore a retained version or delete unused components; the active version is protected).

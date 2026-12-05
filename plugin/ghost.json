@@ -2,8 +2,9 @@
   "schemaVersion": 3,
   "id": "billion-candy",
   "name": "Billion Candy",
-  "description": "Native Bili context folding for authorized companion main chats. Pi/Anthropic folding; Claude Code and Codex native receipt with safe bypass where tool binding is unavailable.",
-  "version": "0.1.12",
+  "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
+  "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check Billion Candy compression status.",
+  "version": "0.1.0",
   "minCindyVersion": "0.1.161",
   "entry": "main.js",
   "readme": {
@@ -26,7 +27,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "设置新增本地 Bili 版本列表。可恢复保留的版本或逐个删除旧组件，当前使用的版本受保护。",
+  "releaseNotes": "- 支持在独立任务的「任务插件」中单独启用 Bili\n- 优化设置页布局，展示当前 Bili 版本、上游更新状态与原生配置位置\n- 支持恢复或删除本地保留的 Bili 版本",
   "sessionContext": true,
   "agent": {
     "tasks": true,
@@ -41,12 +42,14 @@
   "tools": [
     {
       "name": "compress",
-      "description": "Native Bili compress. Supply model-written content using the currently offered Bili message refs. Returns pending; only the next freshly authorized unchanged-history main-chat request can apply it. No external summary model.",
+      "description": "Submit a model-written summary for native Bili context compression using the offered message refs. Returns pending and applies on the next authorized request in the same conversation if its history is unchanged.",
       "parameters": {
         "type": "object",
         "properties": {
           "content": {
-            "type": "string"
+            "type": "string",
+            "title": "Compression summary",
+            "description": "JSON summary payload referencing the currently offered Bili message IDs."
           }
         },
         "required": [
@@ -56,7 +59,7 @@
     },
     {
       "name": "status",
-      "description": "Read counters and native integration state, without chat text or credentials.",
+      "description": "Read Billion Candy compression counters and native integration status, without chat text or credentials.",
       "parameters": {
         "type": "object",
         "additionalProperties": false

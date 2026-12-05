@@ -2,18 +2,56 @@
 <meta charset="utf-8">
 <link rel="stylesheet" href="/settings.css">
 <body>
-  <section aria-labelledby="version-title">
-    <h3 id="version-title" data-label="title"></h3>
-    <p id="active-version" role="status"></p>
-    <div class="actions">
-      <button id="check" data-label="check" disabled></button>
-    </div>
-    <progress id="progress" hidden></progress>
-    <p id="operation" role="status"></p>
-    <details id="versions" hidden>
-      <summary id="version-count"></summary>
-      <ul id="version-list"></ul>
-    </details>
-  </section>
+  <main class="settings-root">
+    <section class="card" aria-labelledby="engine-title">
+      <div class="engine-header">
+        <div class="engine-meta">
+          <h3 id="engine-title" class="card-title" data-label="title"></h3>
+          <div class="version-readout">
+            <span id="status-dot" class="status-dot" data-state="loading" aria-hidden="true"></span>
+            <span id="active-version" class="version-code" role="status"></span>
+            <span id="version-source" class="badge badge-neutral" hidden></span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="check" type="button" class="btn btn-secondary" data-label="check" disabled></button>
+        </div>
+      </div>
+
+      <div id="progress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" hidden>
+        <span class="progress-bar"></span>
+      </div>
+
+      <div id="operation" class="notice" role="status" aria-live="polite" hidden></div>
+
+      <details id="versions" class="versions-drawer" hidden>
+        <summary class="versions-summary">
+          <span class="versions-summary-left">
+            <span data-label="localVersions"></span>
+            <span id="version-count" class="count-pill"></span>
+          </span>
+          <span class="chevron" aria-hidden="true"></span>
+        </summary>
+        <ul id="version-list" class="version-list"></ul>
+      </details>
+    </section>
+
+    <section class="card info-card" aria-labelledby="guide-title">
+      <h3 id="guide-title" class="card-title" data-label="guideTitle"></h3>
+      <dl class="info-list">
+        <div class="info-row">
+          <dt data-label="authLabel"></dt>
+          <dd data-label="authDesc"></dd>
+        </div>
+        <div class="info-row">
+          <dt data-label="configLabel"></dt>
+          <dd>
+            <code class="path-code">~/.config/billion-context/billion-context.json</code>
+            <p class="info-hint" data-label="configDesc"></p>
+          </dd>
+        </div>
+      </dl>
+    </section>
+  </main>
   <script src="/settings.js"></script>
 </body>
