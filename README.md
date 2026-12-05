@@ -45,8 +45,8 @@ Billion Candy 直接复用上游 `billion-context` 原生 `compress` 流程与�
 ### 快速开始
 
 ```sh
-git clone --recurse-submodules https://github.com/RuisongZhou/billion-candy.git
-cd billion-candy
+git clone --recurse-submodules https://github.com/RuisongZhou/cindy-bilictx.git
+cd cindy-bilictx
 npm ci --ignore-scripts
 npm run build
 npm test
@@ -79,7 +79,7 @@ git -C upstream/billion-context fetch --no-tags origin tag v0.1.216 tag v0.1.218
 ## 项目结构
 
 ```text
-billion-candy/
+cindy-bilictx/
 ├── plugin/                  # Cindy 插件源码（清单、电子脑、设置页、多语言与说明）
 │   ├── ghost.json           # 插件身份卡与能力声明（schemaVersion 3）
 │   ├── main.js              # 插件逻辑入口（Hook 调度、MCP 工具桥接与维护通道）
