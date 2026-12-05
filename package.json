@@ -1,0 +1,25 @@
+{
+  "name": "billion-candy",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "component:build": "node scripts/component.mjs",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "upstream:check": "node scripts/update.mjs --check",
+    "upstream:update": "node scripts/update.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "fzstd": "0.1.1",
+    "jsonc-parser": "3.3.1",
+    "node-forge": "1.4.4",
+    "semver": "7.8.5",
+    "tar": "8.1.3",
+    "undici": "8.14.1",
+    "ws": "8.23.1"
+  }
+}

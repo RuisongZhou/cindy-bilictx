@@ -1,0 +1,289 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const {randomUUID} = require('node:crypto');
+const {Worker} = require('node:worker_threads');
+const {atomic,digest,read} = require('./component-store.cjs');
+
+const API_VERSION=1, STATE_SCHEMA=1;
+const FILES=['engine.cjs','package.json','licenses/billion-context-LICENSE.txt','licenses/acp-kernel-LICENSE.txt'];
+const STATE_DIRS=['home','config','data','state','anchors'];
+const stable=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+function fail(code) { throw Object.assign(Error(code),{code}); }
+function compare(a,b) {
+  if (!stable.test(a)||!stable.test(b)) fail('VERSION_INVALID');
+  const x=a.split('.').map(BigInt), y=b.split('.').map(BigInt);
+  for(let i=0;i<3;i++) if(x[i]!==y[i]) return x[i]>y[i]?1:-1;
+  return 0;
+}
+function plain(file,max) {
+  const stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.size>max) fail('COMPONENT_FILE_INVALID');
+  return fs.readFileSync(file);
+}
+function inspect(directory, expected, verifyFiles=true) {
+  if(fs.lstatSync(directory).isSymbolicLink()) fail('COMPONENT_PATH_INVALID');
+  const bytes=plain(path.join(directory,'component.json'),16384), id=digest(bytes);
+  if(expected!==undefined&&(!/^[a-f0-9]{64}$/.test(expected)||expected!==id)) fail('MANIFEST_INTEGRITY');
+  const manifest=JSON.parse(bytes);
+  if(manifest.schemaVersion!==1||manifest.kind!=='billion-candy-bili'||manifest.apiVersion!==API_VERSION||manifest.stateSchema!==STATE_SCHEMA) fail('COMPONENT_INCOMPATIBLE');
+  if(!stable.test(manifest.version)||!stable.test(manifest.kernelVersion)||manifest.source?.repository!=='ranxianglei/billion-context'||manifest.source.tag!=='v'+manifest.version||!/^[a-f0-9]{40}$/.test(manifest.source.commit)) fail('VERSION_INVALID');
+  if(manifest.minNodeVersion!=='22.13.0'||compare(process.versions.node,'22.13.0')<0) fail('NODE_INCOMPATIBLE');
+  if(JSON.stringify(Object.keys(manifest.files??{}).sort())!==JSON.stringify([...FILES].sort())) fail('COMPONENT_FILE_INVALID');
+  if(verifyFiles)for(const name of FILES) {
+    const parent=path.dirname(path.join(directory,name));
+    if(fs.lstatSync(parent).isSymbolicLink()) fail('COMPONENT_PATH_INVALID');
+    const content=plain(path.join(directory,name),32*1024*1024), record=manifest.files[name];
+    if(record?.bytes!==content.length||record.sha256!==digest(content)) fail('COMPONENT_INTEGRITY');
+  }
+  if(verifyFiles){
+    const pkg=JSON.parse(plain(path.join(directory,'package.json'),16384));
+    if(pkg.name!=='billion-context'||pkg.version!==manifest.version) fail('VERSION_INVALID');
+  }
+  const {apiVersion,stateSchema,version,kernelVersion,source}=manifest;
+  return {id,directory,manifest,info:{apiVersion,stateSchema,version,kernelVersion,source}};
+}
+
+class Engine {
+  constructor(runner, component, stateRoot, config, probe=false, timeout=5000) {
+    this.waiting=new Map(); this.next=0; this.timeout=timeout;
+    const env={};
+    for(const key of ['PATH','SystemRoot','WINDIR']) if(process.env[key]) env[key]=process.env[key];
+    this.worker=new Worker(runner,{workerData:{directory:component.directory,info:component.info,stateRoot,config,probe},env,execArgv:[],stdout:true,stderr:true});
+    this.worker.stdout.resume(); this.worker.stderr.resume();
+    this.ready=new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(Error('ENGINE_START_TIMEOUT')),timeout);
+      this.onReady=value=>{clearTimeout(timer); value?.ready?resolve(value):reject(Error('ENGINE_START_FAILED'));};
+    });
+    this.worker.on('message', message=>{
+      if(message.ready||message.failed) {this.onReady(message);return;}
+      const pending=this.waiting.get(message.id); if(!pending)return;
+      this.waiting.delete(message.id); clearTimeout(pending.timer);
+      message.error?pending.reject(Error('ENGINE_CALL_FAILED')):pending.resolve(message.result);
+    });
+    const dead=()=>{
+      this.dead=true; this.onReady({failed:true});
+      for(const pending of this.waiting.values()){clearTimeout(pending.timer);pending.reject(Error('ENGINE_EXITED'));}
+      this.waiting.clear();
+    };
+    this.worker.on('error',dead);this.worker.on('exit',dead);
+  }
+  call(method,...args) {
+    if(this.dead) return Promise.reject(Error('ENGINE_EXITED'));
+    return new Promise((resolve,reject)=>{
+      const id=++this.next, timer=setTimeout(()=>{this.waiting.delete(id);reject(Error('ENGINE_CALL_TIMEOUT'));},this.timeout);
+      this.waiting.set(id,{resolve,reject,timer});
+      this.worker.postMessage({id,method,args});
+    });
+  }
+  async stop() {await this.worker.terminate();}
+}
+
+class ComponentManager {
+  constructor({root,bundled,runner,config,timeout=5000,onProgress=()=>{}}) {
+    this.root=root; this.bundled=bundled; this.runner=runner; this.config=config; this.timeout=timeout;
+    this.progress=onProgress;
+    this.base=path.join(root,'components');this.file=path.join(this.base,'selection.json');
+    for(const name of ['packages','states','probes'])fs.mkdirSync(path.join(this.base,name),{recursive:true,mode:0o700});
+    this.lock=Promise.resolve();
+  }
+  serial(fn) {const next=this.lock.then(fn);this.lock=next.catch(()=>{});return next;}
+  descriptor(component,state) {return {id:component.id,version:component.info.version,state};}
+  stateRoot(descriptor) {return descriptor.state==='legacy'?this.root:path.join(this.base,'states',descriptor.state);}
+  get dataRoot() {return this.stateRoot(this.selection.current);}
+  valid(descriptor) {return descriptor&&/^[a-f0-9]{64}$/.test(descriptor.id)&&stable.test(descriptor.version)&&(descriptor.state==='legacy'||/^[a-f0-9-]{36}$/.test(descriptor.state));}
+  component(descriptor) {
+    if(!this.valid(descriptor))fail('SELECTION_INVALID');
+    const component=inspect(descriptor.id===this.default.id?this.bundled:path.join(this.base,'packages',descriptor.id),descriptor.id);
+    if(component.info.version!==descriptor.version)fail('VERSION_INVALID');
+    return component;
+  }
+  spawn(component,descriptor,config=this.config,probe=false) {return new Engine(this.runner,component,this.stateRoot(descriptor),config,probe,this.timeout);}
+  save(selection) {atomic(this.file,selection);this.selection=selection;}
+  cache(component) {
+    const destination=path.join(this.base,'packages',component.id);
+    if(fs.existsSync(destination)) {
+      try {inspect(destination,component.id);return {...component,directory:destination};} catch {}
+      // Only inactive cached code is replaced. No checkpoint or installed
+      // plugin file is removed; a fresh verified copy repairs a failed download.
+      if(this.selection?.current.id===component.id&&component.directory!==this.bundled)fail('ACTIVE_COMPONENT_DAMAGED');
+      fs.rmSync(destination,{recursive:true,force:true});
+    }
+    const stage=fs.mkdtempSync(path.join(this.base,'packages','.stage-'));
+    try {
+      fs.mkdirSync(path.join(stage,'licenses'));
+      for(const name of ['component.json',...FILES])fs.copyFileSync(path.join(component.directory,name),path.join(stage,name),fs.constants.COPYFILE_EXCL);
+      inspect(stage,component.id);
+      for(const name of ['component.json',...FILES]) {
+        const fd=fs.openSync(path.join(stage,name),'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+      }
+      fs.renameSync(stage,destination);
+      return {...component,directory:destination};
+    } finally {fs.rmSync(stage,{recursive:true,force:true});}
+  }
+  async open() {
+    this.default=inspect(this.bundled);
+    const saved=read(this.file), exists=fs.existsSync(this.file);
+    const validSaved=saved?.schemaVersion===1&&this.valid(saved.current)&&(!saved.previous||this.valid(saved.previous));
+    this.selection=validSaved?saved:{schemaVersion:1,current:this.descriptor(this.default,'legacy')};
+    if(!validSaved&&exists)this.selection.lastRollback='SELECTION_CORRUPT';
+    if(this.selection.pending) {
+      this.selection={...this.selection,pending:undefined,lastRollback:'INTERRUPTED_SWITCH'};
+      this.save(this.selection);
+    }
+    await this.restore();
+    if(this.selection.current.id===this.default.id)this.cache(this.default);
+    if(!exists||!validSaved)this.save(this.selection);
+    return this.status();
+  }
+  async restore() {
+    let actor;
+    try {
+      const component=this.component(this.selection.current);
+      if(this.selection.current.state!=='legacy'&&!fs.existsSync(this.dataRoot))fail('STATE_MISSING');
+      actor=this.spawn(component,this.selection.current);await actor.ready;
+      this.actor=actor;this.epoch=randomUUID();return;
+    } catch {
+      await actor?.stop();
+      const previous=this.selection.previous;
+      if(previous&&previous.id!==this.selection.current.id) {
+        this.save({...this.selection,current:previous,previous:undefined,lastRollback:'COMPONENT_LOAD_FAILED'});
+      } else if(this.selection.current.id!==this.default.id) {
+        this.save({...this.selection,current:this.descriptor(this.default,'legacy'),previous:undefined,lastRollback:'COMPONENT_LOAD_FAILED'});
+      } else fail('BUNDLED_ENGINE_UNAVAILABLE');
+      return this.restore();
+    }
+  }
+  status() {
+    return {version:this.selection.current.version,componentId:this.selection.current.id,generation:this.selection.current.state,runtimeId:this.epoch,
+      bundled:this.selection.current.id===this.default.id,previousVersion:this.selection.previous?.version??null,lastRollback:this.selection.lastRollback??null};
+  }
+  savedVersions() {
+    const {previous, history}=this.selection;
+    return [...new Map([previous,...(Array.isArray(history)?history:[])]
+      .filter(item=>this.valid(item)).map(item=>[item.id,item])).values()];
+  }
+  versions() {
+    const current=this.selection.current;
+    const saved=new Map(this.savedVersions().map(item=>[item.id,item]));
+    const packages=path.join(this.base,'packages');
+    if(!fs.lstatSync(packages).isDirectory())fail('COMPONENT_PATH_INVALID');
+    const versions=fs.readdirSync(packages,{withFileTypes:true})
+      .filter(entry=>entry.isDirectory()&&/^[a-f0-9]{64}$/.test(entry.name))
+      .map(({name:id})=>{
+        let version=null;
+        try {version=inspect(path.join(packages,id),id,false).info.version;} catch {}
+        const checkpoint=saved.get(id);
+        return {id,version,active:id===current.id,rollback:id===this.selection.previous?.id,
+          restorable:Boolean(version&&checkpoint?.version===version&&fs.existsSync(this.stateRoot(checkpoint)))};
+      });
+    return versions.sort((a,b)=>Number(b.active)-Number(a.active)||
+      (a.version&&b.version?compare(b.version,a.version):Number(Boolean(b.version))-Number(Boolean(a.version))));
+  }
+  removeVersion(id) {
+    return this.serial(()=>{
+      if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))fail('COMPONENT_ID_INVALID');
+      if(id===this.selection.current.id||id===this.selection.pending?.id)fail('COMPONENT_IN_USE');
+      if(!this.versions().some(version=>version.id===id))return this.status();
+      const before=this.selection;
+      const history=this.savedVersions().filter(item=>item.id!==id);
+      const previous=before.previous?.id===id?undefined:before.previous;
+      // Save selection first so a crash leaves at worst an unreferenced cache.
+      this.save({...before,previous,history});
+      fs.rmSync(path.join(this.base,'packages',id),{recursive:true});
+      return this.status();
+    });
+  }
+  async probe(component) {
+    const state=randomUUID(), stateRoot=path.join(this.base,'probes',state);
+    const config={compress:{nudgeGrowthTokens:1000,preserveRecentMessages:2,preserveRecentTokens:200,minCompressRangeChars:1000,maxSummaryLength:3000,messageTimestamps:false},storage:{unified:'legacy',sqliteAutoDownload:false},providers:{}};
+    const actor=new Engine(this.runner,component,stateRoot,config,true,this.timeout);
+    try {const result=await actor.ready;if(!result.checked?.folded)fail('COMPONENT_PROBE_FAILED');}
+    finally {await actor.stop();fs.rmSync(stateRoot,{recursive:true,force:true});}
+  }
+  activate({directory,manifestSha256}) {
+    return this.serial(async()=>{
+      let staged, nextActor, uncommittedState, oldStopped=false;
+      const before=this.selection, oldActor=this.actor;
+      try {
+        this.progress('validating');
+        if(!/^[a-f0-9]{64}$/.test(manifestSha256??''))fail('MANIFEST_INTEGRITY');
+        const offered=inspect(directory,manifestSha256);
+        if(offered.id===before.current.id)return {state:'current',...this.status()};
+        if(compare(offered.info.version,before.current.version)<=0)fail('VERSION_NOT_NEWER');
+        // Copy only declared regular files, then verify the private copy again.
+        staged=fs.mkdtempSync(path.join(this.base,'packages','.stage-'));
+        fs.mkdirSync(path.join(staged,'licenses'));
+        for(const name of ['component.json',...FILES])fs.copyFileSync(path.join(directory,name),path.join(staged,name),fs.constants.COPYFILE_EXCL);
+        const candidate=inspect(staged,manifestSha256);
+        this.progress('probing');await this.probe(candidate);
+        const cached=this.cache(candidate);
+        fs.rmSync(staged,{recursive:true,force:true});staged=undefined;
+        candidate.directory=cached.directory;
+        this.progress('preparing-state');
+        await oldActor.call('flush');
+        // No old-engine timer or module may keep writing while we copy the
+        // checkpoint. If activation fails, restore it in a fresh isolate.
+        await oldActor.stop();oldStopped=true;
+        const next=this.descriptor(candidate,randomUUID()), nextRoot=this.stateRoot(next);
+        uncommittedState=nextRoot;
+        fs.mkdirSync(nextRoot,{recursive:true,mode:0o700});
+        for(const name of STATE_DIRS) {
+          const from=path.join(this.dataRoot,name);
+          if(fs.existsSync(from))fs.cpSync(from,path.join(nextRoot,name),{recursive:true,filter:source=>{
+            if(fs.lstatSync(source).isSymbolicLink())fail('STATE_PATH_INVALID');
+            return true;
+          }});
+        }
+        // A restart before commit always returns to before.current and its
+        // untouched state; a new engine can never migrate the rollback copy.
+        this.save({...before,pending:next});
+        this.progress('activating');nextActor=this.spawn(candidate,next);await nextActor.ready;
+        this.save({...before,current:next,previous:before.current,history:this.savedVersions()
+          .filter(item=>item.id!==next.id&&item.id!==before.current.id),lastRollback:undefined});
+        uncommittedState=undefined;
+        this.actor=nextActor;this.epoch=randomUUID();nextActor=undefined;
+        this.progress('completed');return {state:'activated',...this.status()};
+      } catch(error) {
+        await nextActor?.stop();
+        if(this.selection.pending)this.save({...before,lastRollback:'ACTIVATION_FAILED'});
+        if(oldStopped||oldActor.dead)await this.restore();
+        this.progress('failed');
+        return {state:'rejected',error:error.code??'COMPONENT_ACTIVATION_FAILED',...this.status()};
+      } finally {
+        if(staged)fs.rmSync(staged,{recursive:true,force:true});
+        if(uncommittedState)fs.rmSync(uncommittedState,{recursive:true,force:true});
+      }
+    });
+  }
+  rollback(id) {return this.serial(()=>this.restorePrevious('MANUAL_ROLLBACK',id));}
+  async restorePrevious(reason,id) {
+    const before=this.selection;
+    const previous=id===undefined?before.previous:this.savedVersions().find(item=>item.id===id);
+    if(!previous||previous.id===before.current.id)return {state:'unchanged',...this.status()};
+    if(reason==='MANUAL_ROLLBACK'){
+      // Validate before stopping the active engine. Missing or corrupt
+      // rollback artifacts leave the active selection untouched.
+      this.component(previous);
+      if(!fs.existsSync(this.stateRoot(previous)))fail('STATE_MISSING');
+    }
+    this.progress('rolling-back');
+    try {await this.actor.call('flush');} catch {}
+    await this.actor.stop();
+    const history=this.savedVersions().filter(item=>item.id!==previous.id&&item.id!==before.current.id);
+    this.save({...before,current:previous,previous:reason==='MANUAL_ROLLBACK'?before.current:undefined,history,lastRollback:reason});
+    await this.restore();
+    if(this.selection.current.id!==previous.id)fail('COMPONENT_LOAD_FAILED');
+    this.progress('completed');
+    return {state:'rolled-back',...this.status()};
+  }
+  call(method,...args) {
+    return this.serial(async()=>{
+      try {return await this.actor.call(method,...args);}
+      catch(error) {if(this.selection.previous)await this.restorePrevious('ENGINE_RUNTIME_FAILED');throw error;}
+    });
+  }
+  async close() {await this.lock;await this.actor?.stop();}
+}
+module.exports={ComponentManager,inspect,compare};

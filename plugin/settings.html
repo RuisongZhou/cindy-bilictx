@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/settings.css">
+<body>
+  <section aria-labelledby="version-title">
+    <h3 id="version-title" data-label="title"></h3>
+    <p id="active-version" role="status"></p>
+    <div class="actions">
+      <button id="check" data-label="check" disabled></button>
+    </div>
+    <progress id="progress" hidden></progress>
+    <p id="operation" role="status"></p>
+    <details id="versions" hidden>
+      <summary id="version-count"></summary>
+      <ul id="version-list"></ul>
+    </details>
+  </section>
+  <script src="/settings.js"></script>
+</body>

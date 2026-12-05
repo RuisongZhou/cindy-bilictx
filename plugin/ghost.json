@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 3,
+  "id": "billion-candy",
+  "name": "Billion Candy",
+  "description": "Native Bili context folding for authorized companion main chats. Pi/Anthropic folding; Claude Code and Codex native receipt with safe bypass where tool binding is unavailable.",
+  "version": "0.1.12",
+  "minCindyVersion": "0.1.161",
+  "entry": "main.js",
+  "readme": {
+    "en": "README.md",
+    "zh-CN": "README.zh-CN.md"
+  },
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "settingsHtml": "settings.html",
+  "showTaskPreferences": false,
+  "network": {
+    "hosts": [
+      "api.github.com"
+    ]
+  },
+  "subscribe": {
+    "hooks": [
+      "will-model-request"
+    ]
+  },
+  "releaseNotes": "设置新增本地 Bili 版本列表。可恢复保留的版本或逐个删除旧组件，当前使用的版本受保护。",
+  "sessionContext": true,
+  "agent": {
+    "tasks": true,
+    "targets": true
+  },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "mcp-stdio",
+    "lifecycle": "on-demand",
+    "inheritEnv": false
+  },
+  "tools": [
+    {
+      "name": "compress",
+      "description": "Native Bili compress. Supply model-written content using the currently offered Bili message refs. Returns pending; only the next freshly authorized unchanged-history main-chat request can apply it. No external summary model.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ]
+      }
+    },
+    {
+      "name": "status",
+      "description": "Read counters and native integration state, without chat text or credentials.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  ]
+}

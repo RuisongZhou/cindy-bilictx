@@ -1,0 +1,15 @@
+/node_modules/
+/dist/
+/.runtime/
+/.build/
+/test-results/
+.DS_Store
+*.log
+*.jsonl
+# Generated from pinned upstream by npm run build
+/plugin/node/
+/plugin/package.json
+/plugin/upstream.json
+/plugin/component-offer.json
+/plugin/licenses/
+/plugin/*.cindy

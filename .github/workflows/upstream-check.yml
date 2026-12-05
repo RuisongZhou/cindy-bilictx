@@ -1,0 +1,59 @@
+# Daily check for a new billion-context release. A release that builds and passes the
+# synthetic suite is proposed as a pull request. Nothing is merged automatically, and
+# nothing is installed into a running Cindy: install the rebuilt .cindy by hand after review.
+name: upstream-check
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Fetch the two fixed releases used by component recovery tests
+        run: git -C upstream/billion-context fetch --no-tags origin refs/tags/v0.1.216:refs/tags/v0.1.216 refs/tags/v0.1.218:refs/tags/v0.1.218
+      - id: update
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          node scripts/update.mjs --json > result.json
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          cat result.json
+          echo "action=$(node -p "require('./result.json').action")" >> "$GITHUB_OUTPUT"
+          echo "latest=$(node -p "require('./result.json').latest")" >> "$GITHUB_OUTPUT"
+          rm result.json
+      - name: Report a release that failed verification
+        if: steps.update.outputs.action == 'rolled-back'
+        run: |
+          echo "::warning::billion-context ${{ steps.update.outputs.latest }} failed verification; the pin was kept."
+          exit 1
+      - name: Open a pull request
+        if: steps.update.outputs.action == 'updated'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST: ${{ steps.update.outputs.latest }}
+        run: |
+          branch="upstream/${LATEST}"
+          git config user.name "billion-candy-bot"
+          git config user.email "billion-candy-bot@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -m "Track billion-context ${LATEST}"
+          git push --force-with-lease origin "$branch"
+          gh pr create --head "$branch" --title "Track billion-context ${LATEST}" \
+            --body "Automated: billion-context ${LATEST} built and passed the synthetic suite. Review, merge, then rebuild and reinstall the plugin manually." \
+            || echo "A pull request for ${branch} already exists."

@@ -1,0 +1,3 @@
+[submodule "billion-context"]
+	path = upstream/billion-context
+	url = https://github.com/ranxianglei/billion-context.git

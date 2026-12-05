@@ -1,0 +1,17 @@
+body { margin: 0; padding: 12px; font-size: 13px; line-height: 1.5; color: var(--text-primary, #1a1a1a); }
+h3 { margin: 0; font-size: inherit; font-weight: 600; }
+p { margin: 4px 0 0; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+button {
+  padding: 4px 10px; border-radius: 4px; color: inherit; cursor: pointer;
+  background: var(--surface, transparent); border: 1px solid var(--border-default, #e4e4e0);
+}
+button:disabled { cursor: default; }
+progress { width: 100%; height: 6px; margin-top: 8px; }
+#operation { color: var(--text-secondary, #6b6b66); }
+#operation:empty { display: none; }
+#versions { margin-top: 12px; }
+#versions summary { cursor: pointer; }
+#version-list { list-style: none; margin: 6px 0 0; padding: 0; }
+#version-list li { padding: 8px 0; border-top: 1px solid var(--border-default, #e4e4e0); }
+#version-list .actions:empty { display: none; }
