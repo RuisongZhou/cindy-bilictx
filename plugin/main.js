@@ -108,6 +108,13 @@ async function maintain(data){
     maintenance.component=runtime.component;
     maintenance.phase='idle';
     try{
+      if(data.type==='update-component'){
+        const result=await maintenanceRpc('component/activate-bundled',{tag:data.id});
+        if(result.state!=='activated'&&result.state!=='current')throw Error(result.error);
+        views.clear();
+        runtimeGeneration=undefined;
+        maintenance.phase='updated';
+      }
       if(data.type==='rollback-component'){
         views.clear();
         runtimeGeneration=undefined;
@@ -136,12 +143,14 @@ async function maintain(data){
 }
 
 const pendingChecks = new Set();
+const stableTag = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 
 channel.onmessage = async ({ data }) => {
   if (data?.from !== 'settings' || typeof data.reqId !== 'string') return;
   if(['rollback-component','remove-component'].includes(data.type)&&
     (typeof data.id!=='string'||!/^[a-f0-9]{64}$/.test(data.id)))return;
-  if(['maintenance-status','rollback-component','remove-component'].includes(data.type))return maintain(data);
+  if(data.type==='update-component'&&(typeof data.id!=='string'||!stableTag.test(data.id)))return;
+  if(['maintenance-status','update-component','rollback-component','remove-component'].includes(data.type))return maintain(data);
   if (data.type === 'status') {
     channel.postMessage({ from: 'brain', reqId: data.reqId, ok: true, stats: { ...stats } });
     return;
@@ -151,7 +160,6 @@ channel.onmessage = async ({ data }) => {
   pendingChecks.add(data.reqId);
   const respond = result => channel.postMessage({ from: 'brain', reqId: data.reqId, ...result });
   try {
-    const activeVersion = maintenance.component?.version ?? stats.engineVersion;
     const reply = await cindy.fetch({
       url: 'https://api.github.com/repos/ranxianglei/billion-context/releases/latest',
       headers: { Accept: 'application/vnd.github+json' },
@@ -159,13 +167,16 @@ channel.onmessage = async ({ data }) => {
     });
     if (!reply.ok || reply.status !== 200) throw new Error('GitHub HTTP ' + (reply.status ?? 'unknown'));
     const release = JSON.parse(reply.body);
-    if (release.draft || release.prerelease || !/^v\d+\.\d+\.\d+$/.test(release.tag_name)) {
+    if (release.draft || release.prerelease || !stableTag.test(release.tag_name)) {
       throw new Error('Expected an official stable release');
     }
-    const latest = release.tag_name.slice(1).split('.').map(Number);
-    const active = activeVersion?.split('.').map(Number);
+    const { version: activeVersion, bundledVersion } = maintenance.component ?? {};
+    const latest = release.tag_name.slice(1).split('.').map(BigInt);
+    const active = activeVersion?.split('.').map(BigInt);
     const differing = active ? latest.findIndex((part, index) => part !== active[index]) : -1;
-    respond({ ok: true, tag: release.tag_name, updateAvailable: differing >= 0 && latest[differing] > active[differing] });
+    const updateAvailable = differing >= 0 && latest[differing] > active[differing];
+    respond({ ok: true, tag: release.tag_name, updateAvailable,
+      installable: updateAvailable && release.tag_name === 'v' + bundledVersion });
   } catch (error) {
     respond({ ok: false, error: String(error?.message || error) });
   } finally {

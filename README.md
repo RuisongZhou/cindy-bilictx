@@ -1,8 +1,8 @@
-# Billion Candy
+# billion-context
 
 面向 [Cindy](https://github.com/makecindy/cindy) 伙伴主对话和单独启用的任务的原生 [`billion-context`](https://github.com/ranxianglei/billion-context)（Bili）上下文压缩插件。
 
-Billion Candy 直接复用上游 `billion-context` 原生 `compress` 流程与本地配置，由当前对话模型自主生成摘要并折叠较早上下文。授权通过 Cindy 的「主对话插件」或「任务插件」完成。完整聊天原文保留，无需额外的摘要模型，模型凭据也不会交给插件。
+billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与本地配置，由当前对话模型自主生成摘要并折叠较早上下文。授权通过 Cindy 的「主对话插件」或「任务插件」完成。完整聊天原文保留，无需额外的摘要模型，模型凭据也不会交给插件。
 
 ## 核心特性
 
@@ -19,7 +19,7 @@ Billion Candy 直接复用上游 `billion-context` 原生 `compress` 流程与�
 | Pi / Anthropic Messages | 已支持原生压缩 | 模型调用 `compress` 暂存摘要，在下一次仍获授权且历史未变更的请求中生效 |
 | Claude Code / Codex | 已验证原生接收 | 使用 Anthropic 协议且具备 Cindy 工具网关时可准备折叠；Responses 协议或缺少工具绑定时原样放行 |
 | ACP、SSH、设备托管、Claude 直连订阅 | 不介入 | 不支持正文接入，请求原样放行 |
-| 普通任务、伙伴独立任务 | 逐任务启用 | 只作用于在「任务插件」中选中 Billion Candy 的任务 |
+| 普通任务、伙伴独立任务 | 逐任务启用 | 只作用于在「任务插件」中选中 billion-context 的任务 |
 
 > 当前仅绑定原生 `compress` 工具，未接入 `decompress`、`search_context` 与 `acp_status`。详细插件说明见 [plugin/README.zh-CN.md](plugin/README.zh-CN.md) 与 [plugin/README.md](plugin/README.md)。
 
@@ -30,13 +30,12 @@ Billion Candy 直接复用上游 `billion-context` 原生 `compress` 流程与�
 
 ## 安装与使用
 
-1. **安装插件**：在 Cindy 中导入构建好的 `.cindy` 安装包并启用 **Billion Candy**。
-2. **选择生效范围**：伙伴主对话在该伙伴的 **主对话插件** 中授权。独立任务打开任务菜单的 **任务插件**，在「模型请求控制」中选择 **Billion Candy**，失败处理选择「照常运行」。
-3. **调整压缩配置（可选）**：编辑原生 Bili 配置文件 `~/.config/billion-context/billion-context.json`（支持 `XDG_CONFIG_HOME` 与 JSONC）中的 `compress` 段。
-   - 未创建配置文件时自动使用上游默认值。
-   - 仅读取 `compress` 段，不读取或转发 `providers`、凭据、远程存储或 `externalSummary`。
-   - 修改配置后将在后台 worker 空闲重启时生效。
-4. **管理组件版本**：在 Cindy 插件设置页可查看当前 Bili 引擎版本、检查上游稳定版更新，以及恢复历史保留版本或删除未使用的旧组件（当前使用版本受保护）。
+1. **安装插件**：在 Cindy 中导入构建好的 `.cindy` 安装包并启用 **billion-context**。
+2. **选择生效范围**：伙伴主对话在该伙伴的 **主对话插件** 中授权。独立任务打开任务菜单的 **任务插件**，在「模型请求控制」中选择 **billion-context**，失败处理选择「照常运行」。
+3. **调整压缩配置（可选）**：在 `~/.config/billion-candy/compress.jsonc` 中直接填写压缩选项，设置了 `XDG_CONFIG_HOME` 时以该目录为准。例如 `{"nudgeGrowthTokens": 12000, "preserveRecentMessages": 8}`。
+   - 未创建文件时使用上游默认值。修改后在后台进程重启时生效。无效配置会使 Bili 跳过处理，Cindy 照常发送请求。
+   - 如需沿用原有设置，请手动复制需要的阈值、保留轮数等选项。文件只接受支持的压缩字段，不接受外层 `compress`、`providers`、凭据或 `externalSummary`。插件不会打开独立 Bili 的 `billion-context.json`。
+4. **管理组件版本**：在 Cindy 插件设置页点击「检查更新」。本插件包已包含最新稳定版时，可点击「更新到 v…」切换引擎。上游有更新的版本时，先更新 Cindy 插件包。旧引擎可在「本地版本管理」中恢复。
 
 > 如本机另行安装了独立 Bili CLI，`bili update` 仅作用于独立 CLI，不会替换本插件内置的 Bili 组件；使用本插件无需单独安装 Bili CLI。
 
@@ -118,12 +117,12 @@ npm run component:build -- --upstream /path/to/billion-context --out /path/to/co
 
 - **预检与隔离激活**：激活前校验稳定版本、官方来源字段、Node 最低版本、接口与状态格式以及清单与全量文件 SHA-256，并在隔离 Worker 中运行真实原生 `compress` 合成探针；通过后刷新旧引擎、复制检查点到新代际，新 Worker 就绪后原子提交切换。
 - **自动与手动回退**：启动或运行失败、切换中断或选择文件损坏时自动回退至上一可用组件或随包内置组件，出错当轮原样放行原请求；手动回退与清理旧组件时，当前运行版本受保护，且删除组件仅移除组件包与恢复入口，不删除历史状态目录。
-- **权限边界**：私有适配接口（`component/status`、`component/versions`、`component/activate`、`component/rollback`、`component/remove`）仅在 `runtime/open` 后供内部使用，不注册为模型工具；设置页仅发起状态查询、版本恢复与删除，不接收外部路径、下载地址或代码。
+- **权限边界**：组件管理接口仅在 `runtime/open` 后供插件内部使用。设置页按版本号请求启用随包验证的引擎，并支持查询、恢复与清理本地版本。
 
 ## 数据与安全边界
 
 - **本地数据目录**：`~/.local/share/billion-candy/`，折叠状态按账号、主对话或任务会话、协议与历史指纹隔离。账号间不共享组件选择、状态或回滚目录。
-- **无凭据暴露**：不复制或转发任何模型供应商凭据；设置页维护请求与状态查询不向 Bili 提交聊天正文。
+- **配置隔离**：插件只从独立的 `compress.jsonc` 读取压缩设置。Bili 引擎使用插件在私有状态目录内生成的配置，供应商表为空，模型凭据由 Cindy 管理。
 - **失败即放行**：任一环节超时、撤权、校验失败或组件不可用时均原样返回请求，确保对话不中断。
 
 ## 上游与许可

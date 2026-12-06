@@ -4,13 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
-import {createHost,startWorker,payloadEvent,root} from './harness.mjs';
-import {textConversation} from './fixtures.mjs';
+import {createHost,startWorker,payloadEvent} from './harness.mjs';
+import {compressionTuning,textConversation} from './fixtures.mjs';
 
 test('formal package: native folding in main chats and individually selected tasks',async()=>{
   const directory=fs.mkdtempSync(path.join(tmpdir(),'billion-candy-test-'));
-  fs.mkdirSync(path.join(directory,'config/billion-context'),{recursive:true});
-  fs.writeFileSync(path.join(directory,'config/billion-context/billion-context.json'),'// Native Bili supports JSONC\n'+JSON.stringify({compress:{nudgeGrowthTokens:1000,preserveRecentMessages:2,preserveRecentTokens:200,minCompressRangeChars:1000,maxSummaryLength:3000,messageTimestamps:false}}));
+  fs.mkdirSync(path.join(directory,'config/billion-candy'),{recursive:true});
+  fs.writeFileSync(path.join(directory,'config/billion-candy/compress.jsonc'),'// Compression only\n'+JSON.stringify(compressionTuning));
   const env={PATH:process.env.PATH,HOME:directory,XDG_CONFIG_HOME:path.join(directory,'config'),BILLION_CANDY_TEST_ROOT:path.join(directory,'data')};
   let worker=startWorker(env);
   const resolveSession=id=>id==='canonical'?{kind:'bot',id:'synthetic-bot'}:id==='unknown'?undefined:{kind:'task',id};
@@ -75,4 +75,76 @@ test('formal package: native folding in main chats and individually selected tas
     const status=(await restored.fromSettings({type:'status',reqId:'status'}))[0].stats;
     assert.equal(status.format,'responses');assert.equal(status.state,'received');
   }finally{await worker.stop();fs.rmSync(directory,{recursive:true,force:true});}
+});
+
+test('the native worker never opens the standalone Bili config or its credentials', async t => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-config-'));
+  const configHome = path.join(directory, 'config');
+  const legacyConfig = path.join(configHome, 'billion-context', 'billion-context.json');
+  const credentialFile = `${legacyConfig}.summary-credentials.json`;
+  const compressionFile = path.join(configHome, 'billion-candy', 'compress.jsonc');
+  fs.mkdirSync(path.dirname(legacyConfig), { recursive: true });
+  fs.mkdirSync(path.dirname(compressionFile), { recursive: true });
+  const withProvider = JSON.stringify({
+    providers: { synthetic: { apiKey: 'synthetic-provider-credential' } },
+    compress: { injectTool: false },
+  });
+  fs.writeFileSync(legacyConfig, withProvider);
+  fs.writeFileSync(credentialFile, JSON.stringify({ synthetic: 'synthetic-summary-credential' }));
+
+  // A real file-access tripwire for the bundled worker and a conflicting
+  // environment override to exercise isolation of the engine isolate.
+  const guard = path.join(directory, 'guard.cjs');
+  const attempts = path.join(directory, 'credential-config-opens');
+  fs.writeFileSync(guard, `
+    const fs = require('node:fs');
+    const forbidden = new Set(${JSON.stringify([legacyConfig, credentialFile])});
+    for (const method of ['openSync', 'readFileSync']) {
+      const original = fs[method];
+      fs[method] = (file, ...args) => {
+        if (forbidden.has(file)) {
+          fs.appendFileSync(${JSON.stringify(attempts)}, method + '\\n');
+          throw new Error('Attempt to access standalone Bili configuration');
+        }
+        return original(file, ...args);
+      };
+    }
+  `);
+  const dataRoot = path.join(directory, 'data');
+  const ownerKey = randomUUID();
+  const worker = startWorker({
+    PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: configHome,
+    BILLION_CANDY_TEST_ROOT: dataRoot, BILI_CONFIG_FILE: legacyConfig,
+    OPENAI_API_KEY: 'synthetic-environment-credential', NODE_OPTIONS: `--require=${JSON.stringify(guard)}`,
+  });
+  t.after(async () => {
+    await worker.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const open = () => worker.request('runtime/open', { ownerKey });
+
+  for (const contents of [withProvider, '{"externalSummary":{"apiKey":"synthetic"}}', '{"preserveRecentMessages":{"apiKey":"synthetic"}}']) {
+    fs.writeFileSync(compressionFile, contents);
+    assert.equal((await open()).error?.code, -32603);
+    assert.equal(fs.existsSync(path.join(dataRoot, ownerKey)), false);
+  }
+  fs.unlinkSync(compressionFile);
+
+  fs.linkSync(legacyConfig, compressionFile);
+  assert.equal((await open()).error?.code, -32603);
+  fs.unlinkSync(compressionFile);
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(legacyConfig, compressionFile);
+    assert.equal((await open()).error?.code, -32603);
+    fs.unlinkSync(compressionFile);
+  }
+
+  // Missing compression file uses defaults, even with both legacy files present.
+  const opened = await open();
+  assert.equal(opened.result?.ready, true, JSON.stringify(opened.error));
+  assert.equal(fs.existsSync(attempts), false);
+  const isolated = JSON.parse(fs.readFileSync(path.join(dataRoot, ownerKey, 'native-config.json'), 'utf8'));
+  assert.deepEqual(isolated, {
+    compress: {}, providers: {}, storage: { unified: 'legacy', sqliteAutoDownload: false },
+  });
 });

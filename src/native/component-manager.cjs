@@ -157,7 +157,8 @@ class ComponentManager {
   }
   status() {
     return {version:this.selection.current.version,componentId:this.selection.current.id,generation:this.selection.current.state,runtimeId:this.epoch,
-      bundled:this.selection.current.id===this.default.id,previousVersion:this.selection.previous?.version??null,lastRollback:this.selection.lastRollback??null};
+      bundled:this.selection.current.id===this.default.id,bundledVersion:this.default.info.version,
+      previousVersion:this.selection.previous?.version??null,lastRollback:this.selection.lastRollback??null};
   }
   savedVersions() {
     const {previous, history}=this.selection;
@@ -201,6 +202,10 @@ class ComponentManager {
     const actor=new Engine(this.runner,component,stateRoot,config,true,this.timeout);
     try {const result=await actor.ready;if(!result.checked?.folded)fail('COMPONENT_PROBE_FAILED');}
     finally {await actor.stop();fs.rmSync(stateRoot,{recursive:true,force:true});}
+  }
+  activateBundled(tag) {
+    if(tag!==this.default.info.source.tag)fail('BUNDLED_VERSION_MISMATCH');
+    return this.activate({directory:this.bundled,manifestSha256:this.default.id});
   }
   activate({directory,manifestSha256}) {
     return this.serial(async()=>{

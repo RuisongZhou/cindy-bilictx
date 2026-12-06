@@ -1,7 +1,7 @@
 {
-  "name": "Billion Candy",
+  "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
-  "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check Billion Candy compression status.",
+  "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
   "tools": {
     "compress": {
       "description": "Submit a model-written summary for native Bili context compression using the offered message refs. Returns pending and applies on the next authorized request in the same conversation if its history is unchanged.",
@@ -13,7 +13,7 @@
       }
     },
     "status": {
-      "description": "Read Billion Candy compression counters and native integration status, without chat text or credentials."
+      "description": "Read billion-context compression counters and native integration status, without chat text or credentials."
     }
   }
 }

@@ -43,7 +43,8 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
   };
 }
 
-export function createHost({ kv = {}, resolveSession = () => { throw Error('Unavailable target'); }, worker } = {}) {
+export function createHost({ kv = {}, resolveSession = () => { throw Error('Unavailable target'); }, worker,
+  latestRelease = () => ({ tag_name: 'v9.9.9' }) } = {}) {
   let listener, channel;
   const host = { kv: { ...kv }, verdicts: [], nodeCalls: [], nodeReplies: [], summaries: [], posts: [] };
   const cindy = {
@@ -60,7 +61,7 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
       host.nodeReplies.push({ method, reply });
       return reply.error ? { ok: false } : { ok: true, result: reply.result };
     } },
-    fetch: async () => ({ ok: true, status: 200, body: JSON.stringify({ tag_name: 'v9.9.9' }) }),
+    fetch: async () => ({ ok: true, status: 200, body: JSON.stringify(latestRelease()) }),
   };
   class Channel {
     constructor() { channel = this; }

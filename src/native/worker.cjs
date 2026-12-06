@@ -4,41 +4,30 @@ const os=require('node:os');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {createInterface}=require('node:readline');
-const {parse:parseJsonc}=require('jsonc-parser');
 const {ComponentManager}=require('./component-manager.cjs');
 const {atomic,digest:hash,read}=require('./component-store.cjs');
+const {readCompressionSettings}=require('./compression-config.cjs');
 const uploads=new Map();
 const initialHome=os.homedir();
-const originalConfigPath=path.join(process.env.XDG_CONFIG_HOME||path.join(initialHome,'.config'),'billion-context','billion-context.json');
+const configDirectory=process.env.XDG_CONFIG_HOME||path.join(initialHome,'.config');
 const originalDataRoot=process.env.BILLION_CANDY_TEST_ROOT||path.join(initialHome,'.local','share','billion-candy');
-let owner,root,api,manager,configPath,queue=Promise.resolve();
+let owner,root,api,manager,queue=Promise.resolve();
 const progress=phase=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'component-progress',params:{phase}})+'\n');
 function fingerprints(messages){return messages.map(({cache_control,...m})=>hash(JSON.stringify({...m,
   ...(Array.isArray(m.content)?{content:m.content.map(({cache_control,...part})=>part)}:{})})));}
 async function open(key){
   if(!/^[a-f0-9-]{36}$/.test(key??''))throw Error('Invalid private owner key');
   if(owner&&owner!==key)throw Error('Owner boundary changed');
-  if(api)return {ready:true,configPath,component:manager.status()};
+  if(api)return {ready:true,component:manager.status()};
   owner=key;
   // The owner key is held in Cindy's account-partitioned KV; never an account id.
-  configPath=originalConfigPath;
+  const config={compress:readCompressionSettings(configDirectory),storage:{unified:'legacy',sqliteAutoDownload:false},providers:{}};
   root=path.join(originalDataRoot,key);fs.mkdirSync(root,{recursive:true,mode:0o700});
   for(const name of ['home','config','data','state','cache','tmp','anchors'])fs.mkdirSync(path.join(root,name),{recursive:true,mode:0o700});
-  let native={};
-  try{if(fs.statSync(configPath).size>1024*1024)throw Error('Config size');
-    const errors=[];native=parseJsonc(fs.readFileSync(configPath,'utf8').replace(/^\uFEFF/,''),errors,{allowTrailingComma:true});
-    if(errors.length||!native||typeof native!=='object'||Array.isArray(native))throw Error('Invalid native config');}
-  catch(error){if(error.code!=='ENOENT')throw Error('Invalid native Bili config; request bypassed');}
-  // Native compression settings only. Never copy providers, credentials, remote
-  // stores or external summary chains into this credential-free integration.
-  const withoutExternal=value=>Array.isArray(value)?value.map(withoutExternal):value&&typeof value==='object'?
-    Object.fromEntries(Object.entries(value).filter(([key])=>key!=='externalSummary').map(([key,v])=>[key,withoutExternal(v)])):value;
-  const compress=withoutExternal(native.compress??{});
-  const config={compress,storage:{unified:'legacy',sqliteAutoDownload:false},providers:{}};
   manager=new ComponentManager({root,bundled:path.join(__dirname,'components/bundled'),runner:path.join(__dirname,'engine-runner.cjs'),config,onProgress:progress});
   await manager.open();
   api=Object.fromEntries(['receive','prepare','rpc','flush'].map(method=>[method,(...args)=>manager.call(method,...args)]));
-  return {ready:true,configPath,component:manager.status()};
+  return {ready:true,component:manager.status()};
 }
 function rename(body,from,to,unwrap,pi,gateway){
   for(const message of body.messages??[])for(const part of Array.isArray(message.content)?message.content:[]){
@@ -56,11 +45,12 @@ async function dispatch(method,params){
   if(method==='tools/list')return {tools:[]};
   if(method==='runtime/open')return open(params.ownerKey);
   if(!api)throw Error('Runtime not open');
-  // Private adaptation API only. No model tool or settings action exposes
-  // component paths; a future trusted downloader must provide its expected hash.
+  // Settings can select the verified bundled release by tag. Component paths
+  // stay private to the worker and are never supplied by the settings page.
   if(method==='component/status')return manager.status();
   if(method==='component/versions')return manager.versions();
   if(method==='component/remove')return manager.removeVersion(params.id);
+  if(method==='component/activate-bundled')return manager.activateBundled(params.tag);
   if(method==='component/activate')return manager.activate(params);
   if(method==='component/rollback')return manager.rollback(params.id);
   if(method==='bridge/upload'){

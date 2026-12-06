@@ -23,9 +23,10 @@ const strings = {
     unavailable: '无法读取当前版本',
     checking: '正在检查上游稳定版…',
     current: version => '已是最新稳定版（' + version + '）。',
-    newer: (latest, active) => active
-      ? '上游已发布 ' + latest + '，当前继续使用本地版本 v' + active + '。'
-      : '上游已发布 ' + latest + '，当前继续使用本地版本。',
+    update: version => '更新到 ' + version,
+    newer: version => '最新稳定版 ' + version + ' 可以安装。旧版本可在「本地版本管理」中恢复。',
+    awaitingBundle: version => '上游已发布 ' + version + '。请更新 Cindy 插件包后再切换引擎。',
+    updated: version => '已启用 Bili 引擎 v' + version + '。',
     ahead: latest => '当前版本高于上游最新稳定版（' + latest + '）。',
     checkFailed: '无法检查更新，请稍后重试。',
     failed: '操作未完成，请稍后重试。',
@@ -33,9 +34,9 @@ const strings = {
     automaticRollback: '新版本启动或运行异常，已自动回退到可用版本。',
     guideTitle: '配置与授权说明',
     authLabel: '启用范围',
-    authDesc: '伙伴主对话在该伙伴的「主对话插件」中授权。独立任务在该任务的「任务插件」中单独选择 Billion Candy。',
-    configLabel: '原生配置',
-    configDesc: '仅读取 compress 段（支持 XDG_CONFIG_HOME），未配置时采用上游默认值，修改后于后台进程空闲重启时生效。',
+    authDesc: '伙伴主对话在该伙伴的「主对话插件」中授权。独立任务在该任务的「任务插件」中单独选择 billion-context。',
+    configLabel: '压缩配置',
+    configDesc: '直接填写所需的压缩选项，例如 preserveRecentMessages。支持 XDG_CONFIG_HOME。未配置时使用上游默认值，修改后在后台进程重启时生效。',
     phases: {
       opening: '正在读取组件状态…',
       validating: '正在校验组件完整性…',
@@ -69,9 +70,10 @@ const strings = {
     unavailable: 'Version unavailable',
     checking: 'Checking upstream stable releases…',
     current: version => 'Up to date with the latest stable release (' + version + ').',
-    newer: (latest, active) => active
-      ? 'Upstream ' + latest + ' is available. Continuing with local v' + active + '.'
-      : 'Upstream ' + latest + ' is available. Continuing with your local version.',
+    update: version => 'Update to ' + version,
+    newer: version => 'The latest stable release, ' + version + ', is ready to install. You can restore the previous version under Local versions.',
+    awaitingBundle: version => 'Upstream ' + version + ' is available. Update the Cindy plugin package to switch to this engine version.',
+    updated: version => 'Bili Engine v' + version + ' is now active.',
     ahead: latest => 'Current version is newer than the latest stable release (' + latest + ').',
     checkFailed: 'Could not check for updates. Please try again.',
     failed: 'Operation did not complete. Please try again.',
@@ -79,9 +81,9 @@ const strings = {
     automaticRollback: 'The newer component failed to start or run. A working version was restored.',
     guideTitle: 'Configuration & Scope',
     authLabel: 'Authorization',
-    authDesc: 'For a companion’s main chat, authorize Bili under “Main Chat Plugins”. For a standalone task, select Billion Candy in that task’s “Task Plugins” menu.',
-    configLabel: 'Native config',
-    configDesc: 'Reads only the compress section (supports XDG_CONFIG_HOME). Upstream defaults apply when absent; reloads after idle worker restart.',
+    authDesc: 'For a companion’s main chat, authorize Bili under “Main Chat Plugins”. For a standalone task, select billion-context in that task’s “Task Plugins” menu.',
+    configLabel: 'Compression config',
+    configDesc: 'Set compression options directly, such as preserveRecentMessages. Supports XDG_CONFIG_HOME. Uses upstream defaults when absent. Reloads after the worker restarts.',
     phases: {
       opening: 'Reading component status…',
       validating: 'Checking component integrity…',
@@ -140,11 +142,14 @@ async function init() {
   const notice = document.querySelector('#operation');
   const progress = document.querySelector('#progress');
   const check = document.querySelector('#check');
+  const update = document.querySelector('#update');
   const versions = document.querySelector('#versions');
   const versionCount = document.querySelector('#version-count');
   const versionList = document.querySelector('#version-list');
 
   let component = null;
+  let updateOffer = null;
+  let maintenanceActive = false;
   let busy = false;
 
   const setNotice = (text, tone = 'info') => {
@@ -180,6 +185,7 @@ async function init() {
 
   const setButtonsDisabled = disabled => {
     check.disabled = disabled;
+    update.disabled = disabled || update.hidden;
     for (const button of versionList.querySelectorAll('button')) {
       button.disabled = disabled;
     }
@@ -188,7 +194,12 @@ async function init() {
   renderMaintenance = state => {
     if (!state) return;
     component = state.component;
+    maintenanceActive = state.active;
     progress.hidden = !state.active;
+    if (updateOffer && component?.version !== updateOffer.current) {
+      updateOffer = null;
+      update.hidden = true;
+    }
     setButtonsDisabled(busy || state.active);
 
     if (state.active) {
@@ -202,6 +213,8 @@ async function init() {
 
     if (state.error) {
       setNotice(labels.failed, 'error');
+    } else if (state.phase === 'updated') {
+      setNotice(labels.updated(component.version), 'success');
     } else if (state.phase === 'removed') {
       setNotice(labels.removed, 'success');
     } else if (component?.lastRollback === 'MANUAL_ROLLBACK') {
@@ -328,7 +341,7 @@ async function init() {
   }
 
   async function run(action, { checking = false } = {}) {
-    if (busy) return;
+    if (busy || maintenanceActive) return;
     busy = true;
     setButtonsDisabled(true);
     if (checking) check.textContent = labels.checkingBtn;
@@ -341,11 +354,13 @@ async function init() {
     } finally {
       busy = false;
       check.textContent = labels.check;
-      setButtonsDisabled(false);
+      setButtonsDisabled(maintenanceActive);
     }
   }
 
   check.addEventListener('click', () => run(async () => {
+    updateOffer = null;
+    update.hidden = true;
     const state = await ask('maintenance-status', 65000);
     if (!state.ok) return;
     progress.hidden = false;
@@ -354,10 +369,15 @@ async function init() {
       const result = await ask('check-upstream');
       if (!result.ok) {
         setNotice(labels.checkFailed, 'error');
-      } else if (result.updateAvailable) {
-        setNotice(labels.newer(result.tag, component?.version ?? ''), 'info');
+      } else if (result.installable && component?.version === state.maintenance.component?.version) {
+        updateOffer = { tag: result.tag, current: component.version };
+        update.textContent = labels.update(result.tag);
+        update.hidden = false;
+        setNotice(labels.newer(result.tag), 'info');
       } else if (result.tag === 'v' + component?.version) {
         setNotice(labels.current(result.tag), 'success');
+      } else if (result.updateAvailable) {
+        setNotice(labels.awaitingBundle(result.tag), 'info');
       } else {
         setNotice(labels.ahead(result.tag), 'info');
       }
@@ -367,6 +387,10 @@ async function init() {
       progress.hidden = true;
     }
   }, { checking: true }));
+
+  update.addEventListener('click', () => {
+    if (updateOffer) void run(() => ask('update-component', 65000, updateOffer.tag));
+  });
 
   void run(() => ask('maintenance-status', 65000));
 }

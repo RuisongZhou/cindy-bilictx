@@ -8,14 +8,14 @@ import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {buildComponent} from '../scripts/component.mjs';
 import {createHost,startWorker,payloadEvent,root} from './harness.mjs';
-import {textConversation} from './fixtures.mjs';
+import {compressionTuning,textConversation} from './fixtures.mjs';
 
 const require=createRequire(import.meta.url);
 const {ComponentManager}=require('../src/native/component-manager.cjs');
 const {atomic,read,digest}=require('../src/native/component-store.cjs');
 const runner=path.join(root,'plugin/node/engine-runner.cjs');
 const expected=directory=>digest(fs.readFileSync(path.join(directory,'component.json')));
-const config={compress:{nudgeGrowthTokens:1000,preserveRecentMessages:2,preserveRecentTokens:200,minCompressRangeChars:1000,maxSummaryLength:3000,messageTimestamps:false},storage:{unified:'legacy',sqliteAutoDownload:false},providers:{}};
+const config={compress:compressionTuning,storage:{unified:'legacy',sqliteAutoDownload:false},providers:{}};
 
 // Two REAL upstream releases. No patched version exports, marker-only engines,
 // fake compress receipts, network or external credentials in the positive path.
@@ -35,8 +35,8 @@ async function fixture() {
     await component('v0.1.216',bundled);
     await component('v0.1.218',current);
     for(const name of ['worker.cjs','engine-runner.cjs'])fs.copyFileSync(path.join(root,'plugin/node',name),path.join(directory,'runtime',name));
-    fs.mkdirSync(path.join(directory,'config/billion-context'),{recursive:true});
-    fs.writeFileSync(path.join(directory,'config/billion-context/billion-context.json'),JSON.stringify(config));
+    fs.mkdirSync(path.join(directory,'config/billion-candy'),{recursive:true});
+    fs.writeFileSync(path.join(directory,'config/billion-candy/compress.jsonc'),JSON.stringify(compressionTuning));
     return {directory,bundled,current,entry:path.join(directory,'runtime/worker.cjs'),env:{PATH:process.env.PATH,HOME:directory,XDG_CONFIG_HOME:path.join(directory,'config'),BILLION_CANDY_TEST_ROOT:path.join(directory,'owners')}};
   } catch(error) {fs.rmSync(directory,{recursive:true,force:true});throw error;}
 }
@@ -172,7 +172,8 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
   const ownerKey=randomUUID();
   const env=f.env;
   let worker=startWorker(env,{entry:f.entry,timeoutMs:15000});
-  const hostFor=()=>createHost({worker,kv:{_nativeOwnerKey:ownerKey}});
+  let releaseTag='v0.1.219';
+  const hostFor=()=>createHost({worker,kv:{_nativeOwnerKey:ownerKey},latestRelease:()=>({tag_name:releaseTag})});
   try {
     const first=await worker.request('runtime/open',{ownerKey});
     assert.equal(first.result.component.version,'0.1.216');
@@ -186,9 +187,25 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     assert.equal(updated.maintenance.component.componentId,first.result.component.componentId);
     assert.equal(updated.maintenance.component.generation,first.result.component.generation);
     assert(!host.nodeCalls.some(value=>value.method.startsWith('bridge/')));
-    const installed=(await worker.request('component/activate',{directory:f.current,manifestSha256:expected(f.current)})).result;
-    assert.equal(installed.state,'activated');
+    const future=(await host.fromSettings({type:'check-upstream',reqId:'check-future'})).at(-1);
+    assert(future.updateAvailable);
+    assert.equal(future.installable,false);
+    const unavailable=(await host.fromSettings({type:'update-component',reqId:'update-future',id:releaseTag})).at(-1);
+    assert.equal(unavailable.ok,false);
+    assert.equal(unavailable.maintenance.component.version,'0.1.216');
+
+    releaseTag='v0.1.218';
+    const check=(await host.fromSettings({type:'check-upstream',reqId:'check-bundled'})).at(-1);
+    assert(check.installable);
+    assert.equal((await worker.request('component/status',{})).result.version,'0.1.216');
+    const applied=(await host.fromSettings({type:'update-component',reqId:'update-bundled',id:check.tag})).at(-1);
+    assert(applied.ok);
+    assert.equal(applied.maintenance.phase,'updated');
+    const installed=applied.maintenance.component;
     assert.equal(installed.version,'0.1.218');
+    const current=(await host.fromSettings({type:'check-upstream',reqId:'check-current'})).at(-1);
+    assert.equal(current.updateAvailable,false);
+    assert.equal(current.installable,false);
     const listed=(await host.fromSettings({type:'maintenance-status',reqId:'list-versions'})).at(-1);
     assert.deepEqual(listed.maintenance.versions.map(({version,active,restorable})=>({version,active,restorable})),[
       {version:'0.1.218',active:true,restorable:false},

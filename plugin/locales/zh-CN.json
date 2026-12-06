@@ -1,7 +1,7 @@
 {
-  "name": "Billion Candy",
+  "name": "billion-context",
   "description": "为已授权的伙伴主对话和单独启用的任务提供原生 Bili 上下文压缩。保留完整聊天记录，无需额外摘要模型。",
-  "whenToUse": "在当前已授权的会话中提交原生 Bili 压缩摘要，或查看 Billion Candy 压缩状态。",
+  "whenToUse": "在当前已授权的会话中提交原生 Bili 压缩摘要，或查看 billion-context 压缩状态。",
   "tools": {
     "compress": {
       "description": "使用当前提供的 Bili 消息引用提交由模型撰写的原生上下文压缩摘要。调用先暂存为 pending，在同一会话下一次仍获授权且历史未变更的请求中生效。",
@@ -13,7 +13,7 @@
       }
     },
     "status": {
-      "description": "查看 Billion Candy 原生压缩计数与运行状态，不含任何聊天正文或凭据。"
+      "description": "查看 billion-context 原生压缩计数与运行状态，不含任何聊天正文或凭据。"
     }
   }
 }
