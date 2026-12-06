@@ -4,7 +4,7 @@
   "name": "Billion Candy",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check Billion Candy compression status.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minCindyVersion": "0.1.161",
   "entry": "main.js",
   "readme": {
