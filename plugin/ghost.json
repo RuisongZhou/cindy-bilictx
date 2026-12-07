@@ -7,6 +7,7 @@
   "version": "0.1.6",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
+  "launch": "resident",
   "icon": "assets/icon.png",
   "readme": {
     "en": "README.md",
@@ -31,15 +32,39 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "伙伴主对话输入框下新增 Bili 状态栏，显示压缩后的上下文估算、Bili 窗口上限、累计已压缩的 token 数、本轮 Bili 处理耗时和模型上报的 token 用量。",
+  "releaseNotes": "伙伴主对话用量读取 Cindy 已保存的实测 Token 和缓存记录，小窗打开时会自动更新。对已确认只有一次模型请求的 Codex 回复，可以按实测用量和模型窗口估算上下文占用。",
   "mcpApps": {
+    "ui": {
+      "resources": [
+        { "uri": "ui://bili-turn-usage", "file": "ui/usage.html", "initialHeight": 260 }
+      ],
+      "tools": {
+        "read_turn_usage": { "visibility": ["app"] }
+      }
+    },
     "host": {
+      "views": [
+        { "id": "turn-usage", "title": "Token usage", "resourceUri": "ui://bili-turn-usage", "scope": "task" },
+        { "id": "context-window", "title": "Context window", "resourceUri": "ui://bili-turn-usage", "scope": "task" }
+      ],
       "contributions": [
+        {
+          "id": "bili-usage",
+          "position": "statusbar",
+          "kind": "button",
+          "title": "Token usage",
+          "view": "turn-usage",
+          "presentation": "popover",
+          "visible": false
+        },
         {
           "id": "bili-context",
           "position": "statusbar",
-          "kind": "status",
-          "title": "Bili",
+          "kind": "button",
+          "title": "Context window",
+          "view": "context-window",
+          "arguments": { "view": "context" },
+          "presentation": "popover",
           "visible": false
         }
       ]
@@ -48,7 +73,8 @@
   "sessionContext": true,
   "agent": {
     "tasks": true,
-    "targets": true
+    "targets": true,
+    "hostTools": ["history"]
   },
   "node": {
     "entry": "node/worker.cjs",
@@ -57,6 +83,15 @@
     "inheritEnv": false
   },
   "tools": [
+    {
+      "name": "read_turn_usage",
+      "description": "Read token usage and context metrics for the companion chat bound to this popover.",
+      "parameters": {
+        "type": "object",
+        "properties": { "view": { "type": "string", "enum": ["context", "history"] } },
+        "additionalProperties": false
+      }
+    },
     {
       "name": "compress",
       "description": "Submit a model-written summary for native Bili context compression using the offered message refs. Returns pending and applies on the next authorized request in the same conversation if its history is unchanged.",

@@ -26,23 +26,34 @@ async function smoke(api) {
 }
 
 async function main() {
-  const {directory, info, stateRoot, config, probe} = workerData;
-  for (const name of ['home','config','data','state','cache','tmp','anchors']) fs.mkdirSync(path.join(stateRoot,name),{recursive:true,mode:0o700});
+  const {directory, info, stateRoot, config, probe, diagnostics} = workerData;
   const configFile = path.join(stateRoot,'native-config.json');
-  fs.writeFileSync(configFile, JSON.stringify(config), {mode:0o600});
+  if (diagnostics) {
+    // Raw disk reads remain available with persistence disabled. This also
+    // prevents detail lookups from taking the native load-and-rewrite path.
+    process.env.BILI_PERSIST = '0';
+    process.env.BILI_STORAGE_UNIFIED = 'legacy';
+  } else {
+    for (const name of ['home','config','data','state','cache','tmp','anchors']) fs.mkdirSync(path.join(stateRoot,name),{recursive:true,mode:0o700});
+    fs.writeFileSync(configFile, JSON.stringify(config), {mode:0o600});
+  }
   Object.assign(process.env, {HOME:path.join(stateRoot,'home'), XDG_CONFIG_HOME:path.join(stateRoot,'config'), XDG_DATA_HOME:path.join(stateRoot,'data'), XDG_STATE_HOME:path.join(stateRoot,'state'), XDG_CACHE_HOME:path.join(stateRoot,'cache'), TMPDIR:path.join(stateRoot,'tmp'), BILI_CONFIG_FILE:configFile});
   const module = require(path.join(directory,'engine.cjs'));
-  if (!isDeepStrictEqual(module.componentInfo, info) || typeof module.createNativeEngine!=='function') throw Error('Component identity mismatch');
-  const api = await module.createNativeEngine();
-  for (const name of ['receive','prepare','rpc','flush']) if (typeof api[name]!=='function') throw Error('Engine ABI mismatch');
-  const tools = await api.rpc('tools/list');
-  if (!tools.tools?.some(tool=>tool.name==='compress'&&tool.inputSchema)) throw Error('Native tools missing');
+  if (!isDeepStrictEqual(module.componentInfo, info)) throw Error('Component identity mismatch');
+  const api = diagnostics ? module.createDiagnostics() : await module.createNativeEngine();
+  const methods = diagnostics ? ['overview','sessions','sessionDetail'] : ['receive','prepare','rpc','flush'];
+  for (const name of methods) if (typeof api[name]!=='function') throw Error('Engine ABI mismatch');
+  if (!diagnostics) {
+    const tools = await api.rpc('tools/list');
+    if (!tools.tools?.some(tool=>tool.name==='compress'&&tool.inputSchema)) throw Error('Native tools missing');
+    if (info.adapterVersion && typeof module.createDiagnostics !== 'function') throw Error('Diagnostics ABI mismatch');
+  }
   const checked = probe ? await smoke(api) : undefined;
   let queue=Promise.resolve();
   parentPort.on('message', ({id,method,args}) => {
     queue=queue.then(async()=>{
       try {
-        if (!['receive','prepare','rpc','flush'].includes(method)) throw Error('Unknown engine method');
+        if (!methods.includes(method)) throw Error('Unknown engine method');
         parentPort.postMessage({id,result:await api[method](...args)});
       } catch { parentPort.postMessage({id,error:true}); }
     });

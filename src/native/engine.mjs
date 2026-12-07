@@ -3,10 +3,13 @@ import { countSystemAndToolsTokens, createEngineContext } from '../../upstream/b
 import { loadOptions } from '../../upstream/billion-context/src/config.ts';
 import { estimateCoreMessages } from '../../upstream/billion-context/src/preflight.ts';
 import { countLoadedToolTokens } from '../../upstream/billion-context/src/server/budget.ts';
+import { buildSessionCacheReport, recordCacheFoldsFromBlocks, recordContextObservation } from '../../upstream/billion-context/src/cache-ledger.ts';
+import { buildContextView } from '../../upstream/billion-context/src/context-view.ts';
+import { buildOverview, buildSessionDetail, buildSessionList } from '../../upstream/billion-context/src/web/sessions-data.ts';
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig } from '../../upstream/billion-context/src/compress-settings.ts';
 import { prepareAnthropic } from '../../upstream/billion-context/src/server/prepare-anthropic.ts';
 import { handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
-import { flushAllSessions, getSessionAsync, markDirty, storeEffectiveConfig, withSessionLock } from '../../upstream/billion-context/src/session.ts';
+import { flushAllSessions, getSessionAsync, listSessions, markDirty, storeEffectiveConfig, withSessionLock } from '../../upstream/billion-context/src/session.ts';
 import { detectWireFormat, anthropicToCore, openaiToCore, responsesToCore, googleToCore, extractSystem } from 'acp-kernel/wire';
 
 // The build injects the identity of the exact source used for this component.
@@ -16,6 +19,18 @@ export const componentInfo = __BILI_COMPONENT_INFO__;
 function capture() {
   return { statusCode: 200, setHeader() {}, writeHead(status) { this.statusCode = status; },
     end(text) { this.value = JSON.parse(String(text)); } };
+}
+
+function sessionSummary(session, live) {
+  const { id, label, model, protocol, requests, lastSeen, contextBest, contextWindow,
+    contextTokens, contextTokensSource, blocks, tokensSaved } = session;
+  return {
+    id, label, model, protocol, requests, lastSeen, blocks, tokensSaved,
+    live,
+    context: contextBest ?? (contextTokens > 0
+      ? { tokens: contextTokens, kind: contextTokensSource ?? 'estimate' } : undefined),
+    contextWindow,
+  };
 }
 
 export async function createNativeEngine() {
@@ -36,7 +51,7 @@ export async function createNativeEngine() {
         : undefined;
       return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens};
     },
-    async prepare({ sessionId, request, transport }) {
+    async prepare({ sessionId, request, transport, label }) {
       const parsed = structuredClone(request);
       const model = parsed.model;
       const settings = resolveCompress(engine.opts.routes, undefined, model, engine.opts.compress);
@@ -47,11 +62,11 @@ export async function createNativeEngine() {
       recordPluginSession(sessionId, sessionId);
       const metadata = preparePluginWireMetadata(Buffer.from(JSON.stringify(request)), request);
       const view = await withSessionLock(session, async () => {
+        if (label) session.meta.label = label;
         storeEffectiveConfig(session, config);
         const result = await prepareAnthropic(parsed, { headers: { 'x-bili-plugin': 'cindy' } }, engine.opts, engine.core, config,
           resolveCompressPrompts(settings), surface.surface, engine.log, session, true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
         rememberPluginMessages(session.id, result.processedMessages, result.originalMessages, result.nudge, metadata);
-        markDirty(session);
         const outgoing = JSON.parse(result.body);
         let context;
         const estimate = session.stats.lastLocalTextEstimate;
@@ -66,7 +81,30 @@ export async function createNativeEngine() {
             windowLimit: config.modelContextLimit,
             compressedTokens: session.state.stats.tokensCompressed,
           };
+          try {
+            // The inline adapter has no response relay to detect newly
+            // committed blocks. Feed those native blocks to Bili's ledger.
+            recordCacheFoldsFromBlocks(session, session.state.blocks);
+            const native = buildContextView({
+              nudge: result.nudge, session, systemPromptTokens: after, limit: config.modelContextLimit,
+            });
+            const folds = native?.folds ?? (session.state.blocks.length
+              ? buildSessionCacheReport(session).folds.slice(-3).reverse().map(({ at, S, sigma }) => ({ at, s: S, sigma }))
+              : []);
+            context.foldCount = session.state.blocks.length;
+            // Only display metadata crosses the worker boundary.
+            context.recentFolds = folds.slice(0, 3).map(({ at, s, sigma }) => ({
+              at, originalTokens: s, summaryTokens: sigma,
+            }));
+            if (typeof model === 'string' && model) session.metadata.lastModel = model;
+            session.metadata.effectiveContextLimit = config.modelContextLimit;
+            recordContextObservation(session, context.windowTokens, 'estimate');
+          } catch {
+            // A ledger or breakdown failure leaves the original request and
+            // the native input estimate available.
+          }
         }
+        markDirty(session);
         return { request: outgoing, ranges: result.nudge?.compressibleRanges ?? [],
           blocks: session.state.blocks.filter(block => block.active).length, context };
       });
@@ -86,6 +124,59 @@ export async function createNativeEngine() {
         { core: engine.core, config: globalConfig, log: engine.log, inlineLane: true });
       return { content: [{ type: 'text', text: JSON.stringify(res.value) }], isError: res.statusCode >= 400 || res.value.ok === false };
     },
-    flush: flushAllSessions,
+    async flush() {
+      await flushAllSessions();
+      return listSessions().filter(session => !session.restored).map(session => session.id);
+    },
+  };
+}
+
+// The reader runs in its own isolate against flushed records. The writer
+// supplies resident IDs so the same disk rows can still be filtered by status.
+export function createDiagnostics() {
+  return {
+    async overview(liveIds) {
+      const [o, sessions] = await Promise.all([buildOverview(), buildSessionList()]);
+      const live = new Set(liveIds);
+      return {
+        sessions: o.sessions, live: sessions.filter(session => live.has(session.id)).length,
+        requests: o.requests, blocks: o.blocks, foldsTotal: o.foldsTotal,
+        grossSavedTotal: o.grossSavedTotal, savedEstimated: o.savedEstimated, netSavedTotal: o.netSavedTotal,
+        hasFoldData: o.hasFoldData, repayTotal: o.repayTotal, summaryCostTotal: o.summaryCostTotal,
+        hitPct: o.hitPct, inputTokens: o.inputTokens, cachedTokens: o.cachedTokens, outputTokens: o.outputTokens,
+        missNewTotal: o.missNewTotal, missCompTotal: o.missCompTotal, missTtlTotal: o.missTtlTotal,
+        missInputTotal: o.missInputTotal, missSplitUsdTotal: o.missSplitUsdTotal,
+        costUsdTotal: o.costUsdTotal, costUsdSplitTotal: o.costUsdSplitTotal,
+        savedUsdTotal: o.savedUsdTotal, savedUsdGrossTotal: o.savedUsdGrossTotal, paybackUsdTotal: o.paybackUsdTotal,
+        byProtocol: o.byProtocol,
+      };
+    },
+    async sessions(liveIds, { q, state, page, pageSize }) {
+      const sessions = await buildSessionList();
+      const live = new Set(liveIds);
+      const term = q.trim().toLowerCase();
+      const filtered = sessions.filter(session =>
+        (!state || live.has(session.id) === (state === 'live')) &&
+        [session.title, session.label, session.id].some(value => value?.toLowerCase().includes(term)));
+      return { page, pageSize, total: filtered.length, unfilteredTotal: sessions.length,
+        sessions: filtered.slice((page - 1) * pageSize, page * pageSize)
+          .map(session => sessionSummary(session, live.has(session.id))) };
+    },
+    async sessionDetail(liveIds, id) {
+      const detail = await buildSessionDetail(id);
+      if (!detail) return null;
+      const { inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, netSaved, costUsd, storageMode } = detail;
+      return {
+        ...sessionSummary(detail, liveIds.includes(id)), inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, netSaved,
+        costUsd: costUsd?.total, storageMode,
+        folds: (detail.ledger?.folds ?? []).slice(-20).reverse()
+          .map(({ seq, at, S, sigma, savedSoFar }) => ({ seq, at, originalTokens: S, summaryTokens: sigma, savedSoFar })),
+        compressionBlocks: detail.blockDetails.slice(-30).reverse()
+          .map(({ blockId, tier, active, createdAt, compressedTokens, summaryTokens, effectiveMessageCount }) =>
+            ({ blockId, tier, active, createdAt, compressedTokens, summaryTokens, effectiveMessageCount })),
+        usageSamples: (detail.ledger?.lines ?? []).slice(-15).reverse()
+          .map(({ seq, at, input, cached, output, hitPct }) => ({ seq, at, input, cached, output, hitPct })),
+      };
+    },
   };
 }

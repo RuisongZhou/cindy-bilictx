@@ -44,7 +44,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
 }
 
 export function createHost({ kv = {}, resolveSession = () => { throw Error('Unavailable target'); }, worker,
-  latestRelease = () => ({ tag_name: 'v9.9.9' }), contextStatus = false } = {}) {
+  latestRelease = () => ({ tag_name: 'v9.9.9' }), contextStatus = false, modelCatalog = [], chatHistory, now = Date.now } = {}) {
   let listener, channel;
   const host = { kv: { ...kv }, verdicts: [], nodeCalls: [], nodeReplies: [], summaries: [], posts: [] };
   const cindy = {
@@ -63,13 +63,18 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
     } },
     fetch: async () => ({ ok: true, status: 200, body: JSON.stringify(latestRelease()) }),
   };
+  if (chatHistory) cindy.host = { call: chatHistory };
   if (contextStatus) {
     host.contributions = new Map();
-    cindy.ping = async () => ({ nativeUiConsumers: [{ id: 'bili-context', sessionId: 'canonical' }] });
+    host.usageContributions = new Map();
+    cindy.ping = async () => ({
+      nativeUiConsumers: ['bili-context', 'bili-usage'].map(id => ({ id, sessionId: 'canonical' })),
+    });
     cindy.request = async () => ({ context: { locale: 'zh-CN' } });
     cindy.ui = {
       async updateContribution(id, build, { sessionId }) {
-        host.contributions.set(sessionId, build());
+        const output = id === 'bili-usage' ? host.usageContributions : host.contributions;
+        output.set(sessionId, build());
       },
     };
   }
@@ -79,7 +84,10 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
   }
   vm.runInNewContext(readFileSync(path.join(root, 'plugin/main.js'), 'utf8'), {
     cindy, crypto: webcrypto, BroadcastChannel: Channel,
+    Date: class extends Date { static now() { return now(); } },
+    setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
     fetch: async (url, options) => {
+      if (url === '/agent-models') return { json: async () => ({ ok: true, models: modelCatalog }) };
       if (url === '/kv') {
         if (options?.method === 'PUT') host.kv = JSON.parse(options.body);
         return { json: async () => structuredClone(host.kv) };

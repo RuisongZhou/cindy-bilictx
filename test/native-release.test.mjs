@@ -13,7 +13,7 @@ test('formal package: native folding in main chats and individually selected tas
   fs.writeFileSync(path.join(directory,'config/billion-candy/compress.jsonc'),'// Compression only\n'+JSON.stringify(compressionTuning));
   const env={PATH:process.env.PATH,HOME:directory,XDG_CONFIG_HOME:path.join(directory,'config'),BILLION_CANDY_TEST_ROOT:path.join(directory,'data')};
   let worker=startWorker(env);
-  const resolveSession=id=>id==='canonical'?{kind:'bot',id:'synthetic-bot'}:id==='unknown'?undefined:{kind:'task',id};
+  const resolveSession=id=>id==='canonical'?{kind:'bot',id:'synthetic-bot',label:'Synthetic Companion'}:id==='unknown'?undefined:{kind:'task',id};
   const host=createHost({worker,kv:{legacyPreference:'preserved'},resolveSession,contextStatus:true});
   const selectedTasks=new Set(['selected-task']);
   // Mirror Cindy's dispatch boundary: an unselected task's body never reaches the plugin.
@@ -27,7 +27,21 @@ test('formal package: native folding in main chats and individually selected tas
   const endTurn = (usage, sessionId='canonical', dropped=0) => ({
     type:'event', name:'did-turn-end', data:{sessionId,usage}, dropped,
   });
+  const readUsage = async (host, sessionId='canonical') => {
+    const [reply] = await host.emit({
+      type:'tool-call', tool:'read_turn_usage', callId:randomUUID(), args:{session_context:{session_id:sessionId}},
+    });
+    return JSON.parse(reply.result.content[0].text);
+  };
   try{
+    await host.emit({type:'ui-consumers',consumers:['canonical','ordinary-task','unknown']
+      .map(sessionId=>({id:'bili-context',sessionId}))});
+    await new Promise(setImmediate);
+    assert.equal(host.contributions.get('canonical').title,'上下文 —');
+    assert.equal(host.contributions.get('ordinary-task').visible,false);
+    assert.equal(host.contributions.get('unknown').visible,false);
+    assert.deepEqual(await readUsage(host),{});
+    assert.equal(host.nodeCalls.length,0);
     assert.equal((await host.emit(payloadEvent('unknown',raw)))[0].action,'allow');assert.equal(host.nodeCalls.length,0);
     await host.emit(startTurn());
     const first=(await host.emit(payloadEvent('canonical',raw,{deadlineMs:5000})))[0];assert.equal(first.action,'transform');
@@ -40,10 +54,14 @@ test('formal package: native folding in main chats and individually selected tas
     assert(prepared.context.windowTokens>0);
     assert(prepared.context.windowLimit>0);
     assert.equal(prepared.context.compressedTokens,0);
+    assert.deepEqual(prepared.context.recentFolds,[]);
     const initialStatus=host.contributions.get('canonical');
     assert.equal(initialStatus.visible,true);
-    assert.match(initialStatus.title,/上下文 ≈.* \/ .*累计压缩 0 tokens/);
-    assert.match(initialStatus.title,/处理 \d+ ms/);
+    assert.match(initialStatus.title,/^上下文 \d+%$/);
+    const initialContext = (await readUsage(host)).context;
+    assert.equal(initialContext.used, prepared.context.windowTokens);
+    assert.equal(initialContext.limit, prepared.context.windowLimit);
+    assert.equal(initialContext.compressed, 0);
     const content=JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'FORMAL_NATIVE_SUMMARY: Artificial modules were reviewed and their generated checks completed. Preserve the latest exchange and continue.'}]);
     const before=host.nodeCalls.length;
     const pending=(await host.emit({type:'tool-call',tool:'compress',callId:randomUUID(),args:{content,session_context:{session_id:'canonical'}}}))[0];
@@ -57,18 +75,39 @@ test('formal package: native folding in main chats and individually selected tas
     const foldedContext=foldedReply.context;
     assert(foldedContext.compressedTokens>0);
     assert(foldedContext.windowTokens<prepared.context.windowTokens);
+    assert.equal(foldedContext.foldCount,1);
+    assert.equal(foldedContext.recentFolds.length,1);
+    const [fold]=foldedContext.recentFolds;
+    assert(fold.at>0);
+    assert(fold.originalTokens>fold.summaryTokens && fold.summaryTokens>0);
+    const liveOverview=(await host.fromSettings({type:'native-overview',reqId:'live-overview'}))[0];
+    assert.equal(liveOverview.ok,true);
+    assert.equal(liveOverview.overview.sessions,1);
+    assert.equal(liveOverview.overview.live,1);
+    assert.equal(liveOverview.overview.requests,2);
+    assert.equal(liveOverview.overview.foldsTotal,1);
+    assert.equal(liveOverview.overview.hasFoldData,false);
+    assert.equal(liveOverview.overview.hitPct,null);
+    assert(!JSON.stringify(liveOverview).includes('FORMAL_NATIVE_SUMMARY'));
     const foldedStatus=host.contributions.get('canonical');
-    assert.notEqual(foldedStatus.title,initialStatus.title);
-    const elapsed = prepared.processingMs + foldedReply.processingMs;
-    const elapsedLabel = elapsed < 1000 ? `${Math.round(elapsed)} ms` : `${(elapsed / 1000).toFixed(2)} s`;
-    assert(foldedStatus.title.endsWith('处理 '+elapsedLabel));
+    const foldedMetrics = (await readUsage(host)).context;
+    assert.equal(foldedStatus.title, `上下文 ${foldedMetrics.percent}%`);
+    assert.equal(foldedMetrics.processingMs, prepared.processingMs + foldedReply.processingMs);
+    assert.equal(foldedMetrics.compressed, foldedContext.compressedTokens);
+    assert.deepEqual(foldedMetrics.recentFolds, [fold]);
     const usage={inputTokens:12000,outputTokens:450,cacheReadTokens:8000,cacheCreationTokens:200};
     await host.emit(endTurn(usage,'another-chat'));
     assert.equal(host.contributions.get('canonical'),foldedStatus);
     await host.emit(endTurn(usage));
-    assert.match(host.contributions.get('canonical').title,/本轮 12K 入 \/ 450 出 \/ 8K 缓读 \/ 200 缓写$/);
+    assert.equal(host.usageContributions.get('canonical').title,'20.7K tok · 缓存命中 39.6%');
+    const measuredTurn = {input:12000,output:450,cached:8000,created:200,total:20650,hitPct:100*8000/20200};
+    assert.deepEqual((await readUsage(host)).turn,measuredTurn);
+    assert.deepEqual((await readUsage(host)).history,{ ...measuredTurn, turns: 1, cacheTurns: 1 });
+    await host.emit(endTurn(usage));
+    assert.equal((await readUsage(host)).history.turns,1);
+    assert.deepEqual(await readUsage(host,'another-chat'),{});
     await host.emit(startTurn());
-    assert.doesNotMatch(host.contributions.get('canonical').title,/本轮|处理/);
+    assert.equal((await readUsage(host)).context.processingMs,undefined);
     await host.emit({type:'ui-consumers',consumers:[{id:'bili-context',sessionId:'canonical'},{id:'bili-context',sessionId:'another-chat'},{id:'bili-context',sessionId:'selected-task'}]});
     assert.equal(host.contributions.get('another-chat').visible,false);
 
@@ -93,12 +132,57 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal((await sendTask('selected-task',next)).request,next);
     assert.equal((await sendTask('unselected-task',next)).request,next);
     assert.equal(host.nodeCalls.length,beforeDisabled);
+    const dashboard=(await host.fromSettings({type:'dashboard',reqId:'dashboard'}))[0];
+    assert.deepEqual(Array.from(dashboard.sessions, item=>item.id),['selected-task','canonical']);
+    assert.equal(dashboard.sessions[1].context.foldCount,1);
+    assert.equal(dashboard.stats.transforms,4);
+    assert.equal(dashboard.stats.inputTokens,12000);
+    assert.equal(dashboard.stats.cacheReadTokens,8000);
+    assert.equal(dashboard.protocols[0].requests,4);
+    assert.equal(dashboard.protocols[0].folds,2);
+    assert(dashboard.stats.recentRecovered>0);
+    assert.equal(dashboard.sessions[1].usage.outputTokens,450);
+    assert(dashboard.events.some(event=>event.state==='folded' && event.sessionId==='canonical'));
+    assert(!JSON.stringify(dashboard).includes('FORMAL_NATIVE_SUMMARY'));
+    assert(!JSON.stringify(dashboard).includes(raw.messages[1].content));
+    assert.equal(host.nodeCalls.length,beforeDisabled);
     // A new worker and browser instance must restore only this owner's lineage.
     await worker.stop();worker=startWorker(env);
-    const restored=createHost({worker,kv:host.kv,resolveSession,contextStatus:true});
+    const restored=createHost({worker,kv:host.kv,resolveSession,contextStatus:true,modelCatalog:[
+      {id:'synthetic',agent:'codex',providerId:'fixture-a',contextWindow:500000},
+      {id:'synthetic',agent:'codex',providerId:'fixture-b',contextWindow:270000},
+    ]});
+    const restoredUsage = await readUsage(restored);
+    assert.equal(restoredUsage.turn,undefined);
+    assert.deepEqual(restoredUsage.history,{ ...measuredTurn, turns: 1, cacheTurns: 1 });
+    assert(!restored.nodeCalls.some(call => call.method === 'runtime/open'));
+    const diskOverview=(await restored.fromSettings({type:'native-overview',reqId:'disk-overview'}))[0];
+    assert.equal(diskOverview.ok,true);
+    assert.equal(diskOverview.overview.sessions,2);
+    assert.equal(diskOverview.overview.live,0);
+    assert.equal(diskOverview.overview.requests,4);
+    assert.equal(diskOverview.overview.foldsTotal,2);
+    const history = (await restored.fromSettings({type:'native-sessions',reqId:'history',query:{state:'history'}}))[0];
+    assert.equal(history.ok,true);
+    assert.equal(history.result.total,2);
+    const companion = history.result.sessions.find(session=>session.label==='Synthetic Companion');
+    assert(companion);
+    assert.equal(companion.live,false);
+    assert.equal(companion.requests,2);
+    assert.equal(companion.id,foldedReply.nativeSessionId);
+    const byName = (await restored.fromSettings({type:'native-sessions',reqId:'by-name',query:{q:'Synthetic Companion'}}))[0];
+    assert.equal(byName.result.total,1);
+    const detail = (await restored.fromSettings({type:'native-session-detail',reqId:'history-detail',id:companion.id}))[0];
+    assert.equal(detail.ok,true);
+    assert.equal(detail.result.id,companion.id);
+    assert.equal(detail.result.compressionBlocks.length,1);
+    assert(detail.result.compressionBlocks[0].compressedTokens>detail.result.compressionBlocks[0].summaryTokens);
+    assert(!JSON.stringify(detail).includes('FORMAL_NATIVE_SUMMARY'));
+    assert(!JSON.stringify(detail).includes(raw.messages[1].content));
     const again=(await restored.emit(payloadEvent('canonical',next,{deadlineMs:5000})))[0];assert.equal(again.action,'transform');assert(JSON.stringify(again.request).includes('FORMAL_NATIVE_SUMMARY'));
     const restoredContext=restored.nodeReplies.find(r=>r.method==='bridge/prepare').reply.result.context;
     assert.equal(restoredContext.compressedTokens,foldedContext.compressedTokens);
+    assert.deepEqual(restoredContext.recentFolds,foldedContext.recentFolds);
     assert.equal(restored.contributions.get('canonical').visible,true);
     await restored.emit(endTurn(usage));
     assert.doesNotMatch(restored.contributions.get('canonical').title,/本轮/);
@@ -108,25 +192,149 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal(reenabled.action,'transform');assert(JSON.stringify(reenabled.request).includes('TASK_NATIVE_SUMMARY'));
     const edited=structuredClone(next);edited.messages[0].content+=' HISTORICAL_REVISION';
     const rebuilt=(await restored.emit(payloadEvent('canonical',edited,{deadlineMs:5000})))[0];assert.equal(rebuilt.action,'transform');assert(!JSON.stringify(rebuilt.request).includes('FORMAL_NATIVE_SUMMARY'));
-    assert.match(restored.contributions.get('canonical').title,/累计压缩 0 tokens/);
+    assert.equal((await readUsage(restored)).context.compressed,0);
+    assert.deepEqual((await readUsage(restored)).context.recentFolds,[]);
     await restored.emit(endTurn(usage,'canonical',1));
-    assert.doesNotMatch(restored.contributions.get('canonical').title,/本轮|处理/);
+    assert.equal((await readUsage(restored)).context.processingMs,undefined);
+    assert.equal((await readUsage(restored)).history.turns,1);
     // Other protocols really enter the native decoder, but never masquerade as folding.
     const responses={model:'synthetic',input:[{role:'user',content:[{type:'input_text',text:'Synthetic Responses receipt'}]}]};
     const originalResponses=JSON.stringify(responses);
     await restored.emit(startTurn());
-    assert.equal((await restored.emit(payloadEvent('canonical',responses,{deadlineMs:5000})))[0].action,'allow');
+    const responsesEvent=payloadEvent('canonical',responses,{deadlineMs:5000});
+    responsesEvent.data.route={agentKind:'codex',providerId:'fixture-a',model:'synthetic'};
+    assert.equal((await restored.emit(responsesEvent))[0].action,'allow');
+    await new Promise(setImmediate);
     assert.equal(JSON.stringify(responses),originalResponses);
-    assert.match(restored.contributions.get('canonical').title,/^Bili · 解析 \d+ ms · 请求输入 ≈[1-9]\d* tokens$/);
+    assert.equal(restored.contributions.get('canonical').title,'上下文 —');
+    assert.equal((await readUsage(restored)).context.limit,500000);
+    assert.equal((await readUsage(restored)).context.percent,undefined);
+    assert.match(restored.usageContributions.get('canonical').title,/^输入 ≈[1-9]\d* tok$/);
     await restored.emit(endTurn({ inputTokens:500, outputTokens:20 }));
-    assert.match(restored.contributions.get('canonical').title,/本轮 500 入 \/ 20 出$/);
+    assert.deepEqual((await readUsage(restored)).turn,{input:500,output:20});
+    assert.deepEqual((await readUsage(restored)).history,{
+      input:12500,output:470,cached:8000,created:200,turns:2,cacheTurns:1,hitPct:measuredTurn.hitPct,
+    });
+    assert.equal(restored.usageContributions.get('canonical').title,'Token 用量');
     await restored.emit(startTurn());
-    assert.equal(restored.contributions.get('canonical').visible,false);
+    assert.equal(restored.contributions.get('canonical').title,'上下文 —');
     await restored.emit(endTurn(usage));
-    assert.equal(restored.contributions.get('canonical').visible,false);
+    assert.equal((await readUsage(restored)).history.turns,2);
+    await restored.emit(startTurn());
+    assert.equal((await restored.emit(responsesEvent))[0].action,'allow');
+    await restored.emit(endTurn({inputTokens:2000,outputTokens:30,cacheReadTokens:8000}));
+    assert.deepEqual((await readUsage(restored)).history,{
+      input:14500,output:500,cached:16000,created:200,turns:3,cacheTurns:2,hitPct:100*16000/30200,
+    });
+    const changedModel=payloadEvent('canonical',responses,{deadlineMs:5000});
+    changedModel.data.route={agentKind:'codex',providerId:'fixture-a',model:'unlisted'};
+    assert.equal((await restored.emit(changedModel))[0].action,'allow');
+    await new Promise(setImmediate);
+    assert.equal((await readUsage(restored)).context.limit,undefined);
     const status=(await restored.fromSettings({type:'status',reqId:'status'}))[0].stats;
     assert.equal(status.format,'responses');assert.equal(status.state,'received');
+
+    const withImage = structuredClone(raw);
+    const last = withImage.messages.at(-1);
+    last.content = [
+      {type:'text',text:last.content},
+      {type:'image',source:{type:'base64',media_type:'image/png',
+        data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII='}},
+    ];
+    for (const [id, body] of [['text-only', raw], ['with-image', withImage]]) {
+      const [verdict] = await restored.emit(payloadEvent(id, body, {deadlineMs:5000}));
+      assert.equal(verdict.action,'transform');
+    }
+    const [textReply, imageReply] = restored.nodeReplies.filter(r=>r.method==='bridge/prepare')
+      .slice(-2).map(r=>r.reply.result);
+    assert(imageReply.context.windowTokens > textReply.context.windowTokens);
+    const imageDetail = (await restored.fromSettings({
+      type:'native-session-detail', reqId:'image-detail', id:imageReply.nativeSessionId,
+    }))[0].result;
+    assert.equal(imageDetail.context.tokens,imageReply.context.windowTokens);
   }finally{await worker.stop();fs.rmSync(directory,{recursive:true,force:true});}
+});
+
+test('companion popovers use saved Cindy usage without a turn-end event', async () => {
+  let now = Date.now();
+  let recent;
+  let older;
+  let historyDenied = false;
+  const message = (id, clientId, agentMeta) => ({
+    id, sessionId:'canonical', clientId, role:agentMeta ? 'assistant' : 'user',
+    createdAt:new Date(now).toISOString(), agentMeta, content:'private chat text stays in Cindy',
+  });
+  const first = message('s1','a1',{
+    turnCompleted:true, replyToClientId:'u1',
+    turnUsageDetails:{inputTokens:253,outputTokens:6,cacheReadTokens:96512,cacheCreateTokens:0,
+      model:'synthetic',providerId:'test-provider',trace:{requests:1}},
+  });
+  const second = message('s2','a2',{
+    turnCompleted:true, replyToClientId:'u2',
+    turnUsageDetails:{inputTokens:800,outputTokens:400,cacheReadTokens:400,cacheCreateTokens:20,
+      model:'synthetic',providerId:'test-provider',trace:{requests:2}},
+  });
+  recent = [first,message('r1','u1')];
+  older = [first];
+  const queries = [];
+  const host = createHost({ contextStatus:true, now:()=>now,
+    resolveSession:id=>id==='canonical'?{kind:'bot',id:'synthetic-bot'}:{kind:'task',id},
+    modelCatalog:[{id:'synthetic',agent:'codex',providerId:'test-provider',contextWindow:500000}],
+    async chatHistory(server, tool, args) {
+      assert.equal(server,'cindy_helper');
+      assert.equal(tool,'get_chat_history');
+      assert.deepEqual(Array.from(args.session_ids),['canonical']);
+      queries.push(args);
+      if (historyDenied) return {isError:true,content:[{
+        type:'text',text:JSON.stringify({ok:false,errorCode:'PERMISSION_DENIED'}),
+      }]};
+      const messages = args.roles.includes('user') ? recent
+        : args.cursor ? older : [second, {...second, id:'dup', clientId:'duplicate'}];
+      const nextCursor = !args.roles.includes('user') && !args.cursor ? 'older' : null;
+      return {content:[{type:'text',text:JSON.stringify({ok:true,messages,nextCursor,sessions:{canonical:{agentKind:'codex'}}})}]};
+    },
+  });
+  const read = async (view, sessionId='canonical') => {
+    const [reply] = await host.emit({type:'tool-call',tool:'read_turn_usage',callId:randomUUID(),args:{
+      view, session_context:{session_id:sessionId},
+    }});
+    assert(!JSON.stringify(reply).includes('private chat text'));
+    return JSON.parse(reply.result.content[0].text);
+  };
+  await new Promise(setImmediate);
+  assert.equal(queries.length,1,'mount only reads the recent page');
+  assert.equal(host.usageContributions.get('canonical').visible,true,'saved usage appears before opening a popover');
+  assert.deepEqual(await read('history','unrelated'),{});
+  const settled = await read();
+  assert.equal(settled.turn.total,96771);
+  assert.equal(settled.turn.cached,96512);
+  assert.equal(settled.turn.hitPct,100*96512/96765);
+  assert.equal(host.usageContributions.get('canonical').title,'96.8K tok · 缓存命中 99.7%');
+  assert.deepEqual(settled.context,{limit:500000,used:96771,percent:19,source:'last-request'});
+  assert.equal(host.contributions.get('canonical').title,'上下文 ≈19%');
+  recent = [second,message('r2','u2'),...recent];
+  now += 3500;
+  const history = await read('history');
+  assert.equal(history.turn.total,1620);
+  assert.equal(history.context.limit,500000);
+  assert.equal(history.context.percent,undefined);
+  assert.deepEqual(history.history,{
+    total:98391,turns:2,cacheTurns:2,input:1053,output:406,cached:96912,created:20,hitPct:100*96912/97985,
+  });
+  assert(queries.some(args=>args.cursor==='older'));
+  const beforeEdit = queries.filter(args=>args.cursor==='older').length;
+  older = [];
+  now += 31000;
+  const afterEdit = await read('history');
+  assert.equal(afterEdit.turn.total,1620,'the newest reply is unchanged');
+  assert.equal(afterEdit.history.turns,1);
+  assert.equal(afterEdit.history.total,1620);
+  assert.equal(queries.filter(args=>args.cursor==='older').length,beforeEdit+1);
+  historyDenied = true;
+  now += 3500;
+  assert.deepEqual(await read('history'),{historyStatus:'denied'});
+  assert.equal(host.usageContributions.get('canonical').visible,true);
+  assert.equal(queries.filter(args=>args.cursor==='older').length,beforeEdit+1);
 });
 
 test('the native worker never opens the standalone Bili config or its credentials', async t => {

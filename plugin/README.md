@@ -8,9 +8,11 @@ Native `billion-context` (Bili) context compression for authorized Cindy compani
 2. For a companion’s main chat, authorize billion-context under **Main Chat Plugins**. For an individual task, open its **Task Plugins** menu, choose **billion-context** under model request controls, and choose to continue normally on failure.
 3. To customize thresholds or retention, create `~/.config/billion-candy/compress.jsonc` (supports `XDG_CONFIG_HOME`). For example, use `{"nudgeGrowthTokens": 12000, "preserveRecentMessages": 8}`. The plugin uses upstream defaults if the file is absent and applies changes after the worker restarts.
 
-On the local desktop, after Bili processes a model request in a companion’s main chat, the status bar below the composer shows the latest post-compression context estimate, the Bili window limit, and the session’s cumulative compressed tokens.
+The history permission in the installation prompt allows the plugin to read usage saved by Cindy. A companion’s Main Chat Plugins setting controls whether Bili can receive model requests for compression.
 
-Processing time adds up Bili’s local work for the turn. When the turn ends, the bar also displays the input, output, and cache token fields reported to Cindy. Bili parses Codex Responses requests and passes them through unchanged. While reported input usage is unavailable, the bar shows an estimate for the latest request payload. The estimate covers only content carried in the request and excludes history retained by the server. Reported turn usage includes the conversation itself, since Bili uses the active conversation model to write summaries.
+On the local desktop, the context indicator appears when a companion's main chat opens. Open it for the progress ring, window capacity, Bili's processing time, compressed tokens, and the three most recent folds. Saved Codex usage from a single model request can estimate context occupancy. The percentage uses the catalog window and is marked “≈.” A dash indicates unavailable occupancy.
+
+Open Token usage to switch between this turn and session totals. When a companion main chat mounts, the plugin queries up to eight recent messages to restore the usage entry. The popover refreshes recent usage while open and pages through the current chat's assistant replies when viewing Session totals, refreshing the aggregate to reflect edits and deletions. Cindy's history API returns records that include message content. The plugin extracts usage and the identifiers it needs, without forwarding that content to the Node worker or storing it for usage statistics. The cache hit rate is weighted by input tokens. When reported input is unavailable, the turn view can show a labeled estimate of the latest payload, excluding server-retained history.
 
 ## Compatibility
 
@@ -31,9 +33,10 @@ Processing time adds up Bili’s local work for the turn. When the turn ends, th
 
 ## Requirements & Bili Components
 
+- Plugin settings are split into **Overview**, **Sessions**, **Logs**, and **Versions**. Search Bili sessions by name or ID and filter by live or history. Expand a session to see its context occupancy, compression blocks, recent folds, and available usage. Global usage, cache hit rate, and payback use native-ledger samples attributable to individual requests. Cindy turn totals are available in the companion chat's Token usage popover.
 - Requires **Cindy 0.1.165** or later.
-- Each plugin package bundles one verified Bili component for initial setup and recovery. Plugin updates preserve your active local Bili component and its state.
-- Select **Check for updates** in the plugin settings. When the package includes the latest stable release, select **Update to v…**. You can restore the previous engine under **Local versions**.
+- Each plugin package bundles a verified Bili component for initial setup and recovery. The plugin reuses verified local copies with matching Bili source and adapter revisions. After engine initialization or a successful switch, it prunes unreferenced duplicate copies of the active build. Active and rollback components and session state are protected.
+- If the active component is older, select **Enable bundled component v…** under **Versions**. The button also upgrades older adapters for the same Bili release and works offline. The switch copies the session state. Restore the previous engine and its original state under **Local versions**. Use **Check for updates** to query the latest upstream stable release.
 
 ## Feedback
 

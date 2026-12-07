@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Token usage</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bili-text: var(--color-text-primary, CanvasText);
+    --bili-muted: var(--color-text-secondary, color-mix(in srgb, currentColor 58%, transparent));
+    --bili-border: var(--color-border-primary, color-mix(in srgb, currentColor 12%, transparent));
+    --bili-surface: var(--color-background-secondary, color-mix(in srgb, currentColor 5%, transparent));
+    --bili-surface-strong: color-mix(in srgb, currentColor 9%, transparent);
+    --bili-accent: light-dark(#0284c7, #38bdf8);
+    --bili-accent-2: light-dark(#4f46e5, #818cf8);
+    --bili-success: light-dark(#059669, #34d399);
+    --bili-warning: var(--color-text-warning, light-dark(#d97706, #fbbf24));
+    --bili-danger: var(--color-text-danger, light-dark(#dc2626, #f87171));
+    --bili-purple: light-dark(#7c3aed, #a78bfa);
+    --bili-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    --bili-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+    min-width: 0;
+  }
+
+  body {
+    margin: 0;
+    padding: 12px 14px 13px;
+    font: 12.5px/1.45 var(--bili-sans);
+    color: var(--bili-text);
+    background: transparent;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Header */
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .head-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--bili-text);
+  }
+
+  .head-icon {
+    width: 15px;
+    height: 15px;
+    flex: none;
+    color: var(--bili-accent);
+  }
+
+  /* Segmented period switch */
+  .segment {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bili-surface);
+    border: 1px solid var(--bili-border);
+  }
+
+  .segment button {
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--bili-muted);
+    border: 0;
+    border-radius: 6px;
+    padding: 3px 9px;
+    background: transparent;
+    cursor: pointer;
+    transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+    white-space: nowrap;
+  }
+
+  .segment button:hover:not([aria-pressed="true"]) {
+    color: var(--bili-text);
+  }
+
+  .segment button[aria-pressed="true"] {
+    color: var(--bili-text);
+    font-weight: 600;
+    background: var(--color-background-primary, light-dark(#ffffff, color-mix(in srgb, currentColor 14%, transparent)));
+    box-shadow: 0 1px 2px color-mix(in srgb, #000 10%, transparent);
+  }
+
+  .segment button:focus-visible {
+    outline: 2px solid var(--bili-accent);
+    outline-offset: 1px;
+  }
+
+  /* Hero KPI strip (Token usage) */
+  .hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    gap: 8px;
+  }
+
+  .hero-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--bili-border);
+    background: var(--bili-surface);
+  }
+
+  .hero-tile.is-accent {
+    background: linear-gradient(135deg,
+      color-mix(in srgb, var(--bili-accent) 9%, transparent),
+      color-mix(in srgb, var(--bili-accent-2) 6%, transparent));
+    border-color: color-mix(in srgb, var(--bili-accent) 24%, var(--bili-border));
+  }
+
+  .hero-tile[data-tone="good"] {
+    background: color-mix(in srgb, var(--bili-success) 9%, transparent);
+    border-color: color-mix(in srgb, var(--bili-success) 24%, var(--bili-border));
+  }
+
+  .hero-tile[data-tone="mid"] {
+    background: color-mix(in srgb, var(--bili-accent) 8%, transparent);
+    border-color: color-mix(in srgb, var(--bili-accent) 22%, var(--bili-border));
+  }
+
+  .hero-tile[data-tone="low"] {
+    background: color-mix(in srgb, var(--bili-warning) 9%, transparent);
+    border-color: color-mix(in srgb, var(--bili-warning) 24%, var(--bili-border));
+  }
+
+  .tile-kicker {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--bili-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tile-value {
+    font-size: 18px;
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--bili-text);
+    white-space: nowrap;
+  }
+
+  .hero-tile[data-tone="good"] .tile-value { color: var(--bili-success); }
+  .hero-tile[data-tone="mid"] .tile-value { color: var(--bili-accent); }
+  .hero-tile[data-tone="low"] .tile-value { color: var(--bili-warning); }
+
+  /* Stacked token composition bar */
+  .composition {
+    display: flex;
+    height: 6px;
+    width: 100%;
+    border-radius: 999px;
+    overflow: hidden;
+    gap: 1.5px;
+    background: color-mix(in srgb, currentColor 9%, transparent);
+  }
+
+  .seg {
+    height: 100%;
+    min-width: 0;
+    border-radius: 999px;
+    transition: flex-grow 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .seg-cached { background: var(--bili-success); }
+  .seg-created { background: var(--bili-accent-2); }
+  .seg-input { background: var(--bili-accent); }
+  .seg-output { background: var(--bili-purple); }
+
+  /* Key-value breakdown list */
+  .kv-card {
+    margin: 0;
+    padding: 4px 0;
+    border-radius: 10px;
+    border: 1px solid var(--bili-border);
+    background: var(--bili-surface);
+  }
+
+  .kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 11px;
+  }
+
+  .kv-row + .kv-row {
+    border-top: 1px solid color-mix(in srgb, var(--bili-border) 70%, transparent);
+  }
+
+  .kv-row dt {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--bili-muted);
+    font-size: 12px;
+  }
+
+  .kv-row dd {
+    margin: 0;
+    text-align: end;
+    font-family: var(--bili-mono);
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: var(--bili-text);
+    white-space: nowrap;
+  }
+
+  .kv-row.is-highlight dd {
+    color: var(--bili-success);
+    font-weight: 600;
+  }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    flex: none;
+    background: var(--bili-muted);
+  }
+
+  .dot-cached { background: var(--bili-success); }
+  .dot-created { background: var(--bili-accent-2); }
+  .dot-input { background: var(--bili-accent); }
+  .dot-output { background: var(--bili-purple); }
+  .dot-estimate { background: var(--bili-warning); }
+
+  /* Context window gauge hero */
+  .capacity {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    padding: 11px 12px;
+    border-radius: 11px;
+    border: 1px solid var(--bili-border);
+    background: linear-gradient(135deg,
+      color-mix(in srgb, var(--bili-accent) 8%, transparent),
+      var(--bili-surface) 68%);
+    --ring-color: var(--bili-accent);
+  }
+
+  .capacity[data-level="elevated"] {
+    --ring-color: var(--bili-warning);
+    background: linear-gradient(135deg,
+      color-mix(in srgb, var(--bili-warning) 11%, transparent),
+      var(--bili-surface) 68%);
+    border-color: color-mix(in srgb, var(--bili-warning) 28%, var(--bili-border));
+  }
+
+  .capacity[data-level="high"] {
+    --ring-color: var(--bili-danger);
+    background: linear-gradient(135deg,
+      color-mix(in srgb, var(--bili-danger) 12%, transparent),
+      var(--bili-surface) 68%);
+    border-color: color-mix(in srgb, var(--bili-danger) 30%, var(--bili-border));
+  }
+
+  .ring-wrap {
+    position: relative;
+    width: 50px;
+    height: 50px;
+    flex: none;
+    display: grid;
+    place-items: center;
+  }
+
+  .ring-wrap svg {
+    display: block;
+    width: 50px;
+    height: 50px;
+  }
+
+  .track {
+    stroke: color-mix(in srgb, currentColor 13%, transparent);
+  }
+
+  .arc {
+    stroke: var(--ring-color);
+    transition: stroke-dasharray 0.4s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.2s ease;
+  }
+
+  .ring-center-dot {
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--ring-color);
+    opacity: 0.22;
+  }
+
+  .capacity-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1;
+  }
+
+  .capacity-top {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .capacity strong {
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.05;
+    letter-spacing: -0.025em;
+    font-variant-numeric: tabular-nums;
+    color: var(--bili-text);
+  }
+
+  .capacity[data-level="elevated"] strong { color: var(--bili-warning); }
+  .capacity[data-level="high"] strong { color: var(--bili-danger); }
+
+  .capacity-label {
+    font-size: 11.5px;
+    color: var(--bili-muted);
+    font-weight: 500;
+  }
+
+  .capacity-sub {
+    font-family: var(--bili-mono);
+    font-size: 11px;
+    color: var(--bili-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Recent folds section */
+  #recent {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .section-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  #recent h2 {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--bili-muted);
+    margin: 0;
+  }
+
+  #folds {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-radius: 10px;
+    border: 1px solid var(--bili-border);
+    background: var(--bili-surface);
+    overflow: hidden;
+  }
+
+  #folds li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  #folds li + li {
+    border-top: 1px solid color-mix(in srgb, var(--bili-border) 70%, transparent);
+  }
+
+  #folds time {
+    font-family: var(--bili-mono);
+    font-size: 11px;
+    color: var(--bili-muted);
+    flex: none;
+  }
+
+  .fold-flow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-inline-start: auto;
+    font-family: var(--bili-mono);
+    font-size: 11.5px;
+  }
+
+  .fold-arrow {
+    color: var(--bili-muted);
+    opacity: 0.7;
+  }
+
+  .save-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--bili-success);
+    background: color-mix(in srgb, var(--bili-success) 13%, transparent);
+  }
+
+  /* Footer status note */
+  .note {
+    margin: 0;
+    padding: 6px 9px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--bili-muted);
+    background: var(--bili-surface);
+    border: 1px solid color-mix(in srgb, var(--bili-border) 75%, transparent);
+  }
+
+  .note[data-state="error"] {
+    color: var(--bili-danger);
+    background: color-mix(in srgb, var(--bili-danger) 9%, transparent);
+    border-color: color-mix(in srgb, var(--bili-danger) 24%, transparent);
+  }
+
+  .note[data-state="loading"] {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .note[data-state="loading"]::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bili-accent);
+    flex: none;
+    animation: bili-pulse 1.2s ease-in-out infinite;
+  }
+
+  .source-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--bili-muted);
+    background: var(--bili-surface);
+    border: 1px solid var(--bili-border);
+    white-space: nowrap;
+  }
+
+  @keyframes bili-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.85); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .seg, .arc, .segment button { transition: none; }
+    .note[data-state="loading"]::before { animation: none; }
+  }
+</style>
+
+<main id="usage" class="panel" hidden>
+  <header class="head">
+    <span class="head-title">
+      <svg class="head-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M8.8 1.8 3.6 8.8h4l-.4 5.4 5.2-7h-4l.4-5.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+      </svg>
+      <span id="usage-title"></span>
+    </span>
+    <nav id="period" class="segment">
+      <button id="turn-tab" type="button" aria-pressed="true"></button>
+      <button id="history-tab" type="button" aria-pressed="false"></button>
+    </nav>
+  </header>
+
+  <div class="hero-grid">
+    <div class="hero-tile is-accent">
+      <span class="tile-kicker" id="total-label"></span>
+      <output class="tile-value" id="total">—</output>
+    </div>
+    <div class="hero-tile" id="hit-tile">
+      <span class="tile-kicker" id="hit-label"></span>
+      <span class="tile-value" id="hit">—</span>
+    </div>
+  </div>
+
+  <div id="composition" class="composition" role="img" hidden>
+    <span id="seg-cached" class="seg seg-cached"></span>
+    <span id="seg-created" class="seg seg-created"></span>
+    <span id="seg-input" class="seg seg-input"></span>
+    <span id="seg-output" class="seg seg-output"></span>
+  </div>
+
+  <dl id="metrics" class="kv-card">
+    <div class="kv-row">
+      <dt><span class="dot dot-cached" aria-hidden="true"></span><span id="cached-label"></span></dt>
+      <dd id="cached">—</dd>
+    </div>
+    <div class="kv-row">
+      <dt><span class="dot dot-input" aria-hidden="true"></span><span id="input-label"></span></dt>
+      <dd id="input">—</dd>
+    </div>
+    <div class="kv-row" id="write-row" hidden>
+      <dt><span class="dot dot-created" aria-hidden="true"></span><span id="created-label"></span></dt>
+      <dd id="created">—</dd>
+    </div>
+    <div class="kv-row">
+      <dt><span class="dot dot-output" aria-hidden="true"></span><span id="output-label"></span></dt>
+      <dd id="output">—</dd>
+    </div>
+    <div class="kv-row" id="estimate-row" hidden>
+      <dt><span class="dot dot-estimate" aria-hidden="true"></span><span id="estimate-label"></span></dt>
+      <dd id="estimate">—</dd>
+    </div>
+  </dl>
+
+  <p id="usage-note" class="note" role="status"></p>
+</main>
+
+<main id="context" class="panel" hidden>
+  <header class="head">
+    <span class="head-title">
+      <svg class="head-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" opacity="0.35"/>
+        <path d="M8 2a6 6 0 0 1 6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        <circle cx="8" cy="8" r="1.7" fill="currentColor"/>
+      </svg>
+      <span id="context-title"></span>
+    </span>
+    <span id="source-pill" class="source-pill" hidden></span>
+  </header>
+
+  <div class="capacity" id="capacity">
+    <div class="ring-wrap">
+      <svg viewBox="0 0 44 44" aria-hidden="true">
+        <circle class="track" cx="22" cy="22" r="18" fill="none" stroke-width="4.2"></circle>
+        <circle id="arc" class="arc" cx="22" cy="22" r="18" fill="none" stroke-width="4.2" pathLength="100"
+          stroke-linecap="round" transform="rotate(-90 22 22)"></circle>
+      </svg>
+      <span class="ring-center-dot" aria-hidden="true"></span>
+    </div>
+    <div class="capacity-meta">
+      <div class="capacity-top">
+        <strong id="percent">—</strong>
+        <span class="capacity-label" id="occupancy"></span>
+      </div>
+      <span class="capacity-sub" id="capacity-fraction" hidden></span>
+    </div>
+  </div>
+
+  <dl class="kv-card">
+    <div class="kv-row"><dt id="used-label"></dt><dd id="used">—</dd></div>
+    <div class="kv-row"><dt id="limit-label"></dt><dd id="limit">—</dd></div>
+    <div class="kv-row" id="time-row" hidden><dt id="time-label"></dt><dd id="time"></dd></div>
+    <div class="kv-row is-highlight" id="compressed-row" hidden><dt id="compressed-label"></dt><dd id="compressed"></dd></div>
+  </dl>
+
+  <section id="recent" hidden>
+    <div class="section-bar">
+      <h2 id="recent-label"></h2>
+    </div>
+    <ol id="folds"></ol>
+  </section>
+
+  <p id="context-note" class="note" role="status"></p>
+</main>
+
+<script type="module">
+  import { App } from '@modelcontextprotocol/ext-apps';
+
+  const app = new App({ name: 'Bili metrics', version: '1.0.0' }, {}, { autoResize: true });
+  const find = id => document.getElementById(id);
+  const set = (id, value) => { find(id).textContent = value; };
+  const known = Number.isFinite;
+  let details;
+  let period = 'turn';
+  let page = 'usage';
+  let loading = true;
+  let failed = false;
+  let refreshing = false;
+  let refreshTimer;
+  const lifetime = new AbortController();
+
+  function render() {
+    const host = app.getHostContext() ?? {};
+    const zh = String(host.locale ?? '').toLowerCase().startsWith('zh');
+    const locale = zh ? 'zh-CN' : 'en';
+    document.documentElement.lang = locale;
+    const title = page === 'context' ? (zh ? '上下文窗口' : 'Context window') : (zh ? 'Token 用量' : 'Token usage');
+    document.title = title;
+    if (host.theme) document.documentElement.style.colorScheme = host.theme;
+    for (const [key, value] of Object.entries(host.styles?.variables ?? {})) {
+      document.documentElement.style.setProperty(key, value);
+    }
+    const number = new Intl.NumberFormat(locale);
+    const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+    const tokens = value => known(value) ? number.format(value) + ' tok' : '—';
+    const unavailable = zh ? '暂时无法读取统计。' : 'Metrics are currently unavailable.';
+    const historyNote = details?.historyStatus === 'denied'
+      ? (zh ? 'Cindy 拒绝了已保存用量的读取。请在插件详情查看安装权限。'
+        : 'Cindy denied access to saved usage. Check the plugin’s installation permissions.')
+      : details?.historyStatus === 'unavailable'
+        ? (zh ? '暂时无法读取 Cindy 已保存的用量。' : 'Cindy’s saved usage is currently unavailable.')
+        : '';
+    const waiting = zh ? '正在读取…' : 'Loading…';
+    find('usage').hidden = page !== 'usage';
+    find('context').hidden = page !== 'context';
+
+    if (page === 'context') {
+      const { used, limit, percent, source, processingMs, compressed, recentFolds = [] } = details?.context ?? {};
+      const fromLastRequest = source === 'last-request';
+      set('context-title', title);
+      set('occupancy', zh ? '窗口占用' : 'used');
+      const sourcePill = find('source-pill');
+      if (source === 'bili') {
+        sourcePill.textContent = zh ? 'Bili 估算' : 'Bili estimate';
+        sourcePill.hidden = false;
+      } else if (fromLastRequest) {
+        sourcePill.textContent = zh ? '单次请求估算' : 'Single-request';
+        sourcePill.hidden = false;
+      } else {
+        sourcePill.hidden = true;
+      }
+      set('percent', known(percent) ? (fromLastRequest ? '≈' : '') + percent + '%' : '—');
+      find('arc').setAttribute('stroke-dasharray', `${Math.max(0, Math.min(100, percent ?? 0))} 100`);
+      find('arc').style.visibility = percent > 0 ? 'visible' : 'hidden';
+      find('capacity').dataset.level = percent > 90 ? 'high' : percent > 70 ? 'elevated' : '';
+      const fraction = find('capacity-fraction');
+      if (known(used) && known(limit) && limit > 0) {
+        fraction.textContent = `≈ ${compact.format(used)} / ${compact.format(limit)} tok`;
+        fraction.hidden = false;
+      } else {
+        fraction.hidden = true;
+      }
+      set('used-label', fromLastRequest ? (zh ? '已用（按上次单次请求估算）' : 'Used (last single-request estimate)')
+        : (zh ? '已用（Bili 估算）' : 'Used (Bili estimate)'));
+      set('limit-label', fromLastRequest ? (zh ? '模型目录窗口' : 'Catalog window capacity')
+        : (zh ? '窗口上限' : 'Window capacity'));
+      set('used', known(used) ? '≈ ' + tokens(used) : '—');
+      set('limit', tokens(limit));
+      find('time-row').hidden = !known(processingMs);
+      set('time-label', zh ? '本轮 Bili 耗时' : 'Bili time this turn');
+      set('time', processingMs < 1000 ? `${Math.round(processingMs)} ms` : `${(processingMs / 1000).toFixed(2)} s`);
+      find('compressed-row').hidden = !known(compressed);
+      set('compressed-label', zh ? '累计压缩' : 'Compressed total');
+      set('compressed', tokens(compressed));
+      find('recent').hidden = !recentFolds.length;
+      set('recent-label', zh ? '最近压缩 · 原文 → 摘要' : 'Recent folds · original → summary');
+      const clock = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' });
+      find('folds').replaceChildren(...recentFolds.map(({ at, originalTokens, summaryTokens }) => {
+        const item = document.createElement('li');
+        const time = document.createElement('time');
+        if (known(at) && at > 0) time.textContent = clock.format(at);
+        const flow = document.createElement('span');
+        flow.className = 'fold-flow';
+        const orig = document.createElement('span');
+        orig.textContent = compact.format(originalTokens);
+        const arrow = document.createElement('span');
+        arrow.className = 'fold-arrow';
+        arrow.textContent = '→';
+        const sum = document.createElement('span');
+        sum.textContent = compact.format(summaryTokens) + ' tok';
+        flow.append(orig, arrow, sum);
+        if (known(originalTokens) && originalTokens > 0 && known(summaryTokens) && summaryTokens < originalTokens) {
+          const pct = Math.round((1 - summaryTokens / originalTokens) * 100);
+          if (pct > 0) {
+            const pill = document.createElement('span');
+            pill.className = 'save-pill';
+            pill.textContent = `−${pct}%`;
+            flow.append(pill);
+          }
+        }
+        item.append(time, flow);
+        return item;
+      }));
+      const noteEl = find('context-note');
+      const noteText = failed ? unavailable : loading ? waiting : known(used) ? ''
+        : historyNote || (!details?.context ? (zh ? '等待 Bili 获取上下文数据。' : 'Waiting for Bili context data.')
+        : (zh ? '当前模型没有提供可用的上下文占用。' : 'Context occupancy is unavailable for this model.'));
+      noteEl.textContent = noteText;
+      noteEl.dataset.state = failed ? 'error' : loading ? 'loading' : '';
+      noteEl.hidden = !noteText;
+      return;
+    }
+
+    set('usage-title', title);
+    find('period').setAttribute('aria-label', zh ? '统计范围' : 'Usage period');
+    set('turn-tab', zh ? '本轮' : 'This turn');
+    set('history-tab', zh ? '会话累计' : 'Session total');
+    for (const tab of ['turn', 'history']) {
+      find(tab + '-tab').setAttribute('aria-pressed', String(tab === period));
+    }
+    const historical = period === 'history';
+    const usage = (historical ? details?.history : details?.turn) ?? {};
+    set('total-label', historical ? (zh ? '累计总 Token' : 'Total tokens') : (zh ? '本轮总 Token' : 'Turn tokens'));
+    const labels = zh
+      ? ['缓存命中', '未缓存输入', '缓存读取', '缓存写入', '输出', '请求输入估算']
+      : ['Cache hit', 'Uncached input', 'Cache reads', 'Cache writes', 'Output', 'Estimated request input'];
+    ['hit', 'input', 'cached', 'created', 'output', 'estimate'].forEach((id, index) => set(id + '-label', labels[index]));
+
+    set('total', known(usage.total) ? compact.format(usage.total) + ' tok'
+      : (!historical && known(usage.estimatedInput) ? '≈ ' + compact.format(usage.estimatedInput) + ' tok' : '—'));
+    for (const key of ['input', 'cached', 'created', 'output']) set(key, tokens(usage[key]));
+
+    const hitTile = find('hit-tile');
+    if (known(usage.hitPct)) {
+      set('hit', new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(usage.hitPct) + '%');
+      hitTile.dataset.tone = usage.hitPct >= 70 ? 'good' : usage.hitPct >= 30 ? 'mid' : 'low';
+    } else {
+      set('hit', '—');
+      hitTile.dataset.tone = '';
+    }
+
+    const parts = [
+      ['seg-cached', known(usage.cached) ? usage.cached : 0],
+      ['seg-created', known(usage.created) ? usage.created : 0],
+      ['seg-input', known(usage.input) ? usage.input : 0],
+      ['seg-output', known(usage.output) ? usage.output : 0],
+    ];
+    const barSum = parts.reduce((acc, [, v]) => acc + Math.max(0, v), 0);
+    const comp = find('composition');
+    comp.hidden = barSum <= 0;
+    if (barSum > 0) {
+      comp.setAttribute('aria-label', zh ? 'Token 构成比例' : 'Token breakdown');
+      for (const [id, val] of parts) {
+        const el = find(id);
+        el.hidden = val <= 0;
+        el.style.flexGrow = String(Math.max(0, val));
+      }
+    }
+
+    find('write-row').hidden = !known(usage.created);
+    find('estimate-row').hidden = historical || !known(usage.estimatedInput);
+    set('estimate', '≈ ' + tokens(usage.estimatedInput));
+
+    let note = '';
+    if (failed) note = unavailable;
+    else if (loading) note = waiting;
+    else if (historyNote && (historical || !known(usage.total))) note = historyNote;
+    else if (historical && !usage.turns) note = zh
+      ? '此会话暂无可读的实测用量。' : 'No measured usage is available for this chat yet.';
+    else if (historical) {
+      note = zh ? `已记录 ${number.format(usage.turns)} 轮，其中 ${number.format(usage.cacheTurns)} 轮计入缓存命中率。`
+        : `${number.format(usage.turns)} recorded turns · ${number.format(usage.cacheTurns)} included in the cache hit rate.`;
+    } else if (!known(usage.hitPct)) note = zh ? '等待 Cindy 保存本轮实测用量。' : 'Waiting for Cindy to save measured usage for this turn.';
+    const noteEl = find('usage-note');
+    noteEl.textContent = note;
+    noteEl.dataset.state = failed ? 'error' : loading ? 'loading' : '';
+    noteEl.hidden = !note;
+  }
+
+  function activeView() {
+    return page === 'context' ? 'context' : period === 'history' ? 'history' : undefined;
+  }
+
+  async function refresh() {
+    if (refreshing || lifetime.signal.aborted) return;
+    clearTimeout(refreshTimer);
+    refreshing = true;
+    const view = activeView();
+    try {
+      const result = await app.callServerTool({ name: 'read_turn_usage', arguments: view ? { view } : {} },
+        { signal: lifetime.signal });
+      failed = result.isError === true;
+      if (!failed) details = result.structuredContent ?? JSON.parse(result.content?.find(block => block.type === 'text')?.text ?? 'null');
+    } catch {
+      failed = true;
+    } finally {
+      refreshing = false;
+      loading = false;
+      if (!lifetime.signal.aborted) {
+        render();
+        refreshTimer = setTimeout(refresh, view === activeView() ? 3500 : 0);
+      }
+    }
+  }
+
+  for (const tab of ['turn', 'history']) {
+    find(tab + '-tab').addEventListener('click', () => {
+      period = tab;
+      loading = tab === 'history' && !details?.history;
+      render();
+      void refresh();
+    });
+  }
+  app.onhostcontextchanged = render;
+  app.onteardown = async () => { clearTimeout(refreshTimer); lifetime.abort(); return {}; };
+  try {
+    await app.connect();
+    page = app.getHostContext()?.cindy?.input?.view === 'context' ? 'context' : 'usage';
+    render();
+    void refresh();
+  } catch {
+    failed = true;
+    loading = false;
+    if (!lifetime.signal.aborted) render();
+  }
+</script>
+</html>
