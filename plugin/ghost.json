@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
