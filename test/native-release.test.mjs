@@ -117,7 +117,7 @@ test('formal package: native folding in main chats and individually selected tas
     await restored.emit(startTurn());
     assert.equal((await restored.emit(payloadEvent('canonical',responses,{deadlineMs:5000})))[0].action,'allow');
     assert.equal(JSON.stringify(responses),originalResponses);
-    assert.match(restored.contributions.get('canonical').title,/^Bili · 解析 \d+ ms$/);
+    assert.match(restored.contributions.get('canonical').title,/^Bili · 解析 \d+ ms · 请求输入 ≈[1-9]\d* tokens$/);
     await restored.emit(endTurn({ inputTokens:500, outputTokens:20 }));
     assert.match(restored.contributions.get('canonical').title,/本轮 500 入 \/ 20 出$/);
     await restored.emit(startTurn());

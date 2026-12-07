@@ -15,7 +15,7 @@ function publishContext(sessionId) {
   void cindy.ui.updateContribution(contextStatusId, () => {
     const context = contextBySession.get(sessionId);
     if (!context) return { visible: false };
-    const { window, processingMs, usage } = context;
+    const { window, processingMs, inputTokens, usage } = context;
     const chinese = statusLocale === 'zh-CN';
     let title = 'Bili';
     if (window) {
@@ -35,6 +35,10 @@ function publishContext(sessionId) {
       const labels = chinese ? ['入', '出', '缓读', '缓写'] : ['in', 'out', 'cache read', 'cache write'];
       const counts = usage.map(([index, tokens]) => `${compactTokens.format(tokens)} ${labels[index]}`);
       title += (chinese ? ' · 本轮 ' : ' · Turn ') + counts.join(' / ');
+    }
+    if (isCount(inputTokens) && !usage?.some(([index]) => index === 0)) {
+      const count = compactTokens.format(inputTokens);
+      title += chinese ? ` · 请求输入 ≈${count} tokens` : ` · Request input ≈${count} tokens`;
     }
     return { title, visible: true };
   }, { sessionId }).catch(() => {});
@@ -68,7 +72,7 @@ function rememberResult(sessionId, target, result) {
     ? snapshot : undefined;
   const priorMs = activeTurns.has(sessionId) ? contextBySession.get(sessionId)?.processingMs : undefined;
   const processingMs = isCount(result.processingMs) ? (priorMs ?? 0) + result.processingMs : undefined;
-  rememberContext(sessionId, { window, processingMs });
+  rememberContext(sessionId, { window, processingMs, inputTokens: result.receipt.inputTokens });
 }
 
 function handleTurn(msg) {

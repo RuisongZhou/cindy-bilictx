@@ -1,6 +1,8 @@
 // Unmodified upstream prepare/tool APIs; no provider forwarding or summary model calls.
 import { countSystemAndToolsTokens, createEngineContext } from '../../upstream/billion-context/src/server.ts';
 import { loadOptions } from '../../upstream/billion-context/src/config.ts';
+import { estimateCoreMessages } from '../../upstream/billion-context/src/preflight.ts';
+import { countLoadedToolTokens } from '../../upstream/billion-context/src/server/budget.ts';
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig } from '../../upstream/billion-context/src/compress-settings.ts';
 import { prepareAnthropic } from '../../upstream/billion-context/src/server/prepare-anthropic.ts';
 import { handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
@@ -22,12 +24,17 @@ export async function createNativeEngine() {
   const globalSettings = resolveCompress(engine.opts.routes, undefined, undefined, engine.opts.compress);
   const globalConfig = resolveRequestConfig(engine.config, engine.opts.routes, undefined, undefined, undefined, engine.opts.compress, engine.opts.namedProviders);
   return {
-    receive({ request }) {
+    receive({ request, estimateInput }) {
       const format=detectWireFormat(request);
       const decode={anthropic:anthropicToCore,openai:openaiToCore,responses:responsesToCore,google:googleToCore}[format];
       if(!decode)throw new Error('Unsupported native Bili wire format');
       const decoded=decode(structuredClone(request));
-      return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false};
+      const inputTokens = estimateInput && format === 'responses'
+        ? estimateCoreMessages(decoded.msgs)
+          + countSystemAndToolsTokens(decoded.systemParts.join('\n'), request.tools ?? [])
+          + countLoadedToolTokens(request)
+        : undefined;
+      return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens};
     },
     async prepare({ sessionId, request, transport }) {
       const parsed = structuredClone(request);

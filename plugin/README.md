@@ -10,7 +10,7 @@ Native `billion-context` (Bili) context compression for authorized Cindy compani
 
 On the local desktop, after Bili processes a model request in a companion’s main chat, the status bar below the composer shows the latest post-compression context estimate, the Bili window limit, and the session’s cumulative compressed tokens.
 
-Processing time adds up Bili’s local work for the turn. When the turn ends, the bar also displays the input, output, and cache token fields reported to Cindy. Fields appear as reported by the model. Bili parses Codex Responses requests and passes them through unchanged. For that route, the bar shows parsing time and reported usage. The turn usage includes the conversation itself, since Bili uses the active conversation model to write summaries.
+Processing time adds up Bili’s local work for the turn. When the turn ends, the bar also displays the input, output, and cache token fields reported to Cindy. Bili parses Codex Responses requests and passes them through unchanged. While reported input usage is unavailable, the bar shows an estimate for the latest request payload. The estimate covers only content carried in the request and excludes history retained by the server. Reported turn usage includes the conversation itself, since Bili uses the active conversation model to write summaries.
 
 ## Compatibility
 

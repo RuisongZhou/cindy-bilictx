@@ -66,7 +66,7 @@ async function dispatch(method,params){
   if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
   const startedAt = performance.now();
-  const receipt=await api.receive({request});
+  const receipt=await api.receive({request,estimateInput:target.kind==='bot'});
   const observed = (state, blocks) => ({receipt,state,blocks,processingMs:performance.now()-startedAt});
   // Only the already-verified Anthropic native tool binding transforms. Other
   // dialects really enter Bili's decoder but stay byte-for-byte unchanged.
