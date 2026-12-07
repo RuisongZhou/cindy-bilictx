@@ -113,7 +113,16 @@ test('formal package: native folding in main chats and individually selected tas
     assert.doesNotMatch(restored.contributions.get('canonical').title,/本轮|处理/);
     // Other protocols really enter the native decoder, but never masquerade as folding.
     const responses={model:'synthetic',input:[{role:'user',content:[{type:'input_text',text:'Synthetic Responses receipt'}]}]};
+    const originalResponses=JSON.stringify(responses);
+    await restored.emit(startTurn());
     assert.equal((await restored.emit(payloadEvent('canonical',responses,{deadlineMs:5000})))[0].action,'allow');
+    assert.equal(JSON.stringify(responses),originalResponses);
+    assert.match(restored.contributions.get('canonical').title,/^Bili · 解析 \d+ ms$/);
+    await restored.emit(endTurn({ inputTokens:500, outputTokens:20 }));
+    assert.match(restored.contributions.get('canonical').title,/本轮 500 入 \/ 20 出$/);
+    await restored.emit(startTurn());
+    assert.equal(restored.contributions.get('canonical').visible,false);
+    await restored.emit(endTurn(usage));
     assert.equal(restored.contributions.get('canonical').visible,false);
     const status=(await restored.fromSettings({type:'status',reqId:'status'}))[0].stats;
     assert.equal(status.format,'responses');assert.equal(status.state,'received');

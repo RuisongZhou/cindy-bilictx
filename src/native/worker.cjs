@@ -67,9 +67,10 @@ async function dispatch(method,params){
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
   const startedAt = performance.now();
   const receipt=await api.receive({request});
+  const observed = (state, blocks) => ({receipt,state,blocks,processingMs:performance.now()-startedAt});
   // Only the already-verified Anthropic native tool binding transforms. Other
   // dialects really enter Bili's decoder but stay byte-for-byte unchanged.
-  if(receipt.format!=='anthropic'||!wireName)return {receipt,state:'received',blocks:0};
+  if(receipt.format!=='anthropic'||!wireName)return observed('received',0);
   if(request.previous_response_id||request.conversation)throw Error('Incremental request');
   // Keep the existing canonical keys and store individually enabled tasks separately.
   const scope=hash(JSON.stringify(target.kind==='bot'
@@ -84,7 +85,7 @@ async function dispatch(method,params){
   if(same&&pending){try{outcome=await api.rpc('tools/call',{name:'compress',arguments:pending},binding);}catch{outcome={isError:true,content:[{type:'text',text:'Pending compression was discarded after the prepared view expired.'}]};}}
   const body=structuredClone(request),pi=wireName==='cindy_mcp_call_tool',gateway=/(?:^|_)ghost_call$/.test(wireName);
   const native=(await api.rpc('tools/list')).tools.find(t=>t.name==='compress');
-  if(!native)return {receipt,state:'disabled-by-bili',blocks:0};
+  if(!native)return observed('disabled-by-bili',0);
   body.tools=[{name:'mcp__bili__compress',description:native.description,input_schema:native.inputSchema}];
   rename(body,wireName,'mcp__bili__compress',true,pi,gateway);
   const toolTarget='{ghost_id:"billion-candy",namespace:"local",tool:"compress",args:{content:...}}';
@@ -98,8 +99,7 @@ async function dispatch(method,params){
   rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway);
   view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
   await api.flush();atomic(file,{generation,fingerprints:prints});
-  return {...view,receipt,state:view.blocks?'folded':'prepared',outcome:outcome??null,
-    processingMs:performance.now()-startedAt};
+  return {...view,...observed(view.blocks?'folded':'prepared',view.blocks),outcome:outcome??null};
 }
 createInterface({input:process.stdin}).on('line',line=>{
   queue=queue.then(async()=>{let message;try{message=JSON.parse(line);if(message.id===undefined)return;

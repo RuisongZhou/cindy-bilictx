@@ -15,17 +15,21 @@ function publishContext(sessionId) {
   void cindy.ui.updateContribution(contextStatusId, () => {
     const context = contextBySession.get(sessionId);
     if (!context) return { visible: false };
-    const { windowTokens, windowLimit, compressedTokens, processingMs, usage } = context;
-    const count = compactTokens.format(windowTokens);
-    const limit = windowLimit > 0 ? ' / ' + compactTokens.format(windowLimit) : '';
-    const compressed = compactTokens.format(compressedTokens);
+    const { window, processingMs, usage } = context;
     const chinese = statusLocale === 'zh-CN';
-    let title = chinese
-      ? `Bili · 上下文 ≈${count}${limit} · 累计压缩 ${compressed} tokens`
-      : `Bili · Context ≈${count}${limit} · Compressed ${compressed} tokens total`;
+    let title = 'Bili';
+    if (window) {
+      const count = compactTokens.format(window.windowTokens);
+      const limit = window.windowLimit > 0 ? ' / ' + compactTokens.format(window.windowLimit) : '';
+      const compressed = compactTokens.format(window.compressedTokens);
+      title += chinese
+        ? ` · 上下文 ≈${count}${limit} · 累计压缩 ${compressed} tokens`
+        : ` · Context ≈${count}${limit} · Compressed ${compressed} tokens total`;
+    }
     if (isCount(processingMs)) {
       const time = processingMs < 1000 ? `${Math.round(processingMs)} ms` : `${(processingMs / 1000).toFixed(2)} s`;
-      title += chinese ? ` · 处理 ${time}` : ` · Processing ${time}`;
+      const label = window ? (chinese ? '处理' : 'Processing') : (chinese ? '解析' : 'Parsing');
+      title += ` · ${label} ${time}`;
     }
     if (usage?.length) {
       const labels = chinese ? ['入', '出', '缓读', '缓写'] : ['in', 'out', 'cache read', 'cache write'];
@@ -38,7 +42,7 @@ function publishContext(sessionId) {
 
 function rememberContext(sessionId, context) {
   const hadContext = contextBySession.delete(sessionId);
-  if (context && [context.windowTokens, context.compressedTokens].every(isCount)) {
+  if (context?.window || isCount(context?.processingMs)) {
     contextBySession.set(sessionId, context);
     if (contextBySession.size > 128) {
       const oldest = contextBySession.keys().next().value;
@@ -54,8 +58,17 @@ function rememberContext(sessionId, context) {
 function clearTurnMetrics(sessionId) {
   const context = contextBySession.get(sessionId);
   if (!context) return;
-  const { processingMs, usage, ...window } = context;
-  rememberContext(sessionId, window);
+  rememberContext(sessionId, { window: context.window });
+}
+
+function rememberResult(sessionId, target, result) {
+  if (target.kind !== 'bot') return rememberContext(sessionId);
+  const snapshot = result.context;
+  const window = snapshot && [snapshot.windowTokens, snapshot.compressedTokens].every(isCount)
+    ? snapshot : undefined;
+  const priorMs = activeTurns.has(sessionId) ? contextBySession.get(sessionId)?.processingMs : undefined;
+  const processingMs = isCount(result.processingMs) ? (priorMs ?? 0) + result.processingMs : undefined;
+  rememberContext(sessionId, { window, processingMs });
 }
 
 function handleTurn(msg) {
@@ -138,7 +151,7 @@ async function handle(msg){
   if(msg.name!=='will-model-request'||!msg.hookId)return;
   if(msg.data?.phase!=='payload')return allow(msg.hookId);
   const sessionId=msg.data.sessionId;
-  let transforming = false;
+  let submitted = false;
   stats.requests++;
   try{
     if(msg.data.route?.agentKind&&!['pi','claude-code','codex'].includes(msg.data.route.agentKind))return allow(msg.hookId);
@@ -168,26 +181,24 @@ async function handle(msg){
     stats.received++;stats.format=result.receipt.format;stats.messageCount=result.receipt.messageCount;
     stats.state=result.state;stats.blocks=result.blocks??0;
     stats.ranges=(result.ranges??[]).map(({startRef,endRef,count})=>({startRef,endRef,count}));
-    if(!result.request)return allow(msg.hookId);
-    if(Date.now()+20>=msg.deadline)throw Error('Deadline');
-    views.set(sessionId,{target:{kind:target.kind,id:target.id},count:request.messages.length,prefix:identity(request.messages),created:Date.now()});
-    // This diagnostic contains only the native apply flag/count, no summary text.
-    if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=outcome.outcome==='applied';}catch{stats.lastApplied=false;}}
-    stats.transforms++;
-    const verdict = cindy.send({type:'event-verdict',hookId:msg.hookId,action:'transform',request:result.request});
-    transforming = true;
+    if (result.request) {
+      if(Date.now()+20>=msg.deadline)throw Error('Deadline');
+      views.set(sessionId,{target:{kind:target.kind,id:target.id},count:request.messages.length,prefix:identity(request.messages),created:Date.now()});
+      // This diagnostic contains only the native apply flag/count, no summary text.
+      if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=outcome.outcome==='applied';}catch{stats.lastApplied=false;}}
+      stats.transforms++;
+    }
+    const verdict = result.request
+      ? cindy.send({type:'event-verdict',hookId:msg.hookId,action:'transform',request:result.request})
+      : allow(msg.hookId);
+    submitted = true;
     void Promise.resolve(verdict).then(
-      () => {
-        if (target.kind !== 'bot' || !result.context) return rememberContext(sessionId);
-        const priorMs = activeTurns.has(sessionId) ? contextBySession.get(sessionId)?.processingMs : undefined;
-        const processingMs = isCount(result.processingMs) ? (priorMs ?? 0) + result.processingMs : undefined;
-        return rememberContext(sessionId, { ...result.context, processingMs });
-      },
+      () => rememberResult(sessionId, target, result),
       () => rememberContext(sessionId),
     );
     return verdict;
   }catch{stats.errors++;stats.state='bypassed';return allow(msg.hookId);}
-  finally { if (!transforming) rememberContext(sessionId); }
+  finally { if (!submitted) rememberContext(sessionId); }
 }
 cindy.onHostMessage(msg=>{
   if (msg.type === 'ui-consumers' && cindy.ui) return syncStatusConsumers(msg.consumers);
