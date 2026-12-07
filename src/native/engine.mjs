@@ -1,11 +1,11 @@
 // Unmodified upstream prepare/tool APIs; no provider forwarding or summary model calls.
-import { createEngineContext } from '../../upstream/billion-context/src/server.ts';
+import { countSystemAndToolsTokens, createEngineContext } from '../../upstream/billion-context/src/server.ts';
 import { loadOptions } from '../../upstream/billion-context/src/config.ts';
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig } from '../../upstream/billion-context/src/compress-settings.ts';
 import { prepareAnthropic } from '../../upstream/billion-context/src/server/prepare-anthropic.ts';
 import { handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
 import { flushAllSessions, getSessionAsync, markDirty, storeEffectiveConfig, withSessionLock } from '../../upstream/billion-context/src/session.ts';
-import { detectWireFormat, anthropicToCore, openaiToCore, responsesToCore, googleToCore } from 'acp-kernel/wire';
+import { detectWireFormat, anthropicToCore, openaiToCore, responsesToCore, googleToCore, extractSystem } from 'acp-kernel/wire';
 
 // The build injects the identity of the exact source used for this component.
 // The loader checks it against the hashed manifest before creating the engine.
@@ -29,7 +29,7 @@ export async function createNativeEngine() {
       const decoded=decode(structuredClone(request));
       return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false};
     },
-    async prepare({ sessionId, request }) {
+    async prepare({ sessionId, request, transport }) {
       const parsed = structuredClone(request);
       const model = parsed.model;
       const settings = resolveCompress(engine.opts.routes, undefined, model, engine.opts.compress);
@@ -39,17 +39,32 @@ export async function createNativeEngine() {
       session.metadata.pluginAgent = 'cindy';
       recordPluginSession(sessionId, sessionId);
       const metadata = preparePluginWireMetadata(Buffer.from(JSON.stringify(request)), request);
-      const prepared = await withSessionLock(session, async () => {
+      const view = await withSessionLock(session, async () => {
         storeEffectiveConfig(session, config);
         const result = await prepareAnthropic(parsed, { headers: { 'x-bili-plugin': 'cindy' } }, engine.opts, engine.core, config,
           resolveCompressPrompts(settings), surface.surface, engine.log, session, true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
         rememberPluginMessages(session.id, result.processedMessages, result.originalMessages, result.nudge, metadata);
         markDirty(session);
-        return result;
+        const outgoing = JSON.parse(result.body);
+        let context;
+        const estimate = session.stats.lastLocalTextEstimate;
+        if (transport && result.parsedBody && Number.isFinite(estimate)) {
+          // Keep Bili's post-fold estimate, including its image reserve. The
+          // adapter swaps the injected tool definition and appends a system note.
+          const system = extractSystem(outgoing.system);
+          const before = countSystemAndToolsTokens(system, outgoing.tools);
+          const after = countSystemAndToolsTokens(system + '\n\n' + transport.note, transport.tools);
+          context = {
+            windowTokens: Math.max(0, estimate - before + after),
+            windowLimit: config.modelContextLimit,
+            compressedTokens: session.state.stats.tokensCompressed,
+          };
+        }
+        return { request: outgoing, ranges: result.nudge?.compressibleRanges ?? [],
+          blocks: session.state.blocks.filter(block => block.active).length, context };
       });
       active.add(sessionId);
-      return { request: JSON.parse(prepared.body), ranges: prepared.nudge?.compressibleRanges ?? [],
-        blocks: session.state.blocks.filter(block => block.active).length };
+      return view;
     },
     async rpc(method, params = {}, trustedSessionId) {
       if (method === 'tools/list') {

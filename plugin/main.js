@@ -2,6 +2,102 @@
 const channel=new BroadcastChannel('billion-candy');
 const stats={requests:0,received:0,transforms:0,blocks:0,errors:0,state:'waiting'};
 const views=new Map();let config,runtimeGeneration,queue=Promise.resolve();
+const contextStatusId = 'bili-context';
+const contextBySession = new Map();
+const activeTurns = new Set();
+const compactTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+const isCount = value => Number.isFinite(value) && value >= 0;
+let statusConsumers;
+let statusLocale = 'en';
+
+function publishContext(sessionId) {
+  if (!statusConsumers?.has(sessionId)) return;
+  void cindy.ui.updateContribution(contextStatusId, () => {
+    const context = contextBySession.get(sessionId);
+    if (!context) return { visible: false };
+    const { windowTokens, windowLimit, compressedTokens, processingMs, usage } = context;
+    const count = compactTokens.format(windowTokens);
+    const limit = windowLimit > 0 ? ' / ' + compactTokens.format(windowLimit) : '';
+    const compressed = compactTokens.format(compressedTokens);
+    const chinese = statusLocale === 'zh-CN';
+    let title = chinese
+      ? `Bili · 上下文 ≈${count}${limit} · 累计压缩 ${compressed} tokens`
+      : `Bili · Context ≈${count}${limit} · Compressed ${compressed} tokens total`;
+    if (isCount(processingMs)) {
+      const time = processingMs < 1000 ? `${Math.round(processingMs)} ms` : `${(processingMs / 1000).toFixed(2)} s`;
+      title += chinese ? ` · 处理 ${time}` : ` · Processing ${time}`;
+    }
+    if (usage?.length) {
+      const labels = chinese ? ['入', '出', '缓读', '缓写'] : ['in', 'out', 'cache read', 'cache write'];
+      const counts = usage.map(([index, tokens]) => `${compactTokens.format(tokens)} ${labels[index]}`);
+      title += (chinese ? ' · 本轮 ' : ' · Turn ') + counts.join(' / ');
+    }
+    return { title, visible: true };
+  }, { sessionId }).catch(() => {});
+}
+
+function rememberContext(sessionId, context) {
+  const hadContext = contextBySession.delete(sessionId);
+  if (context && [context.windowTokens, context.compressedTokens].every(isCount)) {
+    contextBySession.set(sessionId, context);
+    if (contextBySession.size > 128) {
+      const oldest = contextBySession.keys().next().value;
+      contextBySession.delete(oldest);
+      publishContext(oldest);
+    }
+    publishContext(sessionId);
+  } else if (hadContext) {
+    publishContext(sessionId);
+  }
+}
+
+function clearTurnMetrics(sessionId) {
+  const context = contextBySession.get(sessionId);
+  if (!context) return;
+  const { processingMs, usage, ...window } = context;
+  rememberContext(sessionId, window);
+}
+
+function handleTurn(msg) {
+  if (msg.dropped) {
+    activeTurns.clear();
+    for (const id of [...contextBySession.keys()]) clearTurnMetrics(id);
+  }
+  const { sessionId, usage } = msg.data ?? {};
+  if (!sessionId) return;
+  if (msg.name === 'did-turn-start') {
+    activeTurns.delete(sessionId);
+    activeTurns.add(sessionId);
+    if (activeTurns.size > 128) activeTurns.delete(activeTurns.values().next().value);
+    clearTurnMetrics(sessionId);
+    return;
+  }
+  if (!activeTurns.delete(sessionId)) return;
+  const context = contextBySession.get(sessionId);
+  if (!isCount(context?.processingMs)) return;
+  // The host reports cache fields separately. Keep the original fields
+  // because the engines differ in whether input already includes cache hits.
+  const counts = [usage?.inputTokens, usage?.outputTokens, usage?.cacheReadTokens, usage?.cacheCreationTokens]
+    .map((value, index) => [index, value]).filter(([, value]) => isCount(value));
+  rememberContext(sessionId, { ...context, usage: counts });
+}
+
+function clearContext() {
+  contextBySession.clear();
+  statusConsumers?.forEach(publishContext);
+}
+
+function syncStatusConsumers(consumers = []) {
+  statusConsumers = new Set(consumers.filter(item => item.id === contextStatusId && item.sessionId)
+    .map(item => item.sessionId));
+  statusConsumers.forEach(publishContext);
+}
+
+function setStatusLocale(context) {
+  statusLocale = (context?.uiLocale ?? context?.locale) === 'zh-CN' ? 'zh-CN' : 'en';
+  statusConsumers?.forEach(publishContext);
+}
+
 let maintenance={active:false,phase:'idle',component:null,versions:[],error:null};
 const maintenanceResults=new Map();
 const publishMaintenance=reqId=>channel.postMessage({from:'brain',type:'maintenance-state',...(reqId?{reqId}:{}),ok:true,maintenance:{...maintenance}});
@@ -37,14 +133,17 @@ async function handle(msg){
     view.pending={content:msg.args.content};
     return answer(msg,{status:'pending',applied:false,message:'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.'});
   }
-  if(msg.type!=='event'||msg.name!=='will-model-request'||!msg.hookId)return;
+  if (msg.type !== 'event') return;
+  if (msg.name === 'did-turn-start' || msg.name === 'did-turn-end') return handleTurn(msg);
+  if(msg.name!=='will-model-request'||!msg.hookId)return;
   if(msg.data?.phase!=='payload')return allow(msg.hookId);
+  const sessionId=msg.data.sessionId;
+  let transforming = false;
   stats.requests++;
   try{
     if(msg.data.route?.agentKind&&!['pi','claude-code','codex'].includes(msg.data.route.agentKind))return allow(msg.hookId);
     // With no defaultOn, Cindy sends payloads only for an explicit task
     // selection or a companion main-chat grant. Resolve the storage boundary.
-    const sessionId=msg.data.sessionId;
     const target=await cindy.targets.resolve({session:sessionId});
     if(!target?.id||(target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))return allow(msg.hookId);
     const request=msg.data.request;
@@ -52,7 +151,7 @@ async function handle(msg){
     const cfg=await settings();
     const runtime=await rpc('runtime/open',{ownerKey:cfg._nativeOwnerKey});
     const generation=runtime.component?.componentId+':'+runtime.component?.generation+':'+runtime.component?.runtimeId;
-    if(runtimeGeneration!==generation){views.clear();runtimeGeneration=generation;}
+    if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
     stats.engineVersion=runtime.component?.version;
     stats.lastRollback=runtime.component?.lastRollback??null;
     const wireName=Array.isArray(request.messages)&&request.max_tokens?binding(request):undefined;
@@ -75,10 +174,24 @@ async function handle(msg){
     // This diagnostic contains only the native apply flag/count, no summary text.
     if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=outcome.outcome==='applied';}catch{stats.lastApplied=false;}}
     stats.transforms++;
-    return cindy.send({type:'event-verdict',hookId:msg.hookId,action:'transform',request:result.request});
+    const verdict = cindy.send({type:'event-verdict',hookId:msg.hookId,action:'transform',request:result.request});
+    transforming = true;
+    void Promise.resolve(verdict).then(
+      () => {
+        if (target.kind !== 'bot' || !result.context) return rememberContext(sessionId);
+        const priorMs = activeTurns.has(sessionId) ? contextBySession.get(sessionId)?.processingMs : undefined;
+        const processingMs = isCount(result.processingMs) ? (priorMs ?? 0) + result.processingMs : undefined;
+        return rememberContext(sessionId, { ...result.context, processingMs });
+      },
+      () => rememberContext(sessionId),
+    );
+    return verdict;
   }catch{stats.errors++;stats.state='bypassed';return allow(msg.hookId);}
+  finally { if (!transforming) rememberContext(sessionId); }
 }
 cindy.onHostMessage(msg=>{
+  if (msg.type === 'ui-consumers' && cindy.ui) return syncStatusConsumers(msg.consumers);
+  if (msg.type === 'host-context-changed') return setStatusLocale(msg.context);
   if(msg.type==='event'&&msg.name==='node-notification'&&msg.method==='component-progress'){
     if(maintenance.active&&['validating','probing','preparing-state','activating','rolling-back','failed'].includes(msg.params?.phase)){
       maintenance.phase=msg.params.phase;publishMaintenance();
@@ -88,6 +201,12 @@ cindy.onHostMessage(msg=>{
   if(maintenance.active&&msg.type==='event'&&msg.name==='will-model-request'&&msg.hookId)return allow(msg.hookId);
   const next=queue.then(()=>handle(msg));queue=next.catch(()=>{});return next;
 });
+if (cindy.ui) {
+  void cindy.ping().then(reply => {
+    if (!statusConsumers) syncStatusConsumers(reply.nativeUiConsumers);
+  }).catch(() => {});
+  void cindy.request({ kind: 'app-context' }).then(reply => setStatusLocale(reply.context)).catch(() => {});
+}
 
 async function maintenanceRpc(method,params={}){
   const reply=await cindy.node.request({method,params,timeoutMs:60000,maxTotalMs:180000});
@@ -112,11 +231,13 @@ async function maintain(data){
         const result=await maintenanceRpc('component/activate-bundled',{tag:data.id});
         if(result.state!=='activated'&&result.state!=='current')throw Error(result.error);
         views.clear();
+        clearContext();
         runtimeGeneration=undefined;
         maintenance.phase='updated';
       }
       if(data.type==='rollback-component'){
         views.clear();
+        clearContext();
         runtimeGeneration=undefined;
         await maintenanceRpc('component/rollback',{id:data.id});
       }

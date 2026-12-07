@@ -8,6 +8,10 @@ Native `billion-context` (Bili) context compression for authorized Cindy compani
 2. For a companion’s main chat, authorize billion-context under **Main Chat Plugins**. For an individual task, open its **Task Plugins** menu, choose **billion-context** under model request controls, and choose to continue normally on failure.
 3. To customize thresholds or retention, create `~/.config/billion-candy/compress.jsonc` (supports `XDG_CONFIG_HOME`). For example, use `{"nudgeGrowthTokens": 12000, "preserveRecentMessages": 8}`. The plugin uses upstream defaults if the file is absent and applies changes after the worker restarts.
 
+On the local desktop, after Bili processes a model request in a companion’s main chat, the status bar below the composer shows the latest post-compression context estimate, the Bili window limit, and the session’s cumulative compressed tokens.
+
+Processing time adds up Bili’s local work for the turn. When the turn ends, the bar also displays the input, output, and cache token fields reported to Cindy. Fields appear as reported by the model. The turn usage includes the conversation itself, since Bili uses the active conversation model to write summaries.
+
 ## Compatibility
 
 | Route / Scope | Status | Behavior |
@@ -27,7 +31,7 @@ Native `billion-context` (Bili) context compression for authorized Cindy compani
 
 ## Requirements & Bili Components
 
-- Requires **Cindy 0.1.161** or later.
+- Requires **Cindy 0.1.165** or later.
 - Each plugin package bundles one verified Bili component for initial setup and recovery. Plugin updates preserve your active local Bili component and its state.
 - Select **Check for updates** in the plugin settings. When the package includes the latest stable release, select **Update to v…**. You can restore the previous engine under **Local versions**.
 

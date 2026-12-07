@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {buildComponent} from '../scripts/component.mjs';
 import {createHost,startWorker,payloadEvent,root} from './harness.mjs';
 import {compressionTuning,textConversation} from './fixtures.mjs';
@@ -175,8 +175,24 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
   let releaseTag='v0.1.219';
   const hostFor=()=>createHost({worker,kv:{_nativeOwnerKey:ownerKey},latestRelease:()=>({tag_name:releaseTag})});
   try {
+    const original=await worker.request('runtime/open',{ownerKey});
+    assert.equal(original.result.component.version,'0.1.216');
+    await worker.stop();
+    // Change only the adapter bytes for the same pinned source and state schema.
+    const manifestPath=path.join(f.bundled,'component.json');
+    const manifest=JSON.parse(fs.readFileSync(manifestPath,'utf8'));
+    const enginePath=path.join(f.bundled,'engine.cjs');
+    fs.appendFileSync(enginePath,'\n// Rebuilt Cindy adapter\n');
+    const engineBytes=fs.readFileSync(enginePath);
+    manifest.files['engine.cjs']={bytes:engineBytes.length,sha256:createHash('sha256').update(engineBytes).digest('hex')};
+    fs.writeFileSync(manifestPath,JSON.stringify(manifest));
+    worker=startWorker(env,{entry:f.entry,timeoutMs:15000});
     const first=await worker.request('runtime/open',{ownerKey});
-    assert.equal(first.result.component.version,'0.1.216');
+    assert.equal(first.result.component.version,original.result.component.version);
+    assert.notEqual(first.result.component.componentId,original.result.component.componentId);
+    assert.equal(first.result.component.generation,original.result.component.generation);
+    // The superseded adapter is now an inactive cached package.
+    await worker.request('component/remove',{id:original.result.component.componentId});
     await worker.stop();
     fs.rmSync(f.bundled,{recursive:true});
     fs.cpSync(f.current,f.bundled,{recursive:true});

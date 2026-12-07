@@ -4,8 +4,8 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.1.5",
-  "minCindyVersion": "0.1.161",
+  "version": "0.1.6",
+  "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "icon": "assets/icon.png",
   "readme": {
@@ -24,11 +24,27 @@
     ]
   },
   "subscribe": {
+    "topics": [
+      "turn"
+    ],
     "hooks": [
       "will-model-request"
     ]
   },
-  "releaseNotes": "设置页检查到可安装的上游稳定版后，可点击按钮切换引擎。本包内置 Bili v0.1.219，旧引擎可从本地版本管理恢复。插件更名为 billion-context，并加入自定义图标。压缩设置改用独立文件，插件不再读取独立 Bili 的配置文件。",
+  "releaseNotes": "伙伴主对话输入框下新增 Bili 状态栏，显示压缩后的上下文估算、Bili 窗口上限、累计已压缩的 token 数、本轮 Bili 处理耗时和模型上报的 token 用量。",
+  "mcpApps": {
+    "host": {
+      "contributions": [
+        {
+          "id": "bili-context",
+          "position": "statusbar",
+          "kind": "status",
+          "title": "Bili",
+          "visible": false
+        }
+      ]
+    }
+  },
   "sessionContext": true,
   "agent": {
     "tasks": true,

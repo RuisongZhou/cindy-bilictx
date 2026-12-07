@@ -65,6 +65,7 @@ async function dispatch(method,params){
   const {sessionId,target,wireName,request,pending}=JSON.parse(upload.text);
   if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
+  const startedAt = performance.now();
   const receipt=await api.receive({request});
   // Only the already-verified Anthropic native tool binding transforms. Other
   // dialects really enter Bili's decoder but stay byte-for-byte unchanged.
@@ -86,17 +87,19 @@ async function dispatch(method,params){
   if(!native)return {receipt,state:'disabled-by-bili',blocks:0};
   body.tools=[{name:'mcp__bili__compress',description:native.description,input_schema:native.inputSchema}];
   rename(body,wireName,'mcp__bili__compress',true,pi,gateway);
-  const view=await api.prepare({sessionId:binding,request:body});
-  view.request.tools=request.tools;
-  rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway);
   const toolTarget='{ghost_id:"billion-candy",namespace:"local",tool:"compress",args:{content:...}}';
   const args=pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
   const note=(pi?'First inspect cindy/ghost_call using cindy_mcp_list_tools with {server:"cindy",tool:"ghost_call"}. ':'')+
     'Cindy transport: use the already registered tool '+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');
+  const transport=target.kind==='bot'?{tools:request.tools,note}:undefined;
+  const view=await api.prepare({sessionId:binding,request:body,transport});
+  view.request.tools=request.tools;
+  rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway);
   view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
   await api.flush();atomic(file,{generation,fingerprints:prints});
-  return {...view,receipt,state:view.blocks?'folded':'prepared',outcome:outcome??null};
+  return {...view,receipt,state:view.blocks?'folded':'prepared',outcome:outcome??null,
+    processingMs:performance.now()-startedAt};
 }
 createInterface({input:process.stdin}).on('line',line=>{
   queue=queue.then(async()=>{let message;try{message=JSON.parse(line);if(message.id===undefined)return;

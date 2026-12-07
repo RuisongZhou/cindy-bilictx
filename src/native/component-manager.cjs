@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
+const {isDeepStrictEqual} = require('node:util');
 const {Worker} = require('node:worker_threads');
 const {atomic,digest,read} = require('./component-store.cjs');
 
@@ -132,10 +133,32 @@ class ComponentManager {
       this.selection={...this.selection,pending:undefined,lastRollback:'INTERRUPTED_SWITCH'};
       this.save(this.selection);
     }
+    if (await this.refreshBundledAdapter()) return this.status();
     await this.restore();
     if(this.selection.current.id===this.default.id)this.cache(this.default);
     if(!exists||!validSaved)this.save(this.selection);
     return this.status();
+  }
+  async refreshBundledAdapter() {
+    const current = this.selection.current;
+    if (current.id === this.default.id || current.version !== this.default.info.version) return false;
+    let actor;
+    try {
+      // A new Cindy package can refresh its adapter for the same pinned Bili
+      // source and state schema, without changing the selected engine version.
+      if (!isDeepStrictEqual(this.component(current).info, this.default.info)) return false;
+      const refreshed = this.descriptor(this.cache(this.default), current.state);
+      if (!fs.existsSync(this.stateRoot(refreshed))) return false;
+      actor = this.spawn(this.default, refreshed);
+      await actor.ready;
+      this.save({ ...this.selection, current: refreshed });
+      this.actor = actor;
+      this.epoch = randomUUID();
+      return true;
+    } catch {
+      await actor?.stop();
+      return false;
+    }
   }
   async restore() {
     let actor;
