@@ -74,7 +74,7 @@ git -C upstream/billion-context fetch --no-tags origin tag v0.1.216 tag v0.1.218
 | `npm run upstream:check` | 检查上游 `billion-context` 最新稳定版本（只读，不改动文件） |
 | `npm run upstream:update` | 验证并更新上游锁定版本；若构建或测试失败则自动回滚 |
 
-测试仅使用合成数据并在系统临时目录创建自清理夹具，不产生持久日志或测试数据库。构建产物（`plugin/node/`、`plugin/upstream.json`、`plugin/*.cindy`、`dist/`）均由 `.gitignore` 忽略，不提交至 Git。
+测试仅使用合成数据并在系统临时目录创建自清理夹具，不产生持久日志或测试数据库。构建产物默认由 `.gitignore` 忽略。版本分支在 `dist/` 中保留经过验证的 `.cindy` 安装包，向 `main` 同步时只同步源码提交。
 
 ## 项目结构
 
