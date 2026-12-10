@@ -5,7 +5,7 @@ Native `billion-context` (Bili) context compression for authorized Cindy compani
 ## Getting Started
 
 1. Install and enable **billion-context**.
-2. For a companion, use **Main Chat Plugins** for its main chat or **Delegated Task Plugins** for tasks it delegates, where supported by Cindy. For an individual task, open **Task Plugins**, choose **billion-context** under model request controls, and choose to continue normally on failure.
+2. For a companion, use **Main Chat Plugins** for its main chat or **Delegated session plugins** for tasks it delegates, where supported by Cindy. For an individual task, open **Task Plugins**, choose **billion-context** under model request controls, and choose to continue normally on failure.
 3. To customize thresholds or retention, create `~/.config/billion-candy/compress.jsonc` (supports `XDG_CONFIG_HOME`). For example, use `{"nudgeGrowthTokens": 12000, "preserveRecentMessages": 8}`. The plugin uses upstream defaults if the file is absent and applies changes after the worker restarts.
 
 The history permission in the installation prompt allows the plugin to read usage saved by Cindy. A companion’s Main Chat Plugins setting controls whether Bili can receive model requests for compression.
@@ -23,7 +23,7 @@ Open Token usage to switch between this turn and session totals. When a companio
 | ACP with Cindy-managed model routing | Requires support in Cindy and the harness | Supports Anthropic Messages, OpenAI Chat, full-history Responses, and full-history Gemini API requests with a Cindy tool gateway. Grok uses its MCP catalog. Antigravity supports direct and lazy-loaded MCP tools. Gemini requests using explicit cached content pass through unchanged. |
 | Kiro CLI 3.9.0 | Cindy integration pending | Kiro owns its session history and compaction. The standalone Bili launcher uses a separate TLS proxy, outside Cindy's per-conversation grants. [Kiro model endpoint request](https://github.com/kirodotdev/Kiro/issues/9568) |
 | Connections without a model request hook | Pass-through | This includes direct subscription connections, SSH, and hosted devices when they do not expose the request body |
-| Ordinary tasks and companion delegations | Independent grants | Enable an individual task under Task Plugins, or choose Delegated Task Plugins on a companion |
+| Ordinary tasks and companion delegations | Independent grants | Enable an individual task under Task Plugins, or choose Delegated session plugins on a companion |
 
 To use Bili on an eligible local Codex subscription session that sends incremental requests, turn off **Codex server compaction** in Cindy's Personalization settings. When Codex next starts or resumes, it selects native local summarization and sends full history over HTTP. The setting applies across local Codex sessions. Bili still requires authorization for the main chat or the companion's delegated tasks.
 
