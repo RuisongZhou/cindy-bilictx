@@ -170,10 +170,26 @@ function prepareGoogleCalls(body, wireName, pi, agy) {
   });
   return original;
 }
+// The Gemini SDK accepts a ContentUnion for systemInstruction: Content, a
+// single Part, a Part[] or text, where list items may also be plain strings.
+// Normalize it to the wire Content shape the native decoder reads.
+function geminiSystemContent(instruction) {
+  if (instruction === undefined || instruction === null) return undefined;
+  const part = value => {
+    if (typeof value === 'string') return { text: value };
+    if (value && typeof value === 'object' && !Array.isArray(value) && !('parts' in value)) return value;
+    throw Error('Unsupported Gemini system instruction');
+  };
+  if (Array.isArray(instruction)) return { parts: instruction.map(part) };
+  if (instruction && typeof instruction === 'object' && 'parts' in instruction) {
+    if (!Array.isArray(instruction.parts)) throw Error('Unsupported Gemini system instruction');
+    return instruction;
+  }
+  return { parts: [part(instruction)] };
+}
 function geminiSdkWireRequest(request) {
   const { tools, systemInstruction, cachedContent, maxOutputTokens } = request.config;
-  const system = typeof systemInstruction === 'string' ? { parts: [{ text: systemInstruction }] } : systemInstruction;
-  if (system !== undefined && !Array.isArray(system?.parts)) throw Error('Unsupported Gemini system instruction');
+  const system = geminiSystemContent(systemInstruction);
   return { model: request.model, contents: request.contents, tools, cachedContent, systemInstruction: system,
     generationConfig: { maxOutputTokens } };
 }

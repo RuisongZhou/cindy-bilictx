@@ -436,8 +436,11 @@ function piBinding(tools, schemaOf) {
   return calls.length === 1 && lists.length === 1 && properties?.server && properties?.tool && properties?.args
     && schemaOf(lists[0])?.properties?.server ? call : undefined;
 }
+// Only Cindy's own MCP server names may carry the compression summary; another
+// server can expose a tool with the same ghost_call suffix and arguments.
+const cindyGatewayName = /^(?:mcp__cindy(?:_ghosts)?__ghost_call|mcp_cindy(?:_ghosts)?_ghost_call)$/;
 function binding(request){
-  const gateway=request.tools?.filter(t=>/(?:^|_)ghost_call$/.test(t.name??'')&&t.input_schema?.properties?.ghost_id&&t.input_schema?.properties?.tool);
+  const gateway=request.tools?.filter(t=>cindyGatewayName.test(t.name??'')&&t.input_schema?.properties?.ghost_id&&t.input_schema?.properties?.tool);
   if(gateway?.length===1)return gateway[0].name;
   const pi=request.tools?.find(t=>t.name==='cindy_mcp_call_tool'&&t.input_schema?.properties?.server&&t.input_schema?.properties?.args);
   return pi&&request.tools?.some(t=>t.name==='cindy_mcp_list_tools')?pi.name:undefined;
@@ -459,7 +462,7 @@ function responsesBinding(request, route) {
     tool.parameters?.properties?.ghost_id && tool.parameters?.properties?.tool;
   const gateways = [];
   for (const tool of request.tools) {
-    if (isGateway(tool) && /^(?:mcp__cindy(?:_ghosts)?__ghost_call|mcp_cindy_ghost_call)$/.test(tool.name ?? '')) {
+    if (isGateway(tool) && cindyGatewayName.test(tool.name ?? '')) {
       gateways.push({ name: tool.name });
     }
     if (tool?.type !== 'namespace' || !/^mcp__cindy(?:_ghosts)?$/.test(tool.name ?? '') || !Array.isArray(tool.tools)) continue;
@@ -492,7 +495,7 @@ function responsesBinding(request, route) {
 function openAIChatBinding(request) {
   if (!Array.isArray(request.tools)) return;
   const gateways = request.tools.filter(tool => tool?.type === 'function' &&
-    /(?:^|_)ghost_call$/.test(tool.function?.name ?? '') &&
+    cindyGatewayName.test(tool.function?.name ?? '') &&
     tool.function?.parameters?.properties?.ghost_id && tool.function?.parameters?.properties?.tool);
   if (gateways.length === 1) return gateways[0].function.name;
   if (!gateways.length) return piBinding(request.tools.filter(tool => tool?.type === 'function').map(tool => tool.function),
@@ -505,7 +508,7 @@ function googleBinding(tools, route) {
   const gateways = declarations
     .filter(tool => {
       const properties = schemaOf(tool)?.properties;
-      return /^(?:mcp_cindy(?:_ghosts)?_ghost_call|mcp__cindy(?:_ghosts)?__ghost_call)$/.test(tool?.name ?? '') &&
+      return cindyGatewayName.test(tool?.name ?? '') &&
         properties?.ghost_id && properties?.tool;
     });
   if (gateways.length === 1) return gateways[0];
