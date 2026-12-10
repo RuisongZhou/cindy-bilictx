@@ -425,11 +425,101 @@ const allow=hookId=>cindy.send({type:'event-verdict',hookId,action:'allow'});
 const answer=(msg,result)=>cindy.send({type:'tool-result',callId:msg.callId,ok:true,result});
 function identity(messages){return JSON.stringify(messages.map(({cache_control,...m})=>({...m,
   ...(Array.isArray(m.content)?{content:m.content.map(({cache_control,...part})=>part)}:{})})));}
+function historyIdentity(format, history) {
+  return format === 'responses' || format === 'google' ? JSON.stringify(history) : identity(history);
+}
+function piBinding(tools, schemaOf) {
+  const calls = tools.filter(tool => tool?.name === 'cindy_mcp_call_tool');
+  const lists = tools.filter(tool => tool?.name === 'cindy_mcp_list_tools');
+  const call = calls[0];
+  const properties = schemaOf(call)?.properties;
+  return calls.length === 1 && lists.length === 1 && properties?.server && properties?.tool && properties?.args
+    && schemaOf(lists[0])?.properties?.server ? call : undefined;
+}
 function binding(request){
   const gateway=request.tools?.filter(t=>/(?:^|_)ghost_call$/.test(t.name??'')&&t.input_schema?.properties?.ghost_id&&t.input_schema?.properties?.tool);
   if(gateway?.length===1)return gateway[0].name;
   const pi=request.tools?.find(t=>t.name==='cindy_mcp_call_tool'&&t.input_schema?.properties?.server&&t.input_schema?.properties?.args);
   return pi&&request.tools?.some(t=>t.name==='cindy_mcp_list_tools')?pi.name:undefined;
+}
+function claudeDeferredBinding(request, route) {
+  if (route?.agentKind !== 'cc' && route?.agentKind !== 'claude-code') return;
+  const search = request.tools?.find(tool => tool?.name === 'ToolSearch');
+  if (search?.input_schema?.properties?.query?.type !== 'string') return;
+  const first = request.messages?.[0];
+  if (first?.role !== 'user' || !Array.isArray(first.content)) return;
+  const inventory = first.content.find(block => block?.type === 'text' &&
+    block.text?.startsWith('<system-reminder>\nThe following deferred tools are now available via ToolSearch.'));
+  const names = inventory?.text.split('</system-reminder>', 1)[0].split('\n');
+  return names?.includes('mcp__cindy__ghost_call') ? 'mcp__cindy__ghost_call' : undefined;
+}
+function responsesBinding(request, route) {
+  if (!Array.isArray(request.tools)) return;
+  const isGateway = tool => tool?.type === 'function' &&
+    tool.parameters?.properties?.ghost_id && tool.parameters?.properties?.tool;
+  const gateways = [];
+  for (const tool of request.tools) {
+    if (isGateway(tool) && /^(?:mcp__cindy(?:_ghosts)?__ghost_call|mcp_cindy_ghost_call)$/.test(tool.name ?? '')) {
+      gateways.push({ name: tool.name });
+    }
+    if (tool?.type !== 'namespace' || !/^mcp__cindy(?:_ghosts)?$/.test(tool.name ?? '') || !Array.isArray(tool.tools)) continue;
+    for (const nested of tool.tools) {
+      if (nested?.name === 'ghost_call' && isGateway(nested)) {
+        gateways.push({ name: nested.name, namespace: tool.name });
+      }
+    }
+  }
+  if (gateways.length === 1) return gateways[0];
+  if (!gateways.length) {
+    const functions = request.tools.filter(tool => tool?.type === 'function');
+    const pi = piBinding(functions, tool => tool?.parameters);
+    if (pi) return { name: pi.name };
+    if (route?.agentKind === 'codex') {
+      const exec = functions.filter(tool => tool.name === 'exec');
+      if (exec.length === 1 && exec[0].parameters?.properties?.input?.type === 'string' &&
+        functions.some(tool => tool.name === 'wait')) return { name: 'exec' };
+    }
+    if (route?.agentKind !== 'acp' || !/^(?:_root__|_ns__local__)grok-acp:grok$/.test(route.harnessId)) return;
+    const search = functions.filter(tool => tool.name === 'search_tool');
+    const use = functions.filter(tool => tool.name === 'use_tool');
+    const properties = use[0]?.parameters?.properties;
+    if (search.length === 1 && search[0].parameters?.properties?.query?.type === 'string' &&
+      use.length === 1 && properties?.tool_name?.type === 'string' && properties?.tool_input?.type === 'object') {
+      return { name: 'use_tool' };
+    }
+  }
+}
+function openAIChatBinding(request) {
+  if (!Array.isArray(request.tools)) return;
+  const gateways = request.tools.filter(tool => tool?.type === 'function' &&
+    /(?:^|_)ghost_call$/.test(tool.function?.name ?? '') &&
+    tool.function?.parameters?.properties?.ghost_id && tool.function?.parameters?.properties?.tool);
+  if (gateways.length === 1) return gateways[0].function.name;
+  if (!gateways.length) return piBinding(request.tools.filter(tool => tool?.type === 'function').map(tool => tool.function),
+    tool => tool?.parameters)?.name;
+}
+function googleBinding(tools, route) {
+  if (!Array.isArray(tools)) return;
+  const declarations = tools.flatMap(tool => Array.isArray(tool?.functionDeclarations) ? tool.functionDeclarations : []);
+  const schemaOf = tool => tool?.parametersJsonSchema ?? tool?.parameters;
+  const gateways = declarations
+    .filter(tool => {
+      const properties = schemaOf(tool)?.properties;
+      return /^(?:mcp_cindy(?:_ghosts)?_ghost_call|mcp__cindy(?:_ghosts)?__ghost_call)$/.test(tool?.name ?? '') &&
+        properties?.ghost_id && properties?.tool;
+    });
+  if (gateways.length === 1) return gateways[0];
+  if (gateways.length > 1) return;
+  const pi = piBinding(declarations, schemaOf);
+  if (pi) return pi;
+  if (route?.agentKind !== 'acp' || !/(?:^|__|:)(?:cindy-antigravity-acp|agy-acp):agy$/.test(route.harnessId ?? '')) return;
+  return declarations.find(tool => {
+    const schema = schemaOf(tool);
+    const fields = schema?.properties;
+    return tool?.name === 'call_mcp_tool' && fields?.ServerName?.type === 'string' &&
+      fields?.ToolName?.type === 'string' && fields?.Arguments &&
+      Array.isArray(schema.required) && ['ServerName', 'ToolName', 'Arguments'].every(field => schema.required.includes(field));
+  });
 }
 async function rpc(method,params){
   const reply=await cindy.node.request({method,params,timeoutMs:1000});
@@ -473,11 +563,15 @@ async function handle(msg){
   let submitted = false;
   let target;
   const request = msg.data.request;
+  if (request?.type === 'response.create' && request.generate === false) return allow(msg.hookId);
   stats.requests++;
+  if (request?.previous_response_id || request?.conversation) return allow(msg.hookId);
   try{
-    if(msg.data.route?.agentKind&&!['pi','claude-code','codex'].includes(msg.data.route.agentKind))return allow(msg.hookId);
-    // With no defaultOn, Cindy sends payloads only for an explicit task
-    // selection or a companion main-chat grant. Resolve the storage boundary.
+    const route=msg.data.route;
+    if (route?.agentKind && !['pi','cc','claude-code','codex'].includes(route.agentKind) &&
+      !(route.agentKind==='acp' && typeof route.harnessId==='string' && route.harnessId)) return allow(msg.hookId);
+    // With no defaultOn, Cindy dispatches payloads only for a task selection
+    // or a companion grant. Resolve the storage boundary for this session.
     target=await cindy.targets.resolve({session:sessionId});
     if(!target?.id||(target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))return allow(msg.hookId);
     if(msg.data.retained?.length||JSON.stringify(request).length>950000){
@@ -491,12 +585,25 @@ async function handle(msg){
     if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
     stats.engineVersion=runtime.component?.version;
     stats.lastRollback=runtime.component?.lastRollback??null;
-    const wireName=Array.isArray(request.messages)&&request.max_tokens?binding(request):undefined;
+    const chatGateway=openAIChatBinding(request);
+    const google = Array.isArray(request.contents);
+    const format=google?'google':Array.isArray(request.input)?'responses':chatGateway?'openai':'anthropic';
+    const history=google?request.contents:format==='responses'?request.input:request.messages;
+    const responseGateway=format==='responses'?responsesBinding(request,route):undefined;
+    const googleSdk = google && route?.agentKind === 'pi' && request.tools === undefined && Array.isArray(request.config?.tools);
+    const googleGateway=google?googleBinding(googleSdk?request.config.tools:request.tools,route):undefined;
+    const anthropicGateway=format==='anthropic'&&Array.isArray(history)&&request.max_tokens?binding(request):undefined;
+    const deferredGateway=format==='anthropic'&&Array.isArray(history)&&request.max_tokens&&!anthropicGateway
+      ?claudeDeferredBinding(request,route):undefined;
+    const wireName=google?googleGateway?.name:format==='responses'?responseGateway?.name:format==='openai'?chatGateway:
+      anthropicGateway??deferredGateway;
+    const googleSchema=googleGateway?.parametersJsonSchema??googleGateway?.parameters;
+    const wireToolSummary=googleSchema?.required?.includes('toolSummary')===true;
     const prior=views.get(sessionId);
-    const pending=wireName&&prior?.target.kind===target.kind&&prior.target.id===target.id&&Date.now()-prior.created<60000&&identity(request.messages.slice(0,prior.count))===prior.prefix?prior.pending:undefined;
-    if(prior)prior.pending=undefined;
+    const pending=wireName&&prior?.format===format&&prior.target.kind===target.kind&&prior.target.id===target.id&&Date.now()-prior.created<60000&&historyIdentity(format,history.slice(0,prior.count))===prior.prefix?prior.pending:undefined;
+    if (wireName) views.delete(sessionId);
     const label = typeof target.label === 'string' ? target.label.slice(0, 96) : undefined;
-    const id=crypto.randomUUID(),text=JSON.stringify({sessionId,target:{kind:target.kind,id:target.id,label},wireName,request,pending});
+    const id=crypto.randomUUID(),text=JSON.stringify({sessionId,target:{kind:target.kind,id:target.id,label},wireName,wireNamespace:responseGateway?.namespace,wireToolSummary,deferredGateway,googleSdk,request,pending});
     for(let offset=0;offset<text.length;offset+=16000){
       if(Date.now()+40>=msg.deadline)throw Error('Deadline');
       await rpc('bridge/upload',{id,offset,text:text.slice(offset,offset+16000)});
@@ -508,7 +615,7 @@ async function handle(msg){
     stats.ranges=(result.ranges??[]).map(({startRef,endRef,count})=>({startRef,endRef,count}));
     if (result.request) {
       if(Date.now()+20>=msg.deadline)throw Error('Deadline');
-      views.set(sessionId,{target:{kind:target.kind,id:target.id},count:request.messages.length,prefix:identity(request.messages),created:Date.now()});
+      views.set(sessionId,{target:{kind:target.kind,id:target.id},format,count:history.length,prefix:historyIdentity(format,history),created:Date.now()});
       // This diagnostic contains only the native apply flag/count, no summary text.
       if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=outcome.outcome==='applied';}catch{stats.lastApplied=false;}}
       stats.transforms++;

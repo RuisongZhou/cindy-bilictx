@@ -7,7 +7,7 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 ## 核心特性
 
 - **原生 Bili 压缩流程**：直接复用锁定的上游 `billion-context` 引擎与原生 `compress` 工具机制，不引入额外的摘要模型调用或第二套模型配置。
-- **按伙伴或任务授权**：主对话在「主对话插件」中授权，独立任务在各自的「任务插件」中手动启用。
+- **按伙伴或任务授权**：主对话和委派任务分开授权，普通任务可在各自的「任务插件」中单独启用。
 - **主对话上下文状态**：本机桌面伙伴主对话的输入框下显示上下文用量估算、Bili 窗口上限、累计压缩量、本轮 Bili 处理耗时和模型上报的 token 用量。
 - **完整保留原文**：压缩仅作用于发往模型的上下文视图，Cindy 聊天记录与 Bili 本地状态均完整保留原文。
 - **安全隔离与自动降级**：本地状态按账号、伙伴、会话、协议与历史一致性隔离；取消授权、历史修订、超时、内容过大或异常时均自动原样放行。
@@ -17,22 +17,24 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 
 | 通道 / 场景 | 当前状态 | 说明 |
 | --- | --- | --- |
-| Pi / Anthropic Messages | 已支持原生压缩 | 模型调用 `compress` 暂存摘要，在下一次仍获授权且历史未变更的请求中生效 |
-| Claude Code / Codex | 已验证原生接收 | 使用 Anthropic 协议且具备 Cindy 工具网关时可准备折叠；Responses 协议或缺少工具绑定时原样放行 |
-| ACP、SSH、设备托管、Claude 直连订阅 | 不介入 | 不支持正文接入，请求原样放行 |
-| 普通任务、伙伴独立任务 | 逐任务启用 | 只作用于在「任务插件」中选中 billion-context 的任务 |
+| Pi | 已支持原生压缩 | 支持 Anthropic Messages、OpenAI Chat、完整历史 Responses 和 Gemini API |
+| Claude Code / Codex | 请求可用时支持原生压缩 | Claude Code 可通过 `ToolSearch` 加载 Cindy 工具，Codex 可通过 `exec` 调用。支持 Anthropic Messages 和完整历史 Responses。压缩在宿主提供完整历史时生效。增量请求原样放行，待提交的摘要等下一次完整历史请求。 |
+| 经 Cindy 宿主管理模型路由的 ACP | 需 Cindy 和引擎支持 | 支持带 Cindy 工具网关的 Anthropic Messages、OpenAI Chat、完整历史 Responses 和 Gemini API。Grok 通过原生 MCP 工具目录使用网关。 |
+| Kiro CLI 3.9.0 | 尚无可用接口 | Kiro 自行生成并应用摘要，公开 ACP 与压缩钩子未提供替换历史或应用外部摘要的接口。 |
+| 缺少模型请求钩子的连接 | 原样放行 | 连接只有在向插件提供请求正文时才能压缩 |
+| 普通任务、伙伴委派任务 | 独立授权 | 普通任务在「任务插件」中逐项启用。伙伴可在「委派任务插件」中授权其委派任务。 |
 
 > 当前仅绑定原生 `compress` 工具，未接入 `decompress`、`search_context` 与 `acp_status`。详细插件说明见 [plugin/README.zh-CN.md](plugin/README.zh-CN.md) 与 [plugin/README.md](plugin/README.md)。
 
 ## 环境要求
 
-- **运行环境**：Cindy `0.1.165` 及以上
+- **运行环境**：Cindy `0.1.165` 及以上。ACP 宿主管理模型路由和伙伴委派独立授权需要包含 [#16583](https://github.com/makecindy/cindy/pull/16583) 的 [Cindy `0.1.172` 正式发布版](https://github.com/makecindy/cindy/releases/tag/v0.1.172) 或更新版本。
 - **本地开发与构建**：Node.js `22.13+`、npm、Git（不依赖 Cindy 宿主源码）
 
 ## 安装与使用
 
 1. **安装插件**：在 Cindy 中导入构建好的 `.cindy` 安装包并启用 **billion-context**。
-2. **选择生效范围**：伙伴主对话在该伙伴的 **主对话插件** 中授权。独立任务打开任务菜单的 **任务插件**，在「模型请求控制」中选择 **billion-context**，失败处理选择「照常运行」。
+2. **选择生效范围**：在伙伴的 **主对话插件** 和 **委派任务插件** 中分别授权 **billion-context**。普通任务可在任务菜单的 **任务插件** 中单独启用。
 3. **调整压缩配置（可选）**：在 `~/.config/billion-candy/compress.jsonc` 中直接填写压缩选项，设置了 `XDG_CONFIG_HOME` 时以该目录为准。例如 `{"nudgeGrowthTokens": 12000, "preserveRecentMessages": 8}`。
    - 未创建文件时使用上游默认值。修改后在后台进程重启时生效。无效配置会使 Bili 跳过处理，Cindy 照常发送请求。
    - 如需沿用原有设置，请手动复制需要的阈值、保留轮数等选项。文件只接受支持的压缩字段，不接受外层 `compress`、`providers`、凭据或 `externalSummary`。插件不会打开独立 Bili 的 `billion-context.json`。
@@ -69,7 +71,7 @@ git -C upstream/billion-context fetch --no-tags origin tag v0.1.216 tag v0.1.218
 | 命令 | 说明 |
 | --- | --- |
 | `npm run build` | 校验 `upstream.lock.json` 与子模块提交，构建 `plugin/node/` 与内置 Bili 组件 |
-| `npm test` | 执行构建并运行 `test/` 下的全部 6 项集成测试 |
+| `npm test` | 执行构建并运行 `test/` 下的全部测试 |
 | `npm run component:build` | 从干净且处于发行标签的上游源码构建独立的 Bili 组件目录并输出清单 SHA-256 |
 | `npm run upstream:check` | 检查上游 `billion-context` 最新稳定版本（只读，不改动文件） |
 | `npm run upstream:update` | 验证并更新上游锁定版本；若构建或测试失败则自动回滚 |

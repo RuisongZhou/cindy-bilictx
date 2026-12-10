@@ -33,21 +33,23 @@ function editComponent(directory, edit, editManifest = () => {}) {
 
 // Two REAL upstream releases. No patched version exports, marker-only engines,
 // fake compress receipts, network or external credentials in the positive path.
-async function fixture() {
+async function fixture(targetTag='v0.1.218') {
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'bili-components-'));
   try {
     const repository=path.join(root,'upstream/billion-context');
     async function component(tag,out) {
       const upstream=path.join(directory,'source-'+tag);fs.mkdirSync(upstream);
       const commit=execFileSync('git',['-C',repository,'rev-parse',tag+'^{commit}'],{encoding:'utf8'}).trim();
-      const archive=execFileSync('git',['-C',repository,'archive',tag],{maxBuffer:64*1024*1024});
-      execFileSync('tar',['-xf','-','-C',upstream],{input:archive});
+      const archive=path.join(directory,tag+'.tar');
+      execFileSync('git',['-C',repository,'archive','-o',archive,tag]);
+      execFileSync('tar',['-xf',archive,'-C',upstream]);
+      fs.unlinkSync(archive);
       await buildComponent({upstream,out,commit,tag});
     }
     const bundled=path.join(directory,'runtime/components/bundled');
     const current=path.join(directory,'new-component');
     await component('v0.1.216',bundled);
-    await component('v0.1.218',current);
+    await component(targetTag,current);
     for(const name of ['worker.cjs','engine-runner.cjs'])fs.copyFileSync(path.join(root,'plugin/node',name),path.join(directory,'runtime',name));
     fs.mkdirSync(path.join(directory,'config/billion-candy'),{recursive:true});
     fs.writeFileSync(path.join(directory,'config/billion-candy/compress.jsonc'),JSON.stringify(compressionTuning));
@@ -108,6 +110,70 @@ test('independent components: real 0.1.216 -> 0.1.218 folding, fresh authorizati
     assert(JSON.stringify((await emit(next)).request).includes('REAL_COMPONENT_HISTORY'));
     assert.equal(JSON.stringify(raw),original);assert.equal(host.summaries.length,0);
   } finally {await worker.stop();fs.rmSync(f.directory,{recursive:true,force:true});}
+});
+
+test('Bili v0.1.219 keeps historical statistics and imports sessions written to its dev directory', async () => {
+  const f = await fixture('v0.1.219');
+  const ownerKey = randomUUID();
+  let worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+  const hostFor = () => createHost({worker, kv:{_nativeOwnerKey:ownerKey}, resolveSession:id=>({kind:'task',id})});
+  let host = hostFor();
+  async function send(id) {
+    const [reply] = await host.emit(payloadEvent(id, request(), {deadlineMs:10000}));
+    assert.equal(reply.action,'transform');
+    return host.nodeReplies.filter(r=>r.method==='bridge/prepare').at(-1).reply.result.nativeSessionId;
+  }
+  async function overview() {
+    const [reply] = await host.fromSettings({type:'native-overview', reqId:randomUUID()});
+    assert.equal(reply.ok,true);
+    return {sessions:reply.overview.sessions, requests:reply.overview.requests};
+  }
+  try {
+    const legacyId = await send('legacy');
+    await send('legacy');
+    const activated = (await worker.request('component/activate',{directory:f.current,manifestSha256:expected(f.current)})).result;
+    assert.equal(activated.state,'activated');
+    assert.equal(activated.version,'0.1.219');
+    assert.deepEqual(await overview(),{sessions:1, requests:2});
+
+    const data = path.join(f.env.BILLION_CANDY_TEST_ROOT,ownerKey,'components','states',activated.generation,'data');
+    const sessions = path.join(data,'billion-context','sessions');
+    const devSessions = path.join(data,'billion-context-dev','sessions');
+    function snapshot(id) {
+      return fs.readdirSync(sessions,{recursive:true}).find(relative=>relative.endsWith('.json')
+        && JSON.parse(fs.readFileSync(path.join(sessions,relative),'utf8')).id===id);
+    }
+    const legacyFile = snapshot(legacyId);
+    assert(legacyFile);
+    const original = fs.readFileSync(path.join(sessions,legacyFile));
+    await send('legacy');
+    const devId = await send('while-on-unfixed-component');
+    const devFile = snapshot(devId);
+    assert(devFile);
+    await worker.stop();
+
+    // Model the disk layout left by 0.2.0: a newer version of one session
+    // and a brand new session both exist in the dev channel.
+    fs.mkdirSync(path.dirname(path.join(devSessions,legacyFile)),{recursive:true});
+    fs.renameSync(path.join(sessions,legacyFile),path.join(devSessions,legacyFile));
+    fs.renameSync(path.join(sessions,devFile),path.join(devSessions,devFile));
+    fs.writeFileSync(path.join(sessions,legacyFile),original);
+    fs.utimesSync(path.join(sessions,legacyFile),new Date(0),new Date(0));
+    worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+    host = hostFor();
+    assert.deepEqual(await overview(),{sessions:2, requests:4});
+    assert.equal(fs.existsSync(devSessions),false);
+    assert.equal(fs.readdirSync(path.dirname(devSessions)).filter(name=>name.startsWith('sessions-backup-')).length,1);
+    await worker.stop();
+
+    fs.unlinkSync(path.join(sessions,devFile));
+    worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+    host = hostFor();
+    assert.deepEqual(await overview(),{sessions:1, requests:3});
+  } finally {
+    await worker.stop();
+    fs.rmSync(f.directory,{recursive:true,force:true});
+  }
 });
 
 test('component failures: reject invalid identities before loading; real thread crash and interrupted commit recover',async()=>{
@@ -311,7 +377,10 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
   const runner = path.join(path.dirname(f.entry), 'engine-runner.cjs');
   const revised = path.join(f.directory, 'revised');
   fs.cpSync(f.bundled, revised, {recursive:true});
-  editComponent(f.bundled, code => code.replace('adapterVersion: 1, ', ''),
+  const adapterVersion = JSON.parse(fs.readFileSync(path.join(revised, 'component.json'), 'utf8')).adapterVersion;
+  editComponent(f.bundled, code => code.replace(`adapterVersion: ${adapterVersion}, `, '')
+    .replace('  createDiagnostics: () => createDiagnostics,\n', '')
+    .replace(/\n    async flush\(\) \{[^}]+\},/, '\n    flush: flushAllSessions,'),
     manifest => { delete manifest.adapterVersion; });
   let worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
   const hostFor = () => createHost({
@@ -339,11 +408,8 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
     const state = (await host.fromSettings({type:'maintenance-status',reqId:'local-status'})).at(-1).maintenance;
     assert.equal(state.component.componentId,legacy.componentId);
     assert.equal(state.component.bundledUpdate,true);
-    const upgraded = (await host.fromSettings({type:'update-component',reqId:'refresh-adapter',id:'v0.1.216'})).at(-1);
-    assert.equal(upgraded.ok,true);
-    assert.equal(upgraded.maintenance.component.adapterVersion,1);
-    assert.equal(upgraded.maintenance.component.bundledUpdate,false);
-    assert.notEqual(upgraded.maintenance.component.generation,legacy.generation);
+    assert.equal(state.component.adapterVersion,0);
+    assert.equal(state.component.diagnostics,true);
 
     const pending = host.fromSettings({type:'native-overview',reqId:'slow-overview'});
     for (let i=0; i<200 && !fs.existsSync(marker); i++) await delay(10);
@@ -352,12 +418,36 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
     const overview = (await pending).find(message=>message.reqId==='slow-overview');
     assert.equal(overview.ok,true);
     assert.equal(overview.overview.sessions,1);
+    const [sessions] = await host.fromSettings({type:'native-sessions',reqId:'local-sessions',query:{state:'live'}});
+    assert.equal(sessions.ok,true);
+    assert.equal(sessions.result.sessions.length,1);
+    const id = sessions.result.sessions[0].id;
+    const [detail] = await host.fromSettings({type:'native-session-detail',reqId:'local-detail',id});
+    assert.equal(detail.ok,true);
+    assert.equal(detail.result.id,id);
+    const local = (await worker.request('component/status',{})).result;
+    assert.equal(local.componentId,legacy.componentId);
+    assert.equal(local.generation,legacy.generation);
+
+    const upgraded = (await host.fromSettings({type:'update-component',reqId:'refresh-adapter',id:'v0.1.216'})).at(-1);
+    assert.equal(upgraded.ok,true);
+    assert.equal(upgraded.maintenance.component.adapterVersion,adapterVersion);
+    assert.equal(upgraded.maintenance.component.bundledUpdate,false);
+    assert.notEqual(upgraded.maintenance.component.generation,legacy.generation);
 
     assert.equal((await worker.request('component/rollback',{})).result.componentId,legacy.componentId);
-    assert.equal((await worker.request('runtime/overview',{})).result,null);
+    assert.equal((await worker.request('runtime/overview',{})).result.sessions,1);
     const current = (await worker.request('component/status',{})).result;
     assert.equal(current.generation,legacy.generation);
     assert.equal(current.bundledUpdate,true);
+
+    await worker.stop();
+    fs.cpSync(f.current,f.bundled,{recursive:true});
+    worker = startWorker(f.env,{entry:f.entry,timeoutMs:15000});
+    const differentRelease = (await worker.request('runtime/open',{ownerKey})).result.component;
+    assert.equal(differentRelease.componentId,legacy.componentId);
+    assert.equal(differentRelease.diagnostics,false);
+    assert.equal((await worker.request('runtime/overview',{})).result,null);
   } finally {
     await worker.stop();
     fs.rmSync(f.directory,{recursive:true,force:true});

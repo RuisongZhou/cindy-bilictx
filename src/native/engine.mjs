@@ -8,6 +8,10 @@ import { buildContextView } from '../../upstream/billion-context/src/context-vie
 import { buildOverview, buildSessionDetail, buildSessionList } from '../../upstream/billion-context/src/web/sessions-data.ts';
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig } from '../../upstream/billion-context/src/compress-settings.ts';
 import { prepareAnthropic } from '../../upstream/billion-context/src/server/prepare-anthropic.ts';
+import { prepareResponses } from '../../upstream/billion-context/src/server/prepare-responses.ts';
+import { prepareGoogle } from '../../upstream/billion-context/src/server/prepare-google.ts';
+import { prepareOpenai } from '../../upstream/billion-context/src/server/prepare-openai.ts';
+import { hasCompactionPrompt, hasCompactionTrigger } from '../../upstream/billion-context/src/codex-compact.ts';
 import { handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
 import { flushAllSessions, getSessionAsync, listSessions, markDirty, storeEffectiveConfig, withSessionLock } from '../../upstream/billion-context/src/session.ts';
 import { detectWireFormat, anthropicToCore, openaiToCore, responsesToCore, googleToCore, extractSystem } from 'acp-kernel/wire';
@@ -49,23 +53,50 @@ export async function createNativeEngine() {
           + countSystemAndToolsTokens(decoded.systemParts.join('\n'), request.tools ?? [])
           + countLoadedToolTokens(request)
         : undefined;
-      return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens};
+      const canPrepareResponses = format === 'responses' && Array.isArray(request.input) &&
+        !request.previous_response_id && !request.conversation &&
+        !hasCompactionTrigger(request.input) && !hasCompactionPrompt(request.input);
+      const canPrepareOpenAIChat = format === 'openai' && Array.isArray(request.messages);
+      const canPrepareGoogle = format === 'google' && !request.cachedContent &&
+        typeof request.model === 'string' && request.model.length > 0 &&
+        !(Number.isFinite(request.generationConfig?.maxOutputTokens) && request.generationConfig.maxOutputTokens <= 200);
+      return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens,
+        canPrepareResponses,canPrepareOpenAIChat,canPrepareGoogle};
     },
-    async prepare({ sessionId, request, transport, label }) {
+    async prepare({ sessionId, request, transport, label, format = 'anthropic' }) {
       const parsed = structuredClone(request);
       const model = parsed.model;
       const settings = resolveCompress(engine.opts.routes, undefined, model, engine.opts.compress);
       const config = resolveRequestConfig(engine.config, engine.opts.routes, undefined, model, undefined, engine.opts.compress, engine.opts.namedProviders);
       const surface = resolveCompressSurfaceDetailed(settings);
-      const session = await getSessionAsync(sessionId, { protocol: 'anthropic', label: 'Cindy authorized companion' });
+      const session = await getSessionAsync(sessionId, { protocol: format, label: 'Cindy authorized companion' });
       session.metadata.pluginAgent = 'cindy';
       recordPluginSession(sessionId, sessionId);
       const metadata = preparePluginWireMetadata(Buffer.from(JSON.stringify(request)), request);
       const view = await withSessionLock(session, async () => {
         if (label) session.meta.label = label;
         storeEffectiveConfig(session, config);
-        const result = await prepareAnthropic(parsed, { headers: { 'x-bili-plugin': 'cindy' } }, engine.opts, engine.core, config,
-          resolveCompressPrompts(settings), surface.surface, engine.log, session, true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
+        const headers = { headers: { 'x-bili-plugin': 'cindy' } };
+        const prompts = resolveCompressPrompts(settings);
+        let result;
+        switch (format) {
+          case 'google':
+            result = await prepareGoogle(parsed, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              true, config.modelContextLimit, model, true, settings.visibilityMarkers ?? true, 'https://upstream.invalid', headers);
+            break;
+          case 'responses':
+            result = await prepareResponses(parsed, headers, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              { value: sessionId, source: 'header', clientProvided: false }, true, 'https://upstream.invalid',
+              config.modelContextLimit, settings.reasoning, settings.visibilityMarkers ?? true);
+            break;
+          case 'openai':
+            result = await prepareOpenai(parsed, headers, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              true, 'https://upstream.invalid', config.modelContextLimit, settings.reasoning, settings.visibilityMarkers ?? true);
+            break;
+          default:
+            result = await prepareAnthropic(parsed, headers, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
+        }
         rememberPluginMessages(session.id, result.processedMessages, result.originalMessages, result.nudge, metadata);
         const outgoing = JSON.parse(result.body);
         let context;
@@ -73,9 +104,12 @@ export async function createNativeEngine() {
         if (transport && result.parsedBody && Number.isFinite(estimate)) {
           // Keep Bili's post-fold estimate, including its image reserve. The
           // adapter swaps the injected tool definition and appends a system note.
-          const system = extractSystem(outgoing.system);
+          const system = format === 'responses' ? responsesToCore(outgoing).systemParts.join('\n')
+            : format === 'openai' ? openaiToCore(outgoing).systemText
+              : format === 'google' ? googleToCore(outgoing).systemText : extractSystem(outgoing.system);
           const before = countSystemAndToolsTokens(system, outgoing.tools);
-          const after = countSystemAndToolsTokens(system + '\n\n' + transport.note, transport.tools);
+          const servedSystem = format === 'anthropic' ? system + '\n\n' + transport.note : system;
+          const after = countSystemAndToolsTokens(servedSystem, transport.tools);
           context = {
             windowTokens: Math.max(0, estimate - before + after),
             windowLimit: config.modelContextLimit,

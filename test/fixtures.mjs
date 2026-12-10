@@ -4,6 +4,18 @@ export const compressionTuning = {
   minCompressRangeChars: 1000, maxSummaryLength: 3000, messageTimestamps: false,
 };
 
+export const piMcpTools = [
+  { name: 'cindy_mcp_list_tools', parameters: { type: 'object', properties: { server: { type: 'string' }, tool: { type: 'string' } } } },
+  { name: 'cindy_mcp_call_tool', parameters: { type: 'object', properties: {
+    server: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' },
+  } } },
+];
+
+export function invokeGhost(content, pi) {
+  const args = { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: { content } };
+  return pi ? { server: 'cindy', tool: 'ghost_call', args } : args;
+}
+
 export function textConversation(turns = 35) {
   const words = length => Array.from({ length }, (_, index) => 'synthetic' + index).join(' ');
   return { model: 'synthetic-model', max_tokens: 100, system: 'Synthetic test assistant.',

@@ -24,8 +24,12 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - name: Fetch the two fixed releases used by component recovery tests
-        run: git -C upstream/billion-context fetch --no-tags origin refs/tags/v0.1.216:refs/tags/v0.1.216 refs/tags/v0.1.218:refs/tags/v0.1.218
+      - name: Fetch the fixed releases used by component recovery tests
+        run: >-
+          git -C upstream/billion-context fetch --no-tags origin
+          refs/tags/v0.1.216:refs/tags/v0.1.216
+          refs/tags/v0.1.218:refs/tags/v0.1.218
+          refs/tags/v0.1.219:refs/tags/v0.1.219
       - id: update
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

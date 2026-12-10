@@ -5,7 +5,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {createHost,startWorker,payloadEvent} from './harness.mjs';
-import {compressionTuning,textConversation} from './fixtures.mjs';
+import {compressionTuning,invokeGhost,piMcpTools,textConversation} from './fixtures.mjs';
 
 test('formal package: native folding in main chats and individually selected tasks',async()=>{
   const directory=fs.mkdtempSync(path.join(tmpdir(),'billion-candy-test-'));
@@ -254,6 +254,281 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal(imageDetail.context.tokens,imageReply.context.windowTokens);
   }finally{await worker.stop();fs.rmSync(directory,{recursive:true,force:true});}
 });
+
+for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { pi: true }, { grok: true }, { exec: true }]) test(`Responses folds ${grok ? 'Grok' : pi ? 'Pi' : 'Codex'} history with ${exec ? 'exec' : namespace ? 'a namespaced gateway' : 'a flat gateway'}`, async () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-responses-'));
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+  const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+    BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+  const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'codex-bot' }) });
+  const { model, messages } = textConversation(35);
+  const gateway = exec ? 'exec' : grok ? 'use_tool' : pi ? 'cindy_mcp_call_tool' : namespace ? 'ghost_call' : 'mcp__cindy__ghost_call';
+  const gatewayTool = { type: 'function', name: gateway, parameters: { type: 'object', properties: {
+    ghost_id: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' },
+  } } };
+  const grokTools = [
+    { type: 'function', name: 'search_tool', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+    { type: 'function', name: 'use_tool', parameters: { type: 'object', properties: { tool_name: { type: 'string' }, tool_input: { type: 'object' } } } },
+  ];
+  const execTools = [
+    { type: 'function', name: 'exec', parameters: { type: 'object', properties: { input: { type: 'string' } } } },
+    { type: 'function', name: 'wait', parameters: { type: 'object' } },
+  ];
+  const tools = [
+    ...(exec ? execTools : grok ? grokTools : pi ? piMcpTools.map(tool => ({ ...tool, type: 'function' })) : [namespace ? { type: 'namespace', name: namespace, tools: [gatewayTool] } : gatewayTool]),
+    { type: 'function', name: 'fixture_tool', parameters: { type: 'object' } },
+  ];
+  const request = { ...(exec ? { type: 'response.create' } : { stream: true }), model,
+    instructions: 'Keep these fixture instructions.', tools, store: false,
+    input: messages.map(({ role, content }) => ({ type: 'message', role, content: [{
+      type: role === 'assistant' ? 'output_text' : 'input_text', text: content,
+    }] })) };
+  const send = async (body, { harnessId = '_root__grok-acp:grok' } = {}) => {
+    const event = payloadEvent('codex-main', body, { deadlineMs: 5000 });
+    event.data.route = { agentKind: grok ? 'acp' : pi ? 'pi' : 'codex', ...(grok && { harnessId }), model, providerId: 'fixture' };
+    return (await host.emit(event))[0];
+  };
+  try {
+    assert.equal((await send({ ...request, previous_response_id: 'resp_fixture' })).action, 'allow');
+    assert.equal((await send({ ...request, previous_response_id: 'resp_fixture', input: undefined })).action, 'allow');
+    assert.equal(host.nodeCalls.length, 0);
+    if (grok) assert.equal((await send(request, { harnessId: 'fixture:unknown' })).action, 'allow');
+    const first = await send(request);
+    assert.equal(first.action, 'transform');
+    assert.deepEqual(first.request.tools, tools);
+    assert.equal(first.request.store, false);
+    assert.equal(first.request.stream, request.stream);
+    assert.match(JSON.stringify(first.request.input), /Keep these fixture instructions/);
+    assert.match(JSON.stringify(first.request.input), /Cindy transport/);
+    const prepared = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
+    const range = prepared.ranges[0];
+    assert(range, 'Native Responses compression range not offered');
+    const content = JSON.stringify([{ startId: range.startRef, endId: range.endRef, summary: 'RESPONSES_NATIVE_FOLD: Earlier synthetic work was completed and verified.' }]);
+    const pending = (await host.emit({ type: 'tool-call', tool: 'compress', callId: randomUUID(),
+      args: { content, session_context: { session_id: 'codex-main' } } }))[0];
+    assert.equal(pending.result.status, 'pending');
+    if (grok) assert.equal((await send({ ...request, tools: [] })).action, 'allow');
+    const target = invokeGhost(content, pi);
+    const args = exec ? { input: `text(await tools.mcp__cindy__ghost_call(${JSON.stringify(target)}));` }
+      : grok ? { tool_name: 'cindy__ghost_call', tool_input: target } : target;
+    const other = { type: 'function_call', name: 'exec', call_id: 'call_other', arguments: JSON.stringify({input:'text("other fixture")'}) };
+    const output = { type: 'function_call_output', call_id: 'call_fixture', output: JSON.stringify(pending.result) };
+    if (exec) {
+      const workerCalls = host.nodeCalls.length;
+      const warmup = await send({ ...request, generate: false, input: [] });
+      assert.equal(warmup.action, 'allow');
+      assert.equal(host.nodeCalls.length, workerCalls);
+    }
+    const beforeDelta = host.nodeCalls.length;
+    for (const continuation of [{ previous_response_id: 'resp_fixture' }, { conversation: 'conv_fixture' }]) {
+      const delta = { ...request, ...continuation, input: [output] };
+      const originalDelta = JSON.stringify(delta);
+      const decision = await send(delta);
+      assert.equal(decision.action, 'allow');
+      assert.equal(decision.request, undefined);
+      assert.equal(JSON.stringify(delta), originalDelta);
+    }
+    assert.equal(host.nodeCalls.length, beforeDelta);
+    const folded = await send({ ...request, input: [...request.input,
+      ...(exec ? [other, { type: 'function_call_output', call_id: other.call_id, output:'other fixture' }] : []),
+      { type: 'function_call', name: gateway, ...(namespace && { namespace }), call_id: 'call_fixture', arguments: JSON.stringify(args) },
+      output,
+    ] });
+    assert.equal(folded.action, 'transform');
+    if (exec) assert.equal(folded.request.type, 'response.create');
+    assert.match(JSON.stringify(folded.request.input), /RESPONSES_NATIVE_FOLD/);
+    assert(!JSON.stringify(folded.request.input).includes(messages[1].content));
+    const call = folded.request.input.find(item => item.type === 'function_call' && item.call_id === 'call_fixture');
+    assert.equal(call?.name, gateway);
+    assert.equal(call?.namespace, namespace);
+    assert.deepEqual(JSON.parse(call.arguments), args);
+    if (exec) assert.deepEqual(folded.request.input.find(item => item.call_id === other.call_id && item.type==='function_call'), other);
+    assert(folded.request.input.some(item => item.type === 'function_call_output' && item.call_id === call.call_id));
+    assert.equal(request.input.length, messages.length);
+    assert.equal(host.summaries.length, 0);
+  } finally {
+    await worker.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Claude ToolSearch can offer compression before the Cindy gateway is loaded', async () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-claude-deferred-'));
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+  const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+    BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+  const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'claude-bot' }) });
+  const body = textConversation();
+  const inventory = { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nThe following deferred tools are now available via ToolSearch.\n\nmcp__cindy__ghost_call\n</system-reminder>' }] };
+  const search = { name: 'ToolSearch', input_schema: { type: 'object', properties: { query: { type: 'string' } } } };
+  const request = { ...body, tools: [search], messages: [inventory, ...body.messages] };
+  const send = async (request, agentKind = 'claude-code') => {
+    const event = payloadEvent('claude-main', request, { deadlineMs: 5000 });
+    event.data.route = { agentKind, model: body.model, providerId: 'fixture' };
+    return (await host.emit(event))[0];
+  };
+  try {
+    assert.equal((await send(request, 'pi')).action, 'allow');
+    assert.equal((await send({ ...body, tools: [search] })).action, 'allow');
+    const first = await send(request);
+    assert.equal(first.action, 'transform');
+    assert.match(JSON.stringify(first.request.system), /select:mcp__cindy__ghost_call/);
+    assert.deepEqual(first.request.tools, [search]);
+    assert.match(JSON.stringify(first.request.messages), /The following deferred tools are now available via ToolSearch/);
+  } finally {
+    await worker.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const pi of [false, true]) test(`${pi ? 'Pi' : 'Managed ACP'} companions fold OpenAI Chat histories with an authorized gateway`, async () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-acp-chat-'));
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+  const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+    BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+  const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'acp-bot' }) });
+  const { model, messages } = textConversation();
+  const gateway = pi ? 'cindy_mcp_call_tool' : 'mcp__cindy__ghost_call';
+  const declarations = pi ? piMcpTools : [{ name: gateway, parameters: { type: 'object',
+    properties: { ghost_id: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' } } } }];
+  const tools = declarations.map(fn => ({ type: 'function', function: fn }));
+  const request = { model, messages, tools, stream: true };
+  const send = async body => {
+    const event = payloadEvent('acp-main', body, { deadlineMs: 5000 });
+    event.data.route = { agentKind: pi ? 'pi' : 'acp', harnessId: 'fixture:engine', model, providerId: 'fixture' };
+    return (await host.emit(event))[0];
+  };
+  try {
+    const first = await send(request);
+    assert.equal(first.action, 'transform');
+    assert.match(JSON.stringify(first.request.messages), /Cindy transport/);
+    assert.deepEqual(first.request.tools, tools);
+    const prepared = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
+    const range = prepared.ranges[0];
+    assert(range, 'Native Chat compression range not offered');
+    const content = JSON.stringify([{ startId: range.startRef, endId: range.endRef, summary: 'CHAT_NATIVE_FOLD: Earlier synthetic changes were checked and verified.' }]);
+    const pending = (await host.emit({ type: 'tool-call', tool: 'compress', callId: randomUUID(),
+      args: { content, session_context: { session_id: 'acp-main' } } }))[0];
+    assert.equal(pending.result.status, 'pending');
+    const folded = await send({ ...request, messages: [...messages,
+      { role: 'assistant', content: null, tool_calls: [{ id: 'chat_fixture', type: 'function',
+        function: { name: gateway, arguments: JSON.stringify(invokeGhost(content, pi)) } }] },
+      { role: 'tool', tool_call_id: 'chat_fixture', content: JSON.stringify(pending.result) },
+    ] });
+    assert.equal(folded.action, 'transform');
+    assert.match(JSON.stringify(folded.request.messages), /CHAT_NATIVE_FOLD/);
+    assert(!JSON.stringify(folded.request.messages).includes(messages[1].content));
+    const call = folded.request.messages.flatMap(message => message.tool_calls ?? []).find(call => call.id === 'chat_fixture');
+    assert.equal(call?.function.name, gateway);
+    assert.deepEqual(JSON.parse(call.function.arguments), invokeGhost(content, pi));
+    assert(folded.request.messages.some(message => message.role === 'tool' && message.tool_call_id === 'chat_fixture'));
+    assert.equal(host.summaries.length, 0);
+  } finally {
+    await worker.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const { withIds, pi, agy } of [{ withIds: false }, { withIds: true }, { withIds: true, pi: true }, { withIds: true, agy: true }]) {
+  test(`Gemini folds an authorized ${pi ? 'Pi SDK' : agy ? 'Antigravity lazy MCP' : 'ACP'} request with ${withIds ? 'explicit' : 'implicit'} tool pairing`, async () => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-acp-gemini-'));
+    const config = path.join(directory, 'config');
+    fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+    const worker = startWorker({ PATH: process.env.PATH, XDG_CONFIG_HOME: config,
+      BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+    const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'gemini-bot' }) });
+    const { messages } = textConversation();
+    const model = 'gemini-fixture';
+    const gateway = pi ? 'cindy_mcp_call_tool' : agy ? 'call_mcp_tool' : 'mcp_cindy_ghost_call';
+    const tools = [{ functionDeclarations: pi ? piMcpTools.map(({name,parameters}) => ({name,parametersJsonSchema:parameters})) : [{ name: gateway, parametersJsonSchema: agy ? {
+      type: 'object', required: ['ServerName', 'ToolName', 'Arguments'], properties: {
+        ServerName: { type: 'string' }, ToolName: { type: 'string' }, Arguments: {},
+      },
+    } : {
+      type: 'object', required: ['ghost_id', 'tool', 'toolSummary'], properties: {
+        ghost_id: { type: 'string' }, namespace: { type: 'string' }, tool: { type: 'string' },
+        args: { type: 'object' }, toolSummary: { type: 'string' },
+      },
+    } }] }];
+    const generationConfig = { maxOutputTokens: 8192, thinkingConfig: { includeThoughts: true } };
+    const systemInstruction = 'Keep the Gemini fixture instructions.';
+    const contents = messages.map(({ role, content }) => ({ role: role === 'assistant' ? 'model' : 'user', parts: [{ text: content }] }));
+    const sdkConfig = { ...generationConfig, tools, systemInstruction, toolConfig: { functionCallingConfig: { mode: 'AUTO' } } };
+    const request = pi ? { model, contents, config: sdkConfig }
+      : { model, contents, tools, generationConfig, systemInstruction: { parts: [{ text: systemInstruction }] } };
+    const send = async (body, harnessId = '_root__cindy-antigravity-acp:agy') => {
+      const event = payloadEvent('gemini-main', body, { deadlineMs: 5000 });
+      event.data.route = { agentKind: pi ? 'pi' : 'acp', harnessId, model, providerId: 'fixture' };
+      return (await host.emit(event))[0];
+    };
+    try {
+      assert.equal((await send(pi ? { ...request, config: { ...sdkConfig, cachedContent: 'cachedContents/fixture' } }
+        : { ...request, cachedContent: 'cachedContents/fixture' })).action, 'allow');
+      assert.equal((await send(pi ? { ...request, config: { ...sdkConfig, maxOutputTokens: 60 } }
+        : { ...request, generationConfig: { maxOutputTokens: 60 } })).action, 'allow');
+      if (agy) assert.equal((await send(request, 'fixture:other')).action, 'allow');
+      const first = await send(request);
+      assert.equal(first.action, 'transform');
+      const system = pi ? first.request.config.systemInstruction : first.request.systemInstruction;
+      assert.match(JSON.stringify(system), /Keep the Gemini fixture instructions/);
+      assert.match(JSON.stringify(system), pi ? /cindy_mcp_list_tools/ : agy ? /call_mcp_tool.*ServerName/ : /toolSummary/);
+      if (pi) {
+        assert.deepEqual({ ...first.request.config, systemInstruction }, sdkConfig);
+        assert.equal(first.request.tools, undefined);
+      } else {
+        assert.deepEqual(first.request.tools, tools);
+        assert.deepEqual(first.request.generationConfig, generationConfig);
+      }
+      const preparation = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
+      const range = preparation.ranges[0];
+      assert(range, 'Native Gemini compression range not offered');
+      const content = JSON.stringify([{ startId: range.startRef, endId: range.endRef,
+        summary: 'GEMINI_NATIVE_FOLD: Earlier synthetic work was completed and verified.' }]);
+      const pending = (await host.emit({ type: 'tool-call', tool: 'compress', callId: randomUUID(),
+        args: { content, session_context: { session_id: 'gemini-main' } } }))[0];
+      assert.equal(pending.result.status, 'pending');
+      const compressArgs = agy ? { ServerName: 'cindy', ToolName: 'ghost_call', Arguments: JSON.stringify(invokeGhost(content)) }
+        : { ...invokeGhost(content, pi), ...(!pi && { toolSummary: 'Compact fixture context' }) };
+      const otherCall = { name: gateway, ...(withIds && { id: 'gemini-other' }),
+        args: agy ? { ...compressArgs, ServerName: 'another-server' }
+          : { ghost_id: 'another-plugin', namespace: 'local', tool: 'report', toolSummary: 'Read fixture metadata' } };
+      const otherResponse = { name: gateway, ...(withIds && { id: 'gemini-other' }), response: { output: 'fixture response' } };
+      const after = await send({ ...request, contents: [...request.contents,
+        { role: 'model', parts: [
+          { functionCall: otherCall, thoughtSignature: 'signed-fixture-unrelated' },
+          { functionCall: { name: gateway, ...(withIds && { id: 'gemini-fold' }), args: compressArgs } },
+        ] },
+        { role: 'user', parts: [
+          { functionResponse: otherResponse },
+          { functionResponse: { name: gateway, ...(withIds && { id: 'gemini-fold' }), response: { output: JSON.stringify(pending.result) } } },
+        ] },
+      ] });
+      assert.equal(after.action, 'transform');
+      assert.match(JSON.stringify(after.request.contents), /GEMINI_NATIVE_FOLD/);
+      assert(!JSON.stringify(after.request.contents).includes(messages[1].content));
+      const parts = after.request.contents.flatMap(item => item.parts);
+      assert.deepEqual(parts.find(part => part.thoughtSignature === 'signed-fixture-unrelated')?.functionCall, otherCall);
+      assert.deepEqual(parts.find(part => part.functionResponse?.response?.output === 'fixture response')?.functionResponse, otherResponse);
+      const restored = parts.find(part => part.functionCall?.id === 'gemini-fold' ||
+        (pi ? part.functionCall?.args?.args : part.functionCall?.args)?.tool === 'compress');
+      if (restored) assert.deepEqual(restored.functionCall.args, compressArgs);
+      assert(!parts.some(part => part.functionCall?.name === 'mcp__bili__compress' ||
+        part.functionResponse?.name === 'mcp__bili__compress'));
+      assert.equal(request.contents.length, messages.length);
+      assert.equal(host.summaries.length, 0);
+    } finally {
+      await worker.stop();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
 
 test('companion popovers use saved Cindy usage without a turn-end event', async () => {
   let now = Date.now();

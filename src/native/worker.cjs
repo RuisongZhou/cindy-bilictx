@@ -78,6 +78,118 @@ function rename(body,from,to,unwrap,pi,gateway){
     part.input=unwrap?input?.args??input:pi?{server:'cindy',tool:'ghost_call',args:target}:gateway?target:{args:part.input};
   }
 }
+function renameResponses(body, gateway, unwrap) {
+  const from = unwrap ? gateway : { name: 'mcp__bili__compress' };
+  const to = unwrap ? { name: 'mcp__bili__compress' } : gateway;
+  for (const item of body.input) {
+    if (item?.type !== 'function_call' || item.name !== from.name || item.namespace !== from.namespace ||
+      typeof item.arguments !== 'string') continue;
+    const args = compressionArguments(item.arguments, unwrap, gateway.name);
+    if (args === undefined) continue;
+    item.name = to.name;
+    if (to.namespace) item.namespace = to.namespace;
+    else delete item.namespace;
+    item.arguments = args;
+  }
+}
+function unwrapCompression(input, pi) {
+  if (pi && (input?.server !== 'cindy' || input?.tool !== 'ghost_call')) return;
+  const target = pi ? input.args : input;
+  if (target?.ghost_id === 'billion-candy' && target.namespace === 'local' && target.tool === 'compress') {
+    return target.args ?? {};
+  }
+}
+function compressionArguments(raw, unwrap, wireName) {
+  let input;
+  try { input = JSON.parse(raw); } catch { return; }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return;
+  const pi = wireName === 'cindy_mcp_call_tool';
+  const grok = wireName === 'use_tool';
+  const codex = wireName === 'exec';
+  if (unwrap) {
+    if (grok && (input.tool_name !== 'cindy__ghost_call' || input.file !== undefined || input.tool_input_file !== undefined)) return;
+    if (codex) {
+      const args = typeof input.input === 'string' && /^\s*text\(\s*await\s+tools\.mcp__cindy__ghost_call\(\s*([\s\S]+?)\s*\)\s*\)\s*;?\s*$/.exec(input.input);
+      if (!args) return;
+      try { input = JSON.parse(args[1]); } catch { return; }
+    }
+    return JSON.stringify(unwrapCompression(grok ? input.tool_input : input, pi));
+  }
+  const target = { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: input };
+  if (grok) return JSON.stringify({ tool_name: 'cindy__ghost_call', tool_input: target });
+  if (codex) return JSON.stringify({ input: `text(await tools.mcp__cindy__ghost_call(${JSON.stringify(target)}));` });
+  return JSON.stringify(pi ? { server: 'cindy', tool: 'ghost_call', args: target } : target);
+}
+function renameChat(body, wireName, unwrap) {
+  const from = unwrap ? wireName : 'mcp__bili__compress';
+  const to = unwrap ? 'mcp__bili__compress' : wireName;
+  for (const message of body.messages) {
+    for (const call of Array.isArray(message?.tool_calls) ? message.tool_calls : []) {
+      if (call?.type !== 'function' || call.function?.name !== from) continue;
+      const args = compressionArguments(call.function.arguments, unwrap, wireName);
+      if (args === undefined) continue;
+      call.function.name = to;
+      call.function.arguments = args;
+    }
+  }
+}
+function rewriteGooglePairs(contents, from, to, argumentsFor) {
+  const calls = [];
+  for (const content of contents) {
+    for (const part of content.parts ?? []) {
+      const call = part.functionCall;
+      if (call?.name === from) {
+        const args = argumentsFor(call, part.thoughtSignature);
+        calls.push({ id: call.id, rewritten: args !== undefined });
+        if (args !== undefined) part.functionCall = { ...call, name: to, args };
+      }
+      const response = part.functionResponse;
+      if (response?.name !== from) continue;
+      const index = response.id === undefined ? (calls.length ? 0 : -1) : calls.findIndex(call => call.id === response.id);
+      if (index >= 0 && calls.splice(index, 1)[0].rewritten) response.name = to;
+    }
+  }
+}
+
+function prepareGoogleCalls(body, wireName, pi, agy) {
+  const original = [];
+  rewriteGooglePairs(body.contents, wireName, 'mcp__bili__compress', (call, signature) => {
+    const input = call.args;
+    let target = input;
+    if (agy) {
+      if (input?.ServerName !== 'cindy' || input?.ToolName !== 'ghost_call') return;
+      target = input.Arguments;
+      if (typeof target === 'string') {
+        try { target = JSON.parse(target); } catch { return; }
+      }
+    }
+    const args = unwrapCompression(target, pi);
+    if (args === undefined) return;
+    original.push({ id: call.id, signature, normalized: JSON.stringify(args), input });
+    return args;
+  });
+  return original;
+}
+function geminiSdkWireRequest(request) {
+  const { tools, systemInstruction, cachedContent, maxOutputTokens } = request.config;
+  const system = typeof systemInstruction === 'string' ? { parts: [{ text: systemInstruction }] } : systemInstruction;
+  if (system !== undefined && !Array.isArray(system?.parts)) throw Error('Unsupported Gemini system instruction');
+  return { model: request.model, contents: request.contents, tools, cachedContent, systemInstruction: system,
+    generationConfig: { maxOutputTokens } };
+}
+
+function restoreGoogleCalls(body, wireName, original) {
+  const name = 'mcp__bili__compress';
+  rewriteGooglePairs(body.contents, name, wireName, (call, signature) => {
+    const normalized = JSON.stringify(call.args ?? {});
+    const index = original.findIndex(item => item.id === call.id && item.signature === signature && item.normalized === normalized);
+    if (index < 0) throw Error('Cannot restore Gemini tool call');
+    return original.splice(index, 1)[0].input;
+  });
+  if (body.contents.some(content => content.parts?.some(part => part.functionResponse?.name === name))) {
+    throw Error('Cannot restore Gemini tool response');
+  }
+}
 async function dispatch(method,params){
   if(method==='initialize')return {protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'billion-candy',version:__CANDY_PLUGIN_VERSION__}};
   if(method==='tools/list')return {tools:[]};
@@ -112,43 +224,87 @@ async function dispatch(method,params){
   }
   if(method!=='bridge/prepare')throw Error('Unknown method');
   const upload=uploads.get(params.id);uploads.delete(params.id);if(!upload)throw Error('Missing upload');
-  const {sessionId,target,wireName,request,pending}=JSON.parse(upload.text);
+  const {sessionId,target,wireName,wireNamespace,wireToolSummary,deferredGateway,googleSdk,request,pending}=JSON.parse(upload.text);
   if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
   const startedAt = performance.now();
-  const receipt=await api.receive({request,estimateInput:true});
+  const nativeRequest=googleSdk?geminiSdkWireRequest(request):request;
+  const receipt=await api.receive({request:nativeRequest,estimateInput:true});
   const observed = (state, blocks) => ({receipt,state,blocks,processingMs:performance.now()-startedAt});
-  // Only the already-verified Anthropic native tool binding transforms. Other
-  // dialects really enter Bili's decoder but stay byte-for-byte unchanged.
-  if(receipt.format!=='anthropic'||!wireName)return observed('received',0);
-  if(request.previous_response_id||request.conversation)throw Error('Incremental request');
+  const responses=receipt.format==='responses'&&receipt.canPrepareResponses===true;
+  const chat=receipt.format==='openai'&&receipt.canPrepareOpenAIChat===true;
+  const google=receipt.format==='google'&&receipt.canPrepareGoogle===true;
+  if((receipt.format!=='anthropic'&&!responses&&!chat&&!google)||!wireName)return observed('received',0);
+  if(request.previous_response_id||request.conversation)return observed('received',0);
   // Keep the existing canonical keys and store individually enabled tasks separately.
   const scope=hash(JSON.stringify(target.kind==='bot'
     ? [owner,target.id,sessionId,receipt.format]
     : {owner,kind:'task',sessionId,format:receipt.format}));
   const file=path.join(manager.dataRoot,'anchors',scope+'.json');
-  const prints=fingerprints(request.messages),prior=read(file);
+  const conversation=google?request.contents:responses?request.input:undefined;
+  const prints=conversation?conversation.map(item=>hash(JSON.stringify(item))):fingerprints(request.messages);
+  const prior=read(file);
   const same=prior?.fingerprints?.every((value,i)=>value===prints[i]);
   const generation=same?prior.generation:randomUUID();
   const binding='cindy-'+hash(JSON.stringify([scope,generation]));
   let outcome;
   if(same&&pending){try{outcome=await api.rpc('tools/call',{name:'compress',arguments:pending},binding);}catch{outcome={isError:true,content:[{type:'text',text:'Pending compression was discarded after the prepared view expired.'}]};}}
-  const body=structuredClone(request),pi=wireName==='cindy_mcp_call_tool',gateway=/(?:^|_)ghost_call$/.test(wireName);
+  const body=structuredClone(nativeRequest),pi=wireName==='cindy_mcp_call_tool',gateway=/(?:^|_)ghost_call$/.test(wireName);
+  const responseGateway={name:wireName,namespace:wireNamespace};
   const native=(await api.rpc('tools/list')).tools.find(t=>t.name==='compress');
   if(!native)return observed('disabled-by-bili',0);
-  body.tools=[{name:'mcp__bili__compress',description:native.description,input_schema:native.inputSchema}];
-  rename(body,wireName,'mcp__bili__compress',true,pi,gateway);
+  const agy=google&&wireName==='call_mcp_tool';
+  let originalGoogleCalls;
+  if(google){
+    body.tools=[{functionDeclarations:[{name:'mcp__bili__compress',description:native.description,parametersJsonSchema:native.inputSchema}]}];
+    originalGoogleCalls=prepareGoogleCalls(body,wireName,pi,agy);
+  }else if(responses){
+    body.tools=[{type:'function',name:'mcp__bili__compress',description:native.description,parameters:native.inputSchema}];
+    renameResponses(body,responseGateway,true);
+  }else if(chat){
+    body.tools=[{type:'function',function:{name:'mcp__bili__compress',description:native.description,parameters:native.inputSchema}}];
+    renameChat(body,wireName,true);
+  }else{
+    body.tools=[{name:'mcp__bili__compress',description:native.description,input_schema:native.inputSchema}];
+    rename(body,wireName,'mcp__bili__compress',true,pi,gateway);
+  }
   const toolTarget='{ghost_id:"billion-candy",namespace:"local",tool:"compress",args:{content:...}}';
-  const args=pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
-  const note=(pi?'First inspect cindy/ghost_call using cindy_mcp_list_tools with {server:"cindy",tool:"ghost_call"}. ':'')+
-    'Cindy transport: use the already registered tool '+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
+  const grok=responses&&wireName==='use_tool';
+  const codex=responses&&wireName==='exec';
+  const execExample='text(await tools.mcp__cindy__ghost_call({"ghost_id":"billion-candy","namespace":"local","tool":"compress","args":{"content":"<Bili ranges as a JSON string>"}}));';
+  const rawArgs=codex?JSON.stringify({input:execExample}):grok?'{tool_name:"cindy__ghost_call",tool_input:'+toolTarget+'}':
+    agy?'{ServerName:"cindy",ToolName:"ghost_call",Arguments:'+toolTarget+'}':
+    pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
+  const args=google&&wireToolSummary?rawArgs.slice(0,-1)+',toolSummary:"Compact conversation"}':rawArgs;
+  const inspect=deferredGateway?'First load the Cindy MCP gateway with ToolSearch using {query:"select:mcp__cindy__ghost_call"}. If it is unavailable, continue normally. ':
+    grok?'First find the Cindy MCP gateway with search_tool using {query:"cindy__ghost_call"}. If it is unavailable, continue normally. ':
+    pi?'First inspect cindy/ghost_call using cindy_mcp_list_tools with {server:"cindy",tool:"ghost_call"}. ':'';
+  const note=inspect+
+    'Cindy transport: use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');
-  const transport={tools:request.tools,note};
+  const transport={tools:nativeRequest.tools,note};
+  if(responses)body.instructions=[body.instructions,note].filter(Boolean).join('\n\n');
+  if(chat)body.messages.unshift({role:'system',content:note});
+  if(google)body.systemInstruction={...body.systemInstruction,parts:[...(body.systemInstruction?.parts??[]),{text:note}]};
   const label=typeof target.label==='string'?target.label.trim().slice(0,96):undefined;
-  const view=await api.prepare({sessionId:binding,request:body,transport,label});
-  view.request.tools=request.tools;
-  rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway);
-  view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
+  const view=await api.prepare({sessionId:binding,request:body,transport,label,format:receipt.format});
+  if(google){
+    restoreGoogleCalls(view.request,wireName,originalGoogleCalls);
+    view.request={...request,contents:view.request.contents,...(googleSdk
+      ? { config:{...request.config,systemInstruction:view.request.systemInstruction} }
+      : { systemInstruction:view.request.systemInstruction })};
+  }else if(responses){
+    renameResponses(view.request,responseGateway,false);
+    view.request={...request,input:view.request.input};
+    delete view.request.instructions;
+  }else if(chat){
+    renameChat(view.request,wireName,false);
+    view.request={...request,messages:view.request.messages};
+  }else{
+    view.request.tools=request.tools;
+    rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway);
+    view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
+  }
   await api.flush();atomic(file,{generation,fingerprints:prints});
   return {...view,...observed(view.blocks?'folded':'prepared',view.blocks),nativeSessionId:binding,outcome:outcome??null};
 }

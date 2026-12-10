@@ -5,7 +5,7 @@ Native `billion-context` (Bili) context compression for authorized Cindy compani
 ## Getting Started
 
 1. Install and enable **billion-context**.
-2. For a companion’s main chat, authorize billion-context under **Main Chat Plugins**. For an individual task, open its **Task Plugins** menu, choose **billion-context** under model request controls, and choose to continue normally on failure.
+2. For a companion, use **Main Chat Plugins** for its main chat or **Delegated Task Plugins** for tasks it delegates, where supported by Cindy. For an individual task, open **Task Plugins**, choose **billion-context** under model request controls, and choose to continue normally on failure.
 3. To customize thresholds or retention, create `~/.config/billion-candy/compress.jsonc` (supports `XDG_CONFIG_HOME`). For example, use `{"nudgeGrowthTokens": 12000, "preserveRecentMessages": 8}`. The plugin uses upstream defaults if the file is absent and applies changes after the worker restarts.
 
 The history permission in the installation prompt allows the plugin to read usage saved by Cindy. A companion’s Main Chat Plugins setting controls whether Bili can receive model requests for compression.
@@ -18,10 +18,14 @@ Open Token usage to switch between this turn and session totals. When a companio
 
 | Route / Scope | Status | Behavior |
 | --- | --- | --- |
-| Pi / Anthropic Messages | Native compression | The model calls `compress` to queue a summary; it applies on the next freshly authorized request with unchanged history |
-| Claude Code / Codex | Native receipt verified | Prepares folding on Anthropic routes with Cindy tool gateway bindings; passes through unchanged on Responses or without tool bindings |
-| ACP, SSH, hosted devices, direct Claude subscription | Not intercepted | Requests pass through unchanged |
-| Ordinary tasks & independent companion tasks | Per-task opt-in | Applies to tasks that select billion-context under Task Plugins |
+| Pi | Native compression | Supports Anthropic Messages, OpenAI Chat, full-history Responses, and Gemini API |
+| Claude Code / Codex | Native compression when the request is available | Supports Anthropic Messages with `ToolSearch` and full-history Responses with Codex `exec` or a direct Cindy tool declaration. Incremental Responses requests pass through. A pending summary can apply when the host sends full input with the same history. |
+| ACP with Cindy-managed model routing | Requires support in Cindy and the harness | Supports Anthropic Messages, OpenAI Chat, full-history Responses, and full-history Gemini API requests with a Cindy tool gateway. Grok uses its MCP catalog. Antigravity supports direct and lazy-loaded MCP tools. Gemini requests using explicit cached content pass through unchanged. |
+| Kiro CLI 3.9.0 | Cindy integration pending | Kiro owns its session history and compaction. The standalone Bili launcher uses a separate TLS proxy, outside Cindy's per-conversation grants. [Kiro model endpoint request](https://github.com/kirodotdev/Kiro/issues/9568) |
+| Connections without a model request hook | Pass-through | This includes direct subscription connections, SSH, and hosted devices when they do not expose the request body |
+| Ordinary tasks and companion delegations | Independent grants | Enable an individual task under Task Plugins, or choose Delegated Task Plugins on a companion |
+
+To use Bili on an eligible local Codex subscription session that sends incremental requests, turn off **Codex server compaction** in Cindy's Personalization settings. When Codex next starts or resumes, it selects native local summarization and sends full history over HTTP. The setting applies across local Codex sessions. Bili still requires authorization for the main chat or the companion's delegated tasks.
 
 > Only the native `compress` tool is bound (`decompress`, `search_context`, and `acp_status` are not exposed). Refer to your Cindy chat history whenever you need the full original messages.
 
@@ -34,9 +38,10 @@ Open Token usage to switch between this turn and session totals. When a companio
 ## Requirements & Bili Components
 
 - Plugin settings are split into **Overview**, **Sessions**, **Logs**, and **Versions**. Search Bili sessions by name or ID and filter by live or history. Expand a session to see its context occupancy, compression blocks, recent folds, and available usage. Global usage, cache hit rate, and payback use native-ledger samples attributable to individual requests. Cindy turn totals are available in the companion chat's Token usage popover.
-- Requires **Cindy 0.1.165** or later.
+- Requires **Cindy 0.1.165** or later. Cindy-managed ACP routing and independent delegation grants require the [Cindy 0.1.172 release](https://github.com/makecindy/cindy/releases/tag/v0.1.172) containing [#16583](https://github.com/makecindy/cindy/pull/16583), or a later release.
 - Each plugin package bundles a verified Bili component for initial setup and recovery. The plugin reuses verified local copies with matching Bili source and adapter revisions. After engine initialization or a successful switch, it prunes unreferenced duplicate copies of the active build. Active and rollback components and session state are protected.
-- If the active component is older, select **Enable bundled component v…** under **Versions**. The button also upgrades older adapters for the same Bili release and works offline. The switch copies the session state. Restore the previous engine and its original state under **Local versions**. Use **Check for updates** to query the latest upstream stable release.
+- Plugin-managed local components can provide statistics directly. For older adapters on the same upstream build, the bundled reader can read the active component's session data. A separately installed Bili CLI uses its own state.
+- To upgrade the active engine or adapter, select **Enable bundled component v…** under **Versions**. The switch copies the session state. Restore the previous engine and its original state under **Local versions**. Use **Check for updates** to query the latest upstream stable release.
 
 ## Feedback
 

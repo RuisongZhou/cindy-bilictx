@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "伙伴主对话用量读取 Cindy 已保存的实测 Token 和缓存记录，小窗打开时会自动更新。对已确认只有一次模型请求的 Codex 回复，可以按实测用量和模型窗口估算上下文占用。",
+  "releaseNotes": "适配 Cindy 0.1.172 的 ACP 宿主模型路由和伙伴委派独立授权。支持对完整历史请求应用 Bili 原生压缩。",
   "mcpApps": {
     "ui": {
       "resources": [

@@ -47,11 +47,14 @@ function inspect(directory, expected, verifyFiles=true) {
   return {id,directory,manifest,info:{apiVersion,stateSchema,version,kernelVersion,source,...(adapterVersion===undefined?{}:{adapterVersion})}};
 }
 
+function sameRelease(a, b) {
+  return a.version===b.version&&a.kernelVersion===b.kernelVersion&&isDeepStrictEqual(a.source,b.source);
+}
+
 function newer(offered, current) {
   const order=compare(offered.version,current.version);
   if(order!==0)return order>0;
-  return isDeepStrictEqual(offered.source,current.source)&&offered.kernelVersion===current.kernelVersion&&
-    (offered.adapterVersion??0)>(current.adapterVersion??0);
+  return sameRelease(offered,current)&&(offered.adapterVersion??0)>(current.adapterVersion??0);
 }
 
 class Engine {
@@ -214,17 +217,23 @@ class ComponentManager {
   setActor(actor,component) {
     void this.reader?.stop();
     this.reader=undefined;
-    this.liveIds=[];
+    this.liveIds=new Set();
     this.actor=actor;
     this.activeComponent=component;
     this.epoch=randomUUID();
+  }
+  diagnosticsComponent() {
+    if(this.activeComponent.info.adapterVersion)return this.activeComponent;
+    // Older adapters can use the same release's read-only reader against
+    // their current state directory without replacing the compression engine.
+    if(this.default.info.adapterVersion&&sameRelease(this.default.info,this.activeComponent.info))return this.default;
   }
   status() {
     const {info}=this.activeComponent;
     return {version:this.selection.current.version,componentId:this.selection.current.id,generation:this.selection.current.state,runtimeId:this.epoch,
       bundled:this.selection.current.id===this.default.id,bundledVersion:this.default.info.version,
       adapterVersion:info.adapterVersion??0, bundledUpdate:newer(this.default.info,info),
-      diagnostics:Boolean(info.adapterVersion),
+      diagnostics:Boolean(this.diagnosticsComponent()),
       previousVersion:this.selection.previous?.version??null,lastRollback:this.selection.lastRollback??null};
   }
   savedVersions() {
@@ -316,7 +325,7 @@ class ComponentManager {
         fs.mkdirSync(nextRoot,{recursive:true,mode:0o700});
         for(const name of STATE_DIRS) {
           const from=path.join(this.dataRoot,name);
-          if(fs.existsSync(from))fs.cpSync(from,path.join(nextRoot,name),{recursive:true,filter:source=>{
+          if(fs.existsSync(from))fs.cpSync(from,path.join(nextRoot,name),{recursive:true,preserveTimestamps:true,filter:source=>{
             if(fs.lstatSync(source).isSymbolicLink())fail('STATE_PATH_INVALID');
             return true;
           }});
@@ -368,7 +377,9 @@ class ComponentManager {
     return this.serial(async()=>{
       try {
         const result=await this.actor.call(method,...args);
-        if(method==='flush'&&Array.isArray(result))this.liveIds=result;
+        if(method==='flush'&&Array.isArray(result))this.liveIds=new Set(result);
+        // Legacy adapters flush snapshots without returning resident IDs.
+        if(method==='prepare'&&!this.activeComponent.info.adapterVersion)this.liveIds.add(args[0].sessionId);
         return result;
       }
       catch(error) {
@@ -378,11 +389,12 @@ class ComponentManager {
     });
   }
   async diagnose(method,...args) {
-    if(!this.activeComponent.info.adapterVersion)return null;
-    const reader=this.reader??=new Engine(this.runner,this.activeComponent,this.dataRoot,this.config,false,45000,true);
+    const component=this.diagnosticsComponent();
+    if(!component)return null;
+    const reader=this.reader??=new Engine(this.runner,component,this.dataRoot,this.config,false,45000,true);
     try {
       await reader.ready;
-      const result=await reader.call(method,this.liveIds,...args);
+      const result=await reader.call(method,[...this.liveIds],...args);
       return reader===this.reader?result:null;
     } catch {
       if(reader===this.reader){
