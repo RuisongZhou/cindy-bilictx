@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "适配 Cindy 0.1.172 的 ACP 宿主模型路由和伙伴委派独立授权。支持对完整历史请求应用 Bili 原生压缩。",
+  "releaseNotes": "配合 Cindy 0.1.172 及以上版本，支持经 Cindy 宿主管理模型路由的 ACP 连接（含 Grok 和 Antigravity），伙伴可在「委派任务插件」中单独授权委派任务。Pi 新增 OpenAI Chat、完整历史 Responses 和 Gemini API 压缩。Claude Code 与 Codex 在宿主发送完整历史时也能应用原生压缩，增量请求照常放行。摘要只通过 Cindy 自己的工具网关提交，不会被其他服务的同名工具接收。兼容 Gemini SDK 的各种系统指令写法。同一 Bili 版本的旧适配器也能显示当前组件的会话统计。",
   "mcpApps": {
     "ui": {
       "resources": [
