@@ -11,8 +11,9 @@ export const piMcpTools = [
   } } },
 ];
 
-export function invokeGhost(content, pi) {
-  const args = { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: { content } };
+export function invokeGhost(content, pi, historyNamespace) {
+  const args = { ghost_id: 'billion-candy', tool: 'compress', args: { content } };
+  if (historyNamespace !== false) args.namespace = historyNamespace === undefined ? 'local' : historyNamespace;
   return pi ? { server: 'cindy', tool: 'ghost_call', args } : args;
 }
 

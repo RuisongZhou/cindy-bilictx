@@ -255,14 +255,53 @@ test('formal package: native folding in main chats and individually selected tas
   }finally{await worker.stop();fs.rmSync(directory,{recursive:true,force:true});}
 });
 
-for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { pi: true }, { grok: true }, { exec: true }]) test(`Responses folds ${grok ? 'Grok' : pi ? 'Pi' : 'Codex'} history with ${exec ? 'exec' : namespace ? 'a namespaced gateway' : 'a flat gateway'}`, async () => {
+const instances = [
+  { instanceId: '_ns__local__billion-candy', wireTarget: /namespace"?:"local"/, historyNamespace: false },
+  { instanceId: '_root__billion-candy', wireTarget: /namespace"?:null/, historyNamespace: 'local' },
+];
+const assertWireTarget = (history, expected) => assert.match(JSON.stringify(history).replaceAll('\\', ''), expected);
+
+for (const {instanceId, wireTarget, historyNamespace} of instances) {
+  test(`${instanceId}: Anthropic preserves historical Cindy calls while targeting the running instance`, async t => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-anthropic-'));
+    const config = path.join(directory, 'config');
+    fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+    const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+      BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+    t.after(async () => { await worker.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
+    const gateway = 'mcp__cindy__ghost_call';
+    const request = { ...textConversation(), tools: [{ name: gateway, input_schema: {
+      type: 'object', properties: { ghost_id: { type: 'string' }, tool: { type: 'string' } },
+    } }] };
+    const host = createHost({worker,instanceId,resolveSession:id=>({kind:'task',id})});
+    const send = async body => (await host.emit(payloadEvent('anthropic-task',body,{deadlineMs:5000})))[0];
+    const first = await send(request);
+    assert.equal(first.action,'transform');
+    assertWireTarget(first.request.system,wireTarget);
+    const [range] = host.nodeReplies.at(-1).reply.result.ranges;
+    const content = JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'NAMESPACE_FOLD checks passed.'}]);
+    await host.emit({type:'tool-call',tool:'compress',callId:randomUUID(),args:{content,session_context:{session_id:'anthropic-task'}}});
+    const historical = {type:'tool_use',id:'toolu_history',name:gateway,input:invokeGhost(content,false,historyNamespace)};
+    const folded = await send({...request,messages:[...request.messages,
+      {role:'assistant',content:[historical]},
+      {role:'user',content:[{type:'tool_result',tool_use_id:historical.id,content:'Pending'}]},
+    ]});
+    assert.equal(folded.action,'transform');
+    assert.match(JSON.stringify(folded.request.messages),/NAMESPACE_FOLD/);
+    assert.deepEqual(folded.request.messages.flatMap(message=>message.content).find(part=>part?.id===historical.id),historical);
+  });
+}
+
+for (const {instanceId, wireTarget, historyNamespace} of instances)
+for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { pi: true }, { grok: true }, { exec: true }]) test(`${instanceId}: Responses folds ${grok ? 'Grok' : pi ? 'Pi' : 'Codex'} history with ${exec ? 'exec' : namespace ? 'a namespaced gateway' : 'a flat gateway'}`, async () => {
   const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-responses-'));
   const config = path.join(directory, 'config');
   fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
   fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
   const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
     BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
-  const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'codex-bot' }) });
+  const host = createHost({ worker, instanceId, resolveSession: () => ({ kind: 'bot', id: 'codex-bot' }) });
   const { model, messages } = textConversation(35);
   const gateway = exec ? 'exec' : grok ? 'use_tool' : pi ? 'cindy_mcp_call_tool' : namespace ? 'ghost_call' : 'mcp__cindy__ghost_call';
   const gatewayTool = { type: 'function', name: gateway, parameters: { type: 'object', properties: {
@@ -302,6 +341,7 @@ for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { 
     assert.equal(first.request.stream, request.stream);
     assert.match(JSON.stringify(first.request.input), /Keep these fixture instructions/);
     assert.match(JSON.stringify(first.request.input), /Cindy transport/);
+    assertWireTarget(first.request.input,wireTarget);
     const prepared = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
     const range = prepared.ranges[0];
     assert(range, 'Native Responses compression range not offered');
@@ -310,7 +350,7 @@ for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { 
       args: { content, session_context: { session_id: 'codex-main' } } }))[0];
     assert.equal(pending.result.status, 'pending');
     if (grok) assert.equal((await send({ ...request, tools: [] })).action, 'allow');
-    const target = invokeGhost(content, pi);
+    const target = invokeGhost(content, pi, historyNamespace);
     const args = exec ? { input: `text(await tools.mcp__cindy__ghost_call(${JSON.stringify(target)}));` }
       : grok ? { tool_name: 'cindy__ghost_call', tool_input: target } : target;
     const other = { type: 'function_call', name: 'exec', call_id: 'call_other', arguments: JSON.stringify({input:'text("other fixture")'}) };
@@ -385,14 +425,15 @@ test('Claude ToolSearch can offer compression before the Cindy gateway is loaded
   }
 });
 
-for (const pi of [false, true]) test(`${pi ? 'Pi' : 'Managed ACP'} companions fold OpenAI Chat histories with an authorized gateway`, async () => {
+for (const {instanceId, wireTarget, historyNamespace} of instances)
+for (const pi of [false, true]) test(`${instanceId}: ${pi ? 'Pi' : 'Managed ACP'} companions fold OpenAI Chat histories with an authorized gateway`, async () => {
   const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-acp-chat-'));
   const config = path.join(directory, 'config');
   fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
   fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
   const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
     BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
-  const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'acp-bot' }) });
+  const host = createHost({ worker, instanceId, resolveSession: () => ({ kind: 'bot', id: 'acp-bot' }) });
   const { model, messages } = textConversation();
   const gateway = pi ? 'cindy_mcp_call_tool' : 'mcp__cindy__ghost_call';
   const declarations = pi ? piMcpTools : [{ name: gateway, parameters: { type: 'object',
@@ -408,6 +449,7 @@ for (const pi of [false, true]) test(`${pi ? 'Pi' : 'Managed ACP'} companions fo
     const first = await send(request);
     assert.equal(first.action, 'transform');
     assert.match(JSON.stringify(first.request.messages), /Cindy transport/);
+    assertWireTarget(first.request.messages,wireTarget);
     assert.deepEqual(first.request.tools, tools);
     const prepared = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
     const range = prepared.ranges[0];
@@ -418,7 +460,7 @@ for (const pi of [false, true]) test(`${pi ? 'Pi' : 'Managed ACP'} companions fo
     assert.equal(pending.result.status, 'pending');
     const folded = await send({ ...request, messages: [...messages,
       { role: 'assistant', content: null, tool_calls: [{ id: 'chat_fixture', type: 'function',
-        function: { name: gateway, arguments: JSON.stringify(invokeGhost(content, pi)) } }] },
+        function: { name: gateway, arguments: JSON.stringify(invokeGhost(content, pi, historyNamespace)) } }] },
       { role: 'tool', tool_call_id: 'chat_fixture', content: JSON.stringify(pending.result) },
     ] });
     assert.equal(folded.action, 'transform');
@@ -426,7 +468,7 @@ for (const pi of [false, true]) test(`${pi ? 'Pi' : 'Managed ACP'} companions fo
     assert(!JSON.stringify(folded.request.messages).includes(messages[1].content));
     const call = folded.request.messages.flatMap(message => message.tool_calls ?? []).find(call => call.id === 'chat_fixture');
     assert.equal(call?.function.name, gateway);
-    assert.deepEqual(JSON.parse(call.function.arguments), invokeGhost(content, pi));
+    assert.deepEqual(JSON.parse(call.function.arguments), invokeGhost(content, pi, historyNamespace));
     assert(folded.request.messages.some(message => message.role === 'tool' && message.tool_call_id === 'chat_fixture'));
     assert.equal(host.summaries.length, 0);
   } finally {
@@ -435,15 +477,16 @@ for (const pi of [false, true]) test(`${pi ? 'Pi' : 'Managed ACP'} companions fo
   }
 });
 
+for (const {instanceId, wireTarget, historyNamespace} of instances)
 for (const { withIds, pi, agy } of [{ withIds: false }, { withIds: true }, { withIds: true, pi: true }, { withIds: true, agy: true }]) {
-  test(`Gemini folds an authorized ${pi ? 'Pi SDK' : agy ? 'Antigravity lazy MCP' : 'ACP'} request with ${withIds ? 'explicit' : 'implicit'} tool pairing`, async () => {
+  test(`${instanceId}: Gemini folds an authorized ${pi ? 'Pi SDK' : agy ? 'Antigravity lazy MCP' : 'ACP'} request with ${withIds ? 'explicit' : 'implicit'} tool pairing`, async () => {
     const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-acp-gemini-'));
     const config = path.join(directory, 'config');
     fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
     fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
     const worker = startWorker({ PATH: process.env.PATH, XDG_CONFIG_HOME: config,
       BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
-    const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'gemini-bot' }) });
+    const host = createHost({ worker, instanceId, resolveSession: () => ({ kind: 'bot', id: 'gemini-bot' }) });
     const { messages } = textConversation();
     const model = 'gemini-fixture';
     const gateway = pi ? 'cindy_mcp_call_tool' : agy ? 'call_mcp_tool' : 'mcp_cindy_ghost_call';
@@ -478,6 +521,7 @@ for (const { withIds, pi, agy } of [{ withIds: false }, { withIds: true }, { wit
       assert.equal(first.action, 'transform');
       const system = pi ? first.request.config.systemInstruction : first.request.systemInstruction;
       assert.match(JSON.stringify(system), /Keep the Gemini fixture instructions/);
+      assertWireTarget(system,wireTarget);
       assert.match(JSON.stringify(system), pi ? /cindy_mcp_list_tools/ : agy ? /call_mcp_tool.*ServerName/ : /toolSummary/);
       if (pi) {
         assert.deepEqual({ ...first.request.config, systemInstruction }, sdkConfig);
@@ -494,8 +538,8 @@ for (const { withIds, pi, agy } of [{ withIds: false }, { withIds: true }, { wit
       const pending = (await host.emit({ type: 'tool-call', tool: 'compress', callId: randomUUID(),
         args: { content, session_context: { session_id: 'gemini-main' } } }))[0];
       assert.equal(pending.result.status, 'pending');
-      const compressArgs = agy ? { ServerName: 'cindy', ToolName: 'ghost_call', Arguments: JSON.stringify(invokeGhost(content)) }
-        : { ...invokeGhost(content, pi), ...(!pi && { toolSummary: 'Compact fixture context' }) };
+      const compressArgs = agy ? { ServerName: 'cindy', ToolName: 'ghost_call', Arguments: JSON.stringify(invokeGhost(content,null,historyNamespace)) }
+        : { ...invokeGhost(content, pi,historyNamespace), ...(!pi && { toolSummary: 'Compact fixture context' }) };
       const otherCall = { name: gateway, ...(withIds && { id: 'gemini-other' }),
         args: agy ? { ...compressArgs, ServerName: 'another-server' }
           : { ghost_id: 'another-plugin', namespace: 'local', tool: 'report', toolSummary: 'Read fixture metadata' } };
@@ -617,15 +661,19 @@ test('the native worker never opens the standalone Bili config or its credential
   const configHome = path.join(directory, 'config');
   const legacyConfig = path.join(configHome, 'billion-context', 'billion-context.json');
   const credentialFile = `${legacyConfig}.summary-credentials.json`;
+  const standaloneData = path.join(directory, '.local/share/billion-context');
+  const standaloneState = path.join(standaloneData, 'sessions', 'legacy-session.json');
   const compressionFile = path.join(configHome, 'billion-candy', 'compress.jsonc');
   fs.mkdirSync(path.dirname(legacyConfig), { recursive: true });
   fs.mkdirSync(path.dirname(compressionFile), { recursive: true });
+  fs.mkdirSync(path.dirname(standaloneState), { recursive: true });
   const withProvider = JSON.stringify({
     providers: { synthetic: { apiKey: 'synthetic-provider-credential' } },
     compress: { injectTool: false },
   });
   fs.writeFileSync(legacyConfig, withProvider);
   fs.writeFileSync(credentialFile, JSON.stringify({ synthetic: 'synthetic-summary-credential' }));
+  fs.writeFileSync(standaloneState, '{"source":"standalone fixture"}');
 
   // A real file-access tripwire for the bundled worker and a conflicting
   // environment override to exercise isolation of the engine isolate.
@@ -633,8 +681,8 @@ test('the native worker never opens the standalone Bili config or its credential
   const attempts = path.join(directory, 'credential-config-opens');
   fs.writeFileSync(guard, `
     const fs = require('node:fs');
-    const forbidden = new Set(${JSON.stringify([legacyConfig, credentialFile])});
-    for (const method of ['openSync', 'readFileSync']) {
+    const forbidden = new Set(${JSON.stringify([legacyConfig, credentialFile, standaloneData, standaloneState])});
+    for (const method of ['openSync', 'readFileSync', 'readdirSync', 'writeFileSync']) {
       const original = fs[method];
       fs[method] = (file, ...args) => {
         if (forbidden.has(file)) {
@@ -678,6 +726,7 @@ test('the native worker never opens the standalone Bili config or its credential
   const opened = await open();
   assert.equal(opened.result?.ready, true, JSON.stringify(opened.error));
   assert.equal(fs.existsSync(attempts), false);
+  assert.equal(fs.readFileSync(standaloneState,'utf8'),'{"source":"standalone fixture"}');
   const isolated = JSON.parse(fs.readFileSync(path.join(dataRoot, ownerKey, 'native-config.json'), 'utf8'));
   assert.deepEqual(isolated, {
     compress: {}, providers: {}, storage: { unified: 'legacy', sqliteAutoDownload: false },

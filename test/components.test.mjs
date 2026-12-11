@@ -257,6 +257,8 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
   try {
     const original=await worker.request('runtime/open',{ownerKey});
     assert.equal(original.result.component.version,'0.1.216');
+    const initialPackage=path.join(env.BILLION_CANDY_TEST_ROOT,ownerKey,'components/packages',original.result.component.componentId);
+    assert.equal(expected(initialPackage),expected(f.bundled),'first start must durably cache the bundled build');
     await worker.stop();
     // Repacking the Cindy adapter alone must leave the local Bili release selected.
     const manifestPath=path.join(f.bundled,'component.json');
@@ -306,6 +308,7 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     assert.equal(updated.maintenance.component.version,'0.1.216');
     assert.equal(updated.maintenance.component.componentId,first.result.component.componentId);
     assert.equal(updated.maintenance.component.generation,first.result.component.generation);
+    assert.equal(updated.maintenance.component.bundledUpdate,true);
     assert(!fs.existsSync(path.join(cachedPath,duplicateId)),'initialization should prune idle same-release copies');
     assert(fs.existsSync(path.join(cachedPath,staleId)));
     assert(updated.maintenance.versions.find(item=>item.id===staleId).restorable);
@@ -368,6 +371,155 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     const fresh=await worker.request('runtime/open',{ownerKey:randomUUID()});
     assert.equal(fresh.result.component.version,'0.1.218');
   } finally {await worker.stop();fs.rmSync(f.directory,{recursive:true,force:true});}
+});
+
+test('a damaged bundle or selection sidecar cannot displace a working private Bili', async t => {
+  const f=await fixture();
+  const ownerRoot=path.join(f.directory,'preserve-private');
+  let manager;
+  const open=async bundled=>{
+    await manager?.close();
+    manager=new ComponentManager({root:ownerRoot,bundled,runner,config});
+    return manager.open();
+  };
+  t.after(async()=>{await manager?.close();fs.rmSync(f.directory,{recursive:true,force:true});});
+  const original=await open(f.bundled);
+  const selectionFile=path.join(ownerRoot,'components/selection.json');
+  const originalSelection=read(selectionFile);
+  const legacyAnchor=path.join(ownerRoot,'anchors','marker');
+  fs.writeFileSync(legacyAnchor,'untouched old state');
+  fs.rmSync(selectionFile);
+  fs.rmSync(path.join(ownerRoot,'components/selection-recovery.json'));
+  const orphanedSelection=await open(f.current);
+  assert.equal(orphanedSelection.componentId,original.componentId);
+  assert.equal(orphanedSelection.bundledUpdate,true,'the only verified legacy cache takes precedence over a new bundle');
+  atomic(selectionFile,{...originalSelection,previous:{broken:true}});
+  fs.appendFileSync(path.join(f.current,'engine.cjs'),'invalid bundled build');
+  const intact=await open(f.current);
+  assert.equal(intact.componentId,original.componentId);
+  assert.equal(intact.bundledUpdate,false);
+  const cached=path.join(ownerRoot,'components/packages',original.componentId,'engine.cjs');
+  fs.appendFileSync(cached,'invalid cached build');
+  const repaired=await open(f.bundled);
+  assert.equal(repaired.componentId,original.componentId);
+  assert.equal(repaired.generation,original.generation);
+  assert.equal(digest(fs.readFileSync(cached)),digest(fs.readFileSync(path.join(f.bundled,'engine.cjs'))));
+  fs.writeFileSync(selectionFile,'truncated selection');
+  const recovered=await open(f.current);
+  assert.equal(recovered.componentId,original.componentId);
+  assert.equal(recovered.lastRollback,'SELECTION_CORRUPT');
+  assert.equal(fs.readFileSync(legacyAnchor,'utf8'),'untouched old state');
+});
+
+test('account-scoped migration preserves the selected Bili, rollback, folding lineage and ledger', async t => {
+  const f=await fixture('v0.1.219');
+  const children=[];
+  t.after(async()=>{await Promise.all(children.map(worker=>worker.stop()));fs.rmSync(f.directory,{recursive:true,force:true});});
+  const oldOwner=randomUUID(), otherOwner=randomUUID(), hostRoot=path.join(f.directory,'desktop');
+  const accountA='a'.repeat(20), accountB='b'.repeat(20);
+  const sourceDirectory=path.join(f.env.BILLION_CANDY_TEST_ROOT,oldOwner);
+  const start=(account, channel, bundled, kv)=>{
+    const entry=path.join(hostRoot,'owners',account,'cindy-brain','_ns',channel,'billion-candy/node/worker.cjs');
+    if(!fs.existsSync(entry)){
+      const node=path.dirname(entry);
+      fs.mkdirSync(path.join(node,'components'),{recursive:true});
+      for(const name of ['worker.cjs','engine-runner.cjs'])fs.copyFileSync(path.join(path.dirname(f.entry),name),path.join(node,name));
+      fs.cpSync(bundled,path.join(node,'components/bundled'),{recursive:true});
+    }
+    const worker=startWorker(f.env,{entry,timeoutMs:15000});
+    children.push(worker);
+    return {worker,host:createHost({worker,kv,instanceId:channel==='local'?'_ns__local__billion-candy':'_root__billion-candy',
+      resolveSession:()=>({kind:'bot',id:'synthetic-bot'})})};
+  };
+  const local=start(accountA,'local',f.bundled,{_nativeOwnerKey:oldOwner});
+  const otherLocal=start(accountB,'local',f.bundled,{_nativeOwnerKey:otherOwner});
+  const market=start(accountA,'_root',f.current,{});
+  const otherMarket=start(accountB,'_root',f.current,{});
+  const ask=async(instance,type,id)=>{
+    const replies=await instance.host.fromSettings({type,reqId:randomUUID(),id});
+    return replies.at(-1);
+  };
+  const send=async(instance,body)=>(await instance.host.emit(payloadEvent('canonical',body,{deadlineMs:10000})))[0];
+  const prepared=instance=>instance.host.nodeReplies.filter(r=>r.method==='bridge/prepare').at(-1).reply.result;
+  const raw=request();
+  assert.equal((await send(local,raw)).action,'transform');
+  const first=prepared(local);
+  const [range]=first.ranges;
+  const content=JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'MIGRATED_FOLD: The synthetic migration fixture was verified.'}]);
+  await local.host.emit({type:'tool-call',tool:'compress',callId:randomUUID(),args:{content,session_context:{session_id:'canonical'}}});
+  const next=structuredClone(raw);
+  next.messages.push({role:'user',content:'Continue the migration test.'});
+  assert.match(JSON.stringify((await send(local,next)).request),/MIGRATED_FOLD/);
+  assert.equal((await local.worker.request('component/activate',{directory:f.current,manifestSha256:expected(f.current)})).result.state,'activated');
+  const active=(await local.worker.request('component/rollback',{})).result;
+  assert.equal(active.version,'0.1.216');
+  assert.equal(active.previousVersion,'0.1.219');
+  const ledgerParams={ownerKey:oldOwner,namespace:'local',sessionId:'canonical',sample:{input:40,cached:10,output:5}};
+  const usage=(await local.worker.request('runtime/companion-usage',ledgerParams)).result;
+  await ask(otherLocal,'maintenance-status');
+  fs.writeFileSync(path.join(f.env.BILLION_CANDY_TEST_ROOT,otherOwner,'anchors','unrelated'),'different Cindy account');
+  const readState=()=>{
+    const entries=['components/selection.json','components/selection-recovery.json','anchors','companion-usage','data'];
+    const result={};
+    const visit=relative=>{
+      const file=path.join(sourceDirectory,relative);
+      if(fs.statSync(file).isDirectory())for(const name of fs.readdirSync(file))visit(path.join(relative,name));
+      else result[relative]=digest(fs.readFileSync(file));
+    };
+    entries.forEach(visit);
+    return result;
+  };
+  const oldState=readState();
+  assert.equal((await ask(market,'maintenance-status')).maintenance.migration,'import-waiting');
+  assert.equal((await ask(local,'export-local-state')).maintenance.migration,'exported');
+  assert.equal((await ask(local,'export-local-state')).maintenance.migration,'exported');
+  assert.deepEqual(readState(),oldState);
+  assert.equal((await ask(otherMarket,'maintenance-status')).maintenance.migration,'import-waiting');
+  assert.equal((await ask(otherMarket,'import-local-state')).ok,false);
+  assert.equal((await ask(otherMarket,'maintenance-status')).maintenance.component.version,'0.1.219');
+  assert.equal((await ask(market,'maintenance-status')).maintenance.migration,'import-ready');
+  const usedMarket=start(accountA,'_root',f.current,{});
+  assert.equal((await send(usedMarket,raw)).action,'transform');
+  const retained=(await ask(usedMarket,'import-local-state')).maintenance;
+  assert.equal(retained.migration,'in-use');
+  assert.equal(retained.component.version,'0.1.219');
+  const marketOwner=market.host.kv._nativeOwnerKey;
+  assert.notEqual(marketOwner,oldOwner);
+  const transfers=path.join(f.env.BILLION_CANDY_TEST_ROOT,'.transfers');
+  const [scope]=fs.readdirSync(transfers);
+  const snapshot=path.join(transfers,scope,'local-state');
+  const cached=path.join(snapshot,'components/packages',active.componentId,'engine.cjs');
+  const intact=fs.readFileSync(cached);
+  fs.appendFileSync(cached,'damaged snapshot');
+  const failed=await ask(market,'import-local-state');
+  assert.equal(failed.ok,false);
+  assert.equal(failed.maintenance.component.version,'0.1.219');
+  assert(!fs.existsSync(path.join(f.env.BILLION_CANDY_TEST_ROOT,marketOwner,'imported')));
+  assert(!fs.readdirSync(path.join(f.env.BILLION_CANDY_TEST_ROOT,marketOwner)).some(name=>name.startsWith('.import-')));
+  fs.writeFileSync(cached,intact);
+  const imported=await ask(market,'import-local-state');
+  assert.equal(imported.ok,true);
+  assert.equal(imported.maintenance.migration,'imported');
+  assert.equal(imported.maintenance.component.version,'0.1.216');
+  assert.equal(imported.maintenance.component.componentId,active.componentId);
+  assert.equal(imported.maintenance.component.bundledUpdate,true);
+  assert(imported.maintenance.versions.some(version=>version.version==='0.1.219'&&version.restorable));
+  assert.deepEqual(readState(),oldState);
+  assert.equal((await ask(market,'import-local-state')).maintenance.migration,'imported');
+  assert(!fs.existsSync(snapshot));
+  await market.worker.stop();
+  const restarted=start(accountA,'_root',f.current,market.host.kv);
+  assert.match(JSON.stringify((await send(restarted,next)).request),/MIGRATED_FOLD/);
+  assert.equal(prepared(restarted).nativeSessionId,first.nativeSessionId);
+  const marketUsage={ownerKey:marketOwner,namespace:null,sessionId:'canonical'};
+  assert.deepEqual((await restarted.worker.request('runtime/companion-usage',marketUsage)).result,usage);
+  await restarted.worker.request('runtime/companion-usage',{...marketUsage,sample:{input:10}});
+  assert.deepEqual((await local.worker.request('runtime/companion-usage',{...ledgerParams,sample:undefined})).result,usage);
+  assert.deepEqual(readState(),oldState);
+  const upgraded=await ask(restarted,'update-component','v0.1.219');
+  assert.equal(upgraded.maintenance.component.version,'0.1.219');
+  const restored=await ask(restarted,'rollback-component',active.componentId);
+  assert.equal(restored.maintenance.component.version,'0.1.216');
 });
 
 test('same-source adapter upgrade preserves the rollback checkpoint and isolates slow diagnostics', async () => {

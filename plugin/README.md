@@ -39,9 +39,17 @@ To use Bili on an eligible local Codex subscription session that sends increment
 
 - Plugin settings are split into **Overview**, **Sessions**, **Logs**, and **Versions**. Search Bili sessions by name or ID and filter by live or history. Expand a session to see its context occupancy, compression blocks, recent folds, and available usage. Global usage, cache hit rate, and payback use native-ledger samples attributable to individual requests. Cindy turn totals are available in the companion chat's Token usage popover.
 - Requires **Cindy 0.1.165** or later. Cindy-managed ACP routing and independent delegation grants require the [Cindy 0.1.172 release](https://github.com/makecindy/cindy/releases/tag/v0.1.172) containing [#16583](https://github.com/makecindy/cindy/pull/16583), or a later release.
-- Each plugin package bundles a verified Bili component for initial setup and recovery. The plugin reuses verified local copies with matching Bili source and adapter revisions. After engine initialization or a successful switch, it prunes unreferenced duplicate copies of the active build. Active and rollback components and session state are protected.
+- Installing a new plugin package keeps your active Bili build, adapter, and state. On first use with no local engine, the plugin verifies and caches the bundled component before starting it. Recovery tries the saved engine and its checkpoints first.
 - Plugin-managed local components can provide statistics directly. For older adapters on the same upstream build, the bundled reader can read the active component's session data. A separately installed Bili CLI uses its own state.
 - To upgrade the active engine or adapter, select **Enable bundled component v…** under **Versions**. The switch copies the session state. Restore the previous engine and its original state under **Local versions**. Use **Check for updates** to query the latest upstream stable release.
+
+### Move from the local development copy to the marketplace copy
+
+1. Keep the development copy installed and update it in place to a build with **Development data migration**. In its settings, open **Versions** and select **Prepare snapshot**.
+2. Install the marketplace copy on the same desktop and under the same Cindy account. Before authorizing compression in it, open **Versions** and select **Import development data**.
+3. Authorize the marketplace copy for your chats or tasks. It starts with the copied engine, rollback checkpoints, Bili sessions, and usage. Use **Enable bundled component v…** whenever you decide to switch engines.
+
+The development copy retains its own data and can still be used. Migration requires a Cindy Desktop install with an identifiable account-scoped plugin directory and a marketplace copy that has yet to store compression or usage data. Cindy permissions are granted separately for each installation.
 
 ## Feedback
 

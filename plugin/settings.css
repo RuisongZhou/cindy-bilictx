@@ -120,6 +120,14 @@ body {
   outline-offset: -1px;
 }
 
+.tab-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--bc-accent);
+}
+
 .btn-refresh {
   padding: 6px 11px;
 }
@@ -885,6 +893,20 @@ body {
 .engine-card > .versions-drawer {
   margin: 0;
   padding: 11px 16px 13px;
+}
+
+.migration {
+  margin-top: 12px;
+  padding: 11px 16px 13px;
+  border-top: 1px solid var(--bc-border);
+}
+
+.migration-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
 
 .engine-header {

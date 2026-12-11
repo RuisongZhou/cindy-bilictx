@@ -44,10 +44,12 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
 }
 
 export function createHost({ kv = {}, resolveSession = () => { throw Error('Unavailable target'); }, worker,
-  latestRelease = () => ({ tag_name: 'v9.9.9' }), contextStatus = false, modelCatalog = [], chatHistory, now = Date.now } = {}) {
+  latestRelease = () => ({ tag_name: 'v9.9.9' }), contextStatus = false, modelCatalog = [], chatHistory, now = Date.now,
+  instanceId = '_ns__local__billion-candy' } = {}) {
   let listener, channel;
   const host = { kv: { ...kv }, verdicts: [], nodeCalls: [], nodeReplies: [], summaries: [], posts: [] };
   const cindy = {
+    ping: async () => ({ok:true,id:instanceId}),
     onHostMessage(fn) { listener = fn; },
     async send(message) {
       if (message.type === 'cindy-request') { host.summaries.push(message); throw Error('Unexpected model request'); }
@@ -68,6 +70,7 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
     host.contributions = new Map();
     host.usageContributions = new Map();
     cindy.ping = async () => ({
+      ok: true, id: instanceId,
       nativeUiConsumers: ['bili-context', 'bili-usage'].map(id => ({ id, sessionId: 'canonical' })),
     });
     cindy.request = async () => ({ context: { locale: 'zh-CN' } });

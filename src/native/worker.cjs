@@ -7,35 +7,86 @@ const {createInterface}=require('node:readline');
 const {ComponentManager}=require('./component-manager.cjs');
 const {atomic,digest:hash,read}=require('./component-store.cjs');
 const {readCompressionSettings}=require('./compression-config.cjs');
+const {OwnerMigration,ownerKeyPattern}=require('./owner-migration.cjs');
 const uploads=new Map();
 const initialHome=os.homedir();
 const configDirectory=process.env.XDG_CONFIG_HOME||path.join(initialHome,'.config');
 const originalDataRoot=process.env.BILLION_CANDY_TEST_ROOT||path.join(initialHome,'.local','share','billion-candy');
-let owner,root,api,manager,queue=Promise.resolve(),diagnosticQueue=Promise.resolve();
+let owner,root,namespace,lineage,migration,api,manager,queue=Promise.resolve(),diagnosticQueue=Promise.resolve();
 const progress=phase=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'component-progress',params:{phase}})+'\n');
 function fingerprints(messages){return messages.map(({cache_control,...m})=>hash(JSON.stringify({...m,
   ...(Array.isArray(m.content)?{content:m.content.map(({cache_control,...part})=>part)}:{})})));}
-function selectOwner(key){
-  if(!/^[a-f0-9-]{36}$/.test(key??''))throw Error('Invalid private owner key');
+function selectOwner(key,runtimeNamespace){
+  if(!ownerKeyPattern.test(key??''))throw Error('Invalid private owner key');
   if(owner&&owner!==key)throw Error('Owner boundary changed');
+  if(runtimeNamespace!==undefined) {
+    if(runtimeNamespace!==null&&!/^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?$/.test(runtimeNamespace))throw Error('Invalid plugin namespace');
+    if(namespace!==undefined&&namespace!==runtimeNamespace)throw Error('Plugin boundary changed');
+    namespace=runtimeNamespace;
+  }
   owner=key;
-  root=path.join(originalDataRoot,key);
+  if(!migration||migration.namespace!==namespace){
+    migration=new OwnerMigration({base:originalDataRoot,owner,nodeDirectory:__dirname,namespace});
+    const imported=migration.importedReceipt();
+    root=imported?migration.imported:migration.ownerRoot;
+    lineage=imported?.sourceOwner??owner;
+  }
 }
-async function open(key){
-  selectOwner(key);
+function runtimeConfig() {
+  return {compress:readCompressionSettings(configDirectory),storage:{unified:'legacy',sqliteAutoDownload:false},providers:{}};
+}
+function createManager(stateRoot,config) {
+  return new ComponentManager({root:stateRoot,bundled:path.join(__dirname,'components/bundled'),
+    runner:path.join(__dirname,'engine-runner.cjs'),config,onProgress:progress});
+}
+async function open(key, runtimeNamespace){
+  selectOwner(key,runtimeNamespace);
   if(api)return {ready:true,component:manager.status()};
   // The owner key is held in Cindy's account-partitioned KV; never an account id.
-  const config={compress:readCompressionSettings(configDirectory),storage:{unified:'legacy',sqliteAutoDownload:false},providers:{}};
-  fs.mkdirSync(root,{recursive:true,mode:0o700});
+  const config=runtimeConfig();
+  fs.mkdirSync(originalDataRoot,{recursive:true,mode:0o700});
+  migration.ensureRoot();
   for(const name of ['home','config','data','state','cache','tmp','anchors'])fs.mkdirSync(path.join(root,name),{recursive:true,mode:0o700});
-  manager=new ComponentManager({root,bundled:path.join(__dirname,'components/bundled'),runner:path.join(__dirname,'engine-runner.cjs'),config,onProgress:progress});
+  manager=createManager(root,config);
   await manager.open();
   api=Object.fromEntries(['receive','prepare','rpc','flush'].map(method=>[method,(...args)=>manager.call(method,...args)]));
   return {ready:true,component:manager.status()};
 }
 
-function companionUsage({ownerKey, sessionId, sample}) {
-  selectOwner(ownerKey);
+async function closeRuntime() {
+  await manager?.close();
+  api=manager=undefined;
+}
+
+async function transfer(method,{ownerKey,namespace:runtimeNamespace}) {
+  selectOwner(ownerKey,runtimeNamespace);
+  const status=migration.status();
+  if(method==='runtime/migration-status')return status;
+  if(method==='runtime/migration-export') {
+    if(status==='exported')return status;
+    if(status!=='export')throw Error('Migration source unavailable');
+    await open(ownerKey,runtimeNamespace);
+    await api.flush();
+    await closeRuntime();
+    return migration.prepare();
+  }
+  if(status==='imported')return status;
+  if(status!=='import-ready')throw Error('Migration destination unavailable');
+  const config=runtimeConfig();
+  await closeRuntime();
+  fs.mkdirSync(originalDataRoot,{recursive:true,mode:0o700});
+  const result=await migration.import(async staged=>{
+    const candidate=createManager(staged,config);
+    try {await candidate.open({strict:true});}
+    finally {await candidate.close();}
+  });
+  migration=undefined;
+  await open(ownerKey,runtimeNamespace);
+  return result;
+}
+
+function companionUsage({ownerKey, namespace:runtimeNamespace, sessionId, sample}) {
+  selectOwner(ownerKey,runtimeNamespace);
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) throw Error('Invalid companion session');
   const directory = path.join(root, 'companion-usage');
   const file = path.join(directory, hash(sessionId) + '.json');
@@ -45,6 +96,11 @@ function companionUsage({ownerKey, sessionId, sample}) {
   const fields = ['input', 'cached', 'created', 'output'];
   const measured = value => Number.isSafeInteger(value) && value >= 0;
   if (!fields.some(field => measured(sample[field]))) return history.turns ? history : null;
+  if(namespace===null) {
+    fs.mkdirSync(originalDataRoot,{recursive:true,mode:0o700});
+    migration.ensureRoot();
+  }
+  migration.markUsed();
   history.turns++;
   for (const field of fields) {
     if (measured(sample[field])) history[field] = (history[field] ?? 0) + sample[field];
@@ -67,25 +123,31 @@ function companionUsage({ownerKey, sessionId, sample}) {
   atomic(file, history);
   return history;
 }
-function rename(body,from,to,unwrap,pi,gateway){
+function ghostTarget(args) {
+  return {ghost_id:'billion-candy',namespace,tool:'compress',args};
+}
+function rename(body,from,to,unwrap,pi,gateway,original){
   for(const message of body.messages??[])for(const part of Array.isArray(message.content)?message.content:[]){
     if(part.type!=='tool_use'||part.name!==from)continue;
-    const input=pi?part.input?.args:part.input;
-    if(unwrap&&pi&&(part.input?.server!=='cindy'||part.input?.tool!=='ghost_call'))continue;
-    if(unwrap&&(pi||gateway)&&(input?.ghost_id!=='billion-candy'||input?.tool!=='compress'))continue;
+    const args=unwrap?(pi||gateway?unwrapCompression(part.input,pi):part.input?.args):part.input;
+    if(args===undefined)continue;
+    if(unwrap&&part.id!==undefined)original.set(part.id,part.input);
+    const prior=!unwrap&&part.id!==undefined?original.get(part.id):undefined;
+    const target=ghostTarget(args);
     part.name=to;
-    const target={ghost_id:'billion-candy',namespace:'local',tool:'compress',args:part.input};
-    part.input=unwrap?input?.args??input:pi?{server:'cindy',tool:'ghost_call',args:target}:gateway?target:{args:part.input};
+    part.input=unwrap?args:prior??(pi?{server:'cindy',tool:'ghost_call',args:target}:gateway?target:{args});
   }
 }
-function renameResponses(body, gateway, unwrap) {
+function renameResponses(body, gateway, unwrap, original) {
   const from = unwrap ? gateway : { name: 'mcp__bili__compress' };
   const to = unwrap ? { name: 'mcp__bili__compress' } : gateway;
   for (const item of body.input) {
     if (item?.type !== 'function_call' || item.name !== from.name || item.namespace !== from.namespace ||
       typeof item.arguments !== 'string') continue;
-    const args = compressionArguments(item.arguments, unwrap, gateway.name);
+    const prior = !unwrap && item.call_id !== undefined ? original.get(item.call_id) : undefined;
+    const args = prior ?? compressionArguments(item.arguments, unwrap, gateway.name);
     if (args === undefined) continue;
+    if (unwrap && item.call_id !== undefined) original.set(item.call_id, item.arguments);
     item.name = to.name;
     if (to.namespace) item.namespace = to.namespace;
     else delete item.namespace;
@@ -95,7 +157,8 @@ function renameResponses(body, gateway, unwrap) {
 function unwrapCompression(input, pi) {
   if (pi && (input?.server !== 'cindy' || input?.tool !== 'ghost_call')) return;
   const target = pi ? input.args : input;
-  if (target?.ghost_id === 'billion-candy' && target.namespace === 'local' && target.tool === 'compress') {
+  if (target?.ghost_id === 'billion-candy' && target.tool === 'compress' &&
+      (target.namespace == null || target.namespace === 'local' || target.namespace === namespace)) {
     return target.args ?? {};
   }
 }
@@ -115,19 +178,21 @@ function compressionArguments(raw, unwrap, wireName) {
     }
     return JSON.stringify(unwrapCompression(grok ? input.tool_input : input, pi));
   }
-  const target = { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: input };
+  const target = ghostTarget(input);
   if (grok) return JSON.stringify({ tool_name: 'cindy__ghost_call', tool_input: target });
   if (codex) return JSON.stringify({ input: `text(await tools.mcp__cindy__ghost_call(${JSON.stringify(target)}));` });
   return JSON.stringify(pi ? { server: 'cindy', tool: 'ghost_call', args: target } : target);
 }
-function renameChat(body, wireName, unwrap) {
+function renameChat(body, wireName, unwrap, original) {
   const from = unwrap ? wireName : 'mcp__bili__compress';
   const to = unwrap ? 'mcp__bili__compress' : wireName;
   for (const message of body.messages) {
     for (const call of Array.isArray(message?.tool_calls) ? message.tool_calls : []) {
       if (call?.type !== 'function' || call.function?.name !== from) continue;
-      const args = compressionArguments(call.function.arguments, unwrap, wireName);
+      const prior = !unwrap && call.id !== undefined ? original.get(call.id) : undefined;
+      const args = prior ?? compressionArguments(call.function.arguments, unwrap, wireName);
       if (args === undefined) continue;
+      if (unwrap && call.id !== undefined) original.set(call.id, call.function.arguments);
       call.function.name = to;
       call.function.arguments = args;
     }
@@ -209,9 +274,11 @@ function restoreGoogleCalls(body, wireName, original) {
 async function dispatch(method,params){
   if(method==='initialize')return {protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'billion-candy',version:__CANDY_PLUGIN_VERSION__}};
   if(method==='tools/list')return {tools:[]};
-  if(method==='runtime/open')return open(params.ownerKey);
+  if(method==='runtime/open')return open(params.ownerKey,params.namespace);
   if(method==='runtime/companion-usage')return companionUsage(params);
+  if(['runtime/migration-status','runtime/migration-export','runtime/migration-import'].includes(method))return transfer(method,params);
   if(!api)throw Error('Runtime not open');
+  if(['component/remove','component/activate-bundled','component/activate','component/rollback'].includes(method))migration.markUsed();
   // Settings can select the verified bundled release by tag. Component paths
   // stay private to the worker and are never supplied by the settings page.
   if(method==='component/status')return manager.status();
@@ -250,12 +317,12 @@ async function dispatch(method,params){
   const responses=receipt.format==='responses'&&receipt.canPrepareResponses===true;
   const chat=receipt.format==='openai'&&receipt.canPrepareOpenAIChat===true;
   const google=receipt.format==='google'&&receipt.canPrepareGoogle===true;
-  if((receipt.format!=='anthropic'&&!responses&&!chat&&!google)||!wireName)return observed('received',0);
+  if((receipt.format!=='anthropic'&&!responses&&!chat&&!google)||!wireName||namespace===undefined)return observed('received',0);
   if(request.previous_response_id||request.conversation)return observed('received',0);
   // Keep the existing canonical keys and store individually enabled tasks separately.
   const scope=hash(JSON.stringify(target.kind==='bot'
-    ? [owner,target.id,sessionId,receipt.format]
-    : {owner,kind:'task',sessionId,format:receipt.format}));
+    ? [lineage,target.id,sessionId,receipt.format]
+    : {owner:lineage,kind:'task',sessionId,format:receipt.format}));
   const file=path.join(manager.dataRoot,'anchors',scope+'.json');
   const conversation=google?request.contents:responses?request.input:undefined;
   const prints=conversation?conversation.map(item=>hash(JSON.stringify(item))):fingerprints(request.messages);
@@ -270,24 +337,26 @@ async function dispatch(method,params){
   const native=(await api.rpc('tools/list')).tools.find(t=>t.name==='compress');
   if(!native)return observed('disabled-by-bili',0);
   const agy=google&&wireName==='call_mcp_tool';
+  const historicalCalls=new Map();
   let originalGoogleCalls;
   if(google){
     body.tools=[{functionDeclarations:[{name:'mcp__bili__compress',description:native.description,parametersJsonSchema:native.inputSchema}]}];
     originalGoogleCalls=prepareGoogleCalls(body,wireName,pi,agy);
   }else if(responses){
     body.tools=[{type:'function',name:'mcp__bili__compress',description:native.description,parameters:native.inputSchema}];
-    renameResponses(body,responseGateway,true);
+    renameResponses(body,responseGateway,true,historicalCalls);
   }else if(chat){
     body.tools=[{type:'function',function:{name:'mcp__bili__compress',description:native.description,parameters:native.inputSchema}}];
-    renameChat(body,wireName,true);
+    renameChat(body,wireName,true,historicalCalls);
   }else{
     body.tools=[{name:'mcp__bili__compress',description:native.description,input_schema:native.inputSchema}];
-    rename(body,wireName,'mcp__bili__compress',true,pi,gateway);
+    rename(body,wireName,'mcp__bili__compress',true,pi,gateway,historicalCalls);
   }
-  const toolTarget='{ghost_id:"billion-candy",namespace:"local",tool:"compress",args:{content:...}}';
+  const example=ghostTarget({content:'<Bili ranges as a JSON string>'});
+  const toolTarget='{ghost_id:"billion-candy",namespace:'+JSON.stringify(example.namespace)+',tool:"compress",args:{content:...}}';
   const grok=responses&&wireName==='use_tool';
   const codex=responses&&wireName==='exec';
-  const execExample='text(await tools.mcp__cindy__ghost_call({"ghost_id":"billion-candy","namespace":"local","tool":"compress","args":{"content":"<Bili ranges as a JSON string>"}}));';
+  const execExample='text(await tools.mcp__cindy__ghost_call('+JSON.stringify(example)+'));';
   const rawArgs=codex?JSON.stringify({input:execExample}):grok?'{tool_name:"cindy__ghost_call",tool_input:'+toolTarget+'}':
     agy?'{ServerName:"cindy",ToolName:"ghost_call",Arguments:'+toolTarget+'}':
     pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
@@ -303,6 +372,7 @@ async function dispatch(method,params){
   if(chat)body.messages.unshift({role:'system',content:note});
   if(google)body.systemInstruction={...body.systemInstruction,parts:[...(body.systemInstruction?.parts??[]),{text:note}]};
   const label=typeof target.label==='string'?target.label.trim().slice(0,96):undefined;
+  migration.markUsed();
   const view=await api.prepare({sessionId:binding,request:body,transport,label,format:receipt.format});
   if(google){
     restoreGoogleCalls(view.request,wireName,originalGoogleCalls);
@@ -310,15 +380,15 @@ async function dispatch(method,params){
       ? { config:{...request.config,systemInstruction:view.request.systemInstruction} }
       : { systemInstruction:view.request.systemInstruction })};
   }else if(responses){
-    renameResponses(view.request,responseGateway,false);
+    renameResponses(view.request,responseGateway,false,historicalCalls);
     view.request={...request,input:view.request.input};
     delete view.request.instructions;
   }else if(chat){
-    renameChat(view.request,wireName,false);
+    renameChat(view.request,wireName,false,historicalCalls);
     view.request={...request,messages:view.request.messages};
   }else{
     view.request.tools=request.tools;
-    rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway);
+    rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway,historicalCalls);
     view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
   }
   await api.flush();atomic(file,{generation,fingerprints:prints});

@@ -217,7 +217,7 @@ async function readCindyHistory(sessionId) {
 async function updateUsageHistory(sessionId, sample) {
   const cfg = config ? await config : await (await fetch('/kv')).json();
   if (!/^[a-f0-9-]{36}$/.test(cfg._nativeOwnerKey ?? '')) return;
-  const history = await rpc('runtime/companion-usage', { ownerKey: cfg._nativeOwnerKey, sessionId, sample });
+  const history = await rpc('runtime/companion-usage', { ...await runtimeParams(cfg), sessionId, sample });
   // A read started at mount can finish after a newer turn was recorded.
   if ((history?.turns ?? 0) >= (historyBySession.get(sessionId)?.turns ?? 0)) {
     historyBySession.delete(sessionId);
@@ -406,10 +406,25 @@ function setStatusLocale(context) {
   statusConsumers?.forEach(publishContext);
 }
 
-let maintenance={active:false,phase:'idle',component:null,versions:[],error:null};
+let maintenance={active:false,phase:'idle',component:null,versions:[],migration:null,error:null};
 const maintenanceResults=new Map();
 let maintenanceStatusRequest;
 const publishMaintenance=reqId=>channel.postMessage({from:'brain',type:'maintenance-state',...(reqId?{reqId}:{}),ok:true,maintenance:{...maintenance}});
+let namespaceRequest;
+async function pluginNamespace() {
+  // Cindy's ping id is the installed storage part, including its namespace.
+  if (typeof cindy.ping !== 'function') return;
+  namespaceRequest ??= cindy.ping().then(({id}) => {
+    if (id === 'billion-candy' || id === '_root__billion-candy') return null;
+    const match = /^_ns__([a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?)__billion-candy$/.exec(id);
+    if (match) return match[1];
+    throw Error('Plugin instance identity unavailable');
+  }).catch(() => { namespaceRequest=undefined; });
+  return namespaceRequest;
+}
+async function runtimeParams(cfg) {
+  return {ownerKey:cfg._nativeOwnerKey,namespace:await pluginNamespace()};
+}
 async function settings(){
   config ??= (async () => {
     const saved = await (await fetch('/kv')).json();
@@ -583,7 +598,8 @@ async function handle(msg){
       return allow(msg.hookId);
     }
     const cfg=await settings();
-    const runtime=await rpc('runtime/open',{ownerKey:cfg._nativeOwnerKey});
+    const params=await runtimeParams(cfg);
+    const runtime=await rpc('runtime/open',params);
     const generation=runtime.component?.componentId+':'+runtime.component?.generation+':'+runtime.component?.runtimeId;
     if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
     stats.engineVersion=runtime.component?.version;
@@ -598,8 +614,8 @@ async function handle(msg){
     const anthropicGateway=format==='anthropic'&&Array.isArray(history)&&request.max_tokens?binding(request):undefined;
     const deferredGateway=format==='anthropic'&&Array.isArray(history)&&request.max_tokens&&!anthropicGateway
       ?claudeDeferredBinding(request,route):undefined;
-    const wireName=google?googleGateway?.name:format==='responses'?responseGateway?.name:format==='openai'?chatGateway:
-      anthropicGateway??deferredGateway;
+    const wireName=params.namespace===undefined?undefined:google?googleGateway?.name:format==='responses'?responseGateway?.name:
+      format==='openai'?chatGateway:anthropicGateway??deferredGateway;
     const googleSchema=googleGateway?.parametersJsonSchema??googleGateway?.parameters;
     const wireToolSummary=googleSchema?.required?.includes('toolSummary')===true;
     const prior=views.get(sessionId);
@@ -676,11 +692,12 @@ async function maintain(data){
     try {
       maintenanceStatusRequest ??= (async () => {
         const cfg=await settings();
-        await maintenanceRpc('runtime/open',{ownerKey:cfg._nativeOwnerKey});
-        const [component,versions]=await Promise.all([
-          maintenanceRpc('component/status'),maintenanceRpc('component/versions'),
+        const params=await runtimeParams(cfg);
+        await maintenanceRpc('runtime/open',params);
+        const [component,versions,migration]=await Promise.all([
+          maintenanceRpc('component/status'),maintenanceRpc('component/versions'),maintenanceRpc('runtime/migration-status',params),
         ]);
-        if(!maintenance.active)maintenance={...maintenance,component,versions};
+        if(!maintenance.active)maintenance={...maintenance,component,versions,migration};
       })().finally(() => { maintenanceStatusRequest=undefined; });
       await maintenanceStatusRequest;
       publishMaintenance(data.reqId);
@@ -696,10 +713,25 @@ async function maintain(data){
     // while explicit maintenance owns the engine; no chat enters a half-switch.
     await queue;
     const cfg=await settings();
-    const runtime=await maintenanceRpc('runtime/open',{ownerKey:cfg._nativeOwnerKey});
+    const params=await runtimeParams(cfg);
+    const runtime=await maintenanceRpc('runtime/open',params);
     maintenance.component=runtime.component;
     maintenance.phase='idle';
     try{
+      if(data.type==='export-local-state'||data.type==='import-local-state'){
+        const importing=data.type==='import-local-state';
+        maintenance.phase=importing?'importing':'exporting';
+        publishMaintenance();
+        const method=importing?'runtime/migration-import':'runtime/migration-export';
+        maintenance.migration=await maintenanceRpc(method,params);
+        if(importing){
+          views.clear();
+          clearContext();
+          historyBySession.clear();
+          runtimeGeneration=undefined;
+        }
+        maintenance.phase='idle';
+      }
       if(data.type==='update-component'){
         const result=await maintenanceRpc('component/activate-bundled',{tag:data.id});
         if(result.state!=='activated'&&result.state!=='current')throw Error(result.error);
@@ -719,10 +751,12 @@ async function maintain(data){
         maintenance.phase='removed';
       }
     }catch{
-      maintenance.error='COMPONENT_OPERATION_FAILED';
+      maintenance.error=['export-local-state','import-local-state'].includes(data.type)?'MIGRATION_OPERATION_FAILED':'COMPONENT_OPERATION_FAILED';
     }
+    await maintenanceRpc('runtime/open',params);
     maintenance.component=await maintenanceRpc('component/status');
     maintenance.versions=await maintenanceRpc('component/versions');
+    maintenance.migration=await maintenanceRpc('runtime/migration-status',params);
     stats.engineVersion=maintenance.component.version;
     stats.lastRollback=maintenance.component.lastRollback;
   }catch{
@@ -742,7 +776,7 @@ const pendingSessionReads = new Set();
 let overviewRequest;
 async function readNative(method, params) {
   const cfg = await settings();
-  await maintenanceRpc('runtime/open', { ownerKey: cfg._nativeOwnerKey });
+  await maintenanceRpc('runtime/open', await runtimeParams(cfg));
   return maintenanceRpc(method, params);
 }
 const stableTag = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
@@ -752,7 +786,7 @@ channel.onmessage = async ({ data }) => {
   if(['rollback-component','remove-component'].includes(data.type)&&
     (typeof data.id!=='string'||!/^[a-f0-9]{64}$/.test(data.id)))return;
   if(data.type==='update-component'&&(typeof data.id!=='string'||!stableTag.test(data.id)))return;
-  if(['maintenance-status','update-component','rollback-component','remove-component'].includes(data.type))return maintain(data);
+  if(['maintenance-status','update-component','rollback-component','remove-component','export-local-state','import-local-state'].includes(data.type))return maintain(data);
   if (data.type === 'status') {
     channel.postMessage({ from: 'brain', reqId: data.reqId, ok: true, stats: { ...stats } });
     return;

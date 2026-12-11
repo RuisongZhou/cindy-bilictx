@@ -5,7 +5,7 @@ const path = require('node:path');
 const {randomUUID} = require('node:crypto');
 const {isDeepStrictEqual} = require('node:util');
 const {Worker} = require('node:worker_threads');
-const {atomic,digest,read} = require('./component-store.cjs');
+const {atomic,digest,read,syncDirectory} = require('./component-store.cjs');
 
 const API_VERSION=1, STATE_SCHEMA=1;
 const FILES=['engine.cjs','package.json','licenses/billion-context-LICENSE.txt','licenses/acp-kernel-LICENSE.txt'];
@@ -97,6 +97,7 @@ class ComponentManager {
     this.root=root; this.bundled=bundled; this.runner=runner; this.config=config; this.timeout=timeout;
     this.progress=onProgress;
     this.base=path.join(root,'components');this.file=path.join(this.base,'selection.json');
+    this.recoveryFile=path.join(this.base,'selection-recovery.json');
     for(const name of ['packages','states','probes'])fs.mkdirSync(path.join(this.base,name),{recursive:true,mode:0o700});
     this.lock=Promise.resolve();
   }
@@ -105,19 +106,24 @@ class ComponentManager {
   stateRoot(descriptor) {return descriptor.state==='legacy'?this.root:path.join(this.base,'states',descriptor.state);}
   get dataRoot() {return this.stateRoot(this.selection.current);}
   valid(descriptor) {return descriptor&&/^[a-f0-9]{64}$/.test(descriptor.id)&&stable.test(descriptor.version)&&(descriptor.state==='legacy'||/^[a-f0-9-]{36}$/.test(descriptor.state));}
-  component(descriptor) {
+  component(descriptor, repair=true) {
     if(!this.valid(descriptor))fail('SELECTION_INVALID');
     let component;
     try { component=inspect(path.join(this.base,'packages',descriptor.id),descriptor.id); }
     catch(error) {
-      if(descriptor.id!==this.default.id)throw error;
-      component=this.default;
+      if(!repair||descriptor.id!==this.default?.id)throw error;
+      component=this.cache(this.default);
     }
     if(component.info.version!==descriptor.version)fail('VERSION_INVALID');
     return component;
   }
   spawn(component,descriptor,config=this.config,probe=false) {return new Engine(this.runner,component,this.stateRoot(descriptor),config,probe,this.timeout);}
-  save(selection) {atomic(this.file,selection);this.selection=selection;}
+  save(selection) {
+    atomic(this.file,selection);this.selection=selection;
+    if(!selection.pending) {
+      try {atomic(this.recoveryFile,selection);} catch {}
+    }
+  }
   cache(component) {
     const destination=path.join(this.base,'packages',component.id);
     if(fs.existsSync(destination)) {
@@ -135,23 +141,40 @@ class ComponentManager {
       for(const name of ['component.json',...FILES]) {
         const fd=fs.openSync(path.join(stage,name),'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
       }
+      syncDirectory(path.join(stage,'licenses'));
+      syncDirectory(stage);
       fs.renameSync(stage,destination);
+      syncDirectory(path.dirname(destination));
       return {...component,directory:destination};
     } finally {fs.rmSync(stage,{recursive:true,force:true});}
   }
-  async open() {
-    this.default=inspect(this.bundled);
-    const saved=read(this.file), exists=fs.existsSync(this.file);
-    const validSaved=saved?.schemaVersion===1&&this.valid(saved.current)&&(!saved.previous||this.valid(saved.previous));
-    this.selection=validSaved?saved:{schemaVersion:1,current:this.descriptor(this.cachedBundledRelease()??this.default,'legacy')};
-    if(!validSaved&&exists)this.selection.lastRollback='SELECTION_CORRUPT';
-    if(this.selection.pending) {
-      this.selection={...this.selection,pending:undefined,lastRollback:'INTERRUPTED_SWITCH'};
-      this.save(this.selection);
+  async open({strict=false}={}) {
+    try {this.default=inspect(this.bundled);} catch {}
+    const usable=selection=>selection?.schemaVersion===1&&this.valid(selection.current);
+    const saved=read(this.file), recovery=read(this.recoveryFile);
+    const exists=fs.existsSync(this.file)||fs.existsSync(this.recoveryFile);
+    let selection;
+    if(usable(saved)) {
+      selection={...saved};
+      if(!this.valid(saved.previous))delete selection.previous;
+      if(saved.pending)selection={...selection,pending:undefined,lastRollback:'INTERRUPTED_SWITCH'};
+    } else if(!strict&&usable(recovery)) {
+      selection={...recovery,lastRollback:'SELECTION_CORRUPT'};
+    } else if(!strict) {
+      const packages=[...this.verifiedPackages()];
+      // Without a selection or its recovery copy, only an unambiguous
+      // legacy checkpoint can be paired with cached code.
+      if(fs.readdirSync(path.join(this.base,'states')).length||packages.length>1)fail('SELECTION_UNRECOVERABLE');
+      const component=packages[0]??(this.default&&this.cache(this.default));
+      if(!component)fail('BUNDLED_ENGINE_UNAVAILABLE');
+      selection={schemaVersion:1,current:this.descriptor(component,'legacy'),...(exists&&{lastRollback:'SELECTION_CORRUPT'})};
+    } else fail('SELECTION_INVALID');
+    this.selection=selection;
+    await this.restore({strict});
+    if(!isDeepStrictEqual(this.selection,saved))this.save(this.selection);
+    else if(!isDeepStrictEqual(recovery,this.selection)) {
+      try {atomic(this.recoveryFile,this.selection);} catch {}
     }
-    await this.restore();
-    if(this.selection.current.id===this.default.id)this.cache(this.default);
-    if(!exists||!validSaved)this.save(this.selection);
     this.pruneReleaseDuplicates();
     return this.status();
   }
@@ -182,7 +205,7 @@ class ComponentManager {
       // Cache maintenance must not interrupt a working engine.
     }
   }
-  cachedBundledRelease() {
+  *verifiedPackages(info) {
     const packages=path.join(this.base,'packages');
     const entries=fs.readdirSync(packages,{withFileTypes:true});
     for(const entry of entries) {
@@ -190,28 +213,46 @@ class ComponentManager {
       const directory=path.join(packages,entry.name);
       try {
         const candidate=inspect(directory,entry.name,false);
-        if(isDeepStrictEqual(candidate.info,this.default.info))return inspect(directory,entry.name);
+        if(!info||isDeepStrictEqual(candidate.info,info))yield inspect(directory,entry.name);
       } catch {
         // Reuse only a complete, verified copy of the same upstream release.
       }
     }
   }
-  async restore() {
-    let actor;
+  cachedBundledRelease() {
+    return this.default&&this.verifiedPackages(this.default.info).next().value;
+  }
+  async restore({strict=false}={}) {
+    const selected=this.selection;
+    const saved=this.savedVersions().filter(item=>item.id!==selected.current.id);
+    const candidates=strict?[selected.current]:[selected.current,...saved];
+    for(const descriptor of candidates) {
+      let actor;
+      try {
+        const component=this.component(descriptor,!strict);
+        if(!fs.lstatSync(this.stateRoot(descriptor),{throwIfNoEntry:false})?.isDirectory())fail('STATE_MISSING');
+        actor=this.spawn(component,descriptor);await actor.ready;
+        if(descriptor!==selected.current)this.save({...selected,current:descriptor,previous:undefined,
+          history:[selected.current,...saved.filter(item=>item.id!==descriptor.id)],lastRollback:'COMPONENT_LOAD_FAILED'});
+        this.setActor(actor,component);return;
+      } catch {
+        await actor?.stop();
+      }
+    }
+    if(strict||!this.default||selected.current.id===this.default.id)fail('BUNDLED_ENGINE_UNAVAILABLE');
+    // A different engine gets an isolated state directory. Keep all old
+    // checkpoints available if their matching packages can be repaired.
+    const component=this.cache(this.default);
+    const current=this.descriptor(component,randomUUID());
+    const state=this.stateRoot(current);
+    const actor=this.spawn(component,current);
     try {
-      const component=this.component(this.selection.current);
-      if(this.selection.current.state!=='legacy'&&!fs.existsSync(this.dataRoot))fail('STATE_MISSING');
-      actor=this.spawn(component,this.selection.current);await actor.ready;
-      this.setActor(actor,component);return;
-    } catch {
-      await actor?.stop();
-      const previous=this.selection.previous;
-      if(previous&&previous.id!==this.selection.current.id) {
-        this.save({...this.selection,current:previous,previous:undefined,lastRollback:'COMPONENT_LOAD_FAILED'});
-      } else if(this.selection.current.id!==this.default.id) {
-        this.save({...this.selection,current:this.descriptor(this.default,'legacy'),previous:undefined,lastRollback:'COMPONENT_LOAD_FAILED'});
-      } else fail('BUNDLED_ENGINE_UNAVAILABLE');
-      return this.restore();
+      await actor.ready;
+      this.save({...selected,current,previous:undefined,history:[selected.current,...saved]
+        .filter(item=>item.id!==current.id),lastRollback:'COMPONENT_LOAD_FAILED'});
+      this.setActor(actor,component);
+    } catch(error) {
+      await actor.stop();fs.rmSync(state,{recursive:true,force:true});throw error;
     }
   }
   setActor(actor,component) {
@@ -226,20 +267,23 @@ class ComponentManager {
     if(this.activeComponent.info.adapterVersion)return this.activeComponent;
     // Older adapters can use the same release's read-only reader against
     // their current state directory without replacing the compression engine.
-    if(this.default.info.adapterVersion&&sameRelease(this.default.info,this.activeComponent.info))return this.default;
+    if(this.default?.info.adapterVersion&&sameRelease(this.default.info,this.activeComponent.info))return this.default;
   }
   status() {
     const {info}=this.activeComponent;
     return {version:this.selection.current.version,componentId:this.selection.current.id,generation:this.selection.current.state,runtimeId:this.epoch,
-      bundled:this.selection.current.id===this.default.id,bundledVersion:this.default.info.version,
-      adapterVersion:info.adapterVersion??0, bundledUpdate:newer(this.default.info,info),
+      bundled:this.selection.current.id===this.default?.id,bundledVersion:this.default?.info.version??null,
+      adapterVersion:info.adapterVersion??0, bundledUpdate:Boolean(this.default&&newer(this.default.info,info)),
       diagnostics:Boolean(this.diagnosticsComponent()),
       previousVersion:this.selection.previous?.version??null,lastRollback:this.selection.lastRollback??null};
   }
   savedVersions() {
     const {previous, history}=this.selection;
-    return [...new Map([previous,...(Array.isArray(history)?history:[])]
-      .filter(item=>this.valid(item)).map(item=>[item.id,item])).values()];
+    const saved=new Map();
+    for(const item of [previous,...(Array.isArray(history)?history:[])]) {
+      if(this.valid(item)&&!saved.has(item.id))saved.set(item.id,item);
+    }
+    return [...saved.values()];
   }
   cachedVersions() {
     const current=this.selection.current;
@@ -250,7 +294,7 @@ class ComponentManager {
       .filter(entry=>entry.isDirectory()&&/^[a-f0-9]{64}$/.test(entry.name))
       .map(({name:id})=>{
         let version=null;
-        try {version=inspect(path.join(packages,id),id,false).info.version;} catch {}
+        try {version=inspect(path.join(packages,id),id).info.version;} catch {}
         const checkpoint=saved.get(id);
         return {id,version,active:id===current.id,rollback:id===this.selection.previous?.id,
           restorable:Boolean(version&&checkpoint?.version===version&&fs.existsSync(this.stateRoot(checkpoint)))};
@@ -290,7 +334,7 @@ class ComponentManager {
     finally {await actor.stop();fs.rmSync(stateRoot,{recursive:true,force:true});}
   }
   activateBundled(tag) {
-    if(tag!==this.default.info.source.tag)fail('BUNDLED_VERSION_MISMATCH');
+    if(tag!==this.default?.info.source.tag)fail('BUNDLED_VERSION_MISMATCH');
     return this.activate({directory:this.bundled,manifestSha256:this.default.id},true);
   }
   activate({directory,manifestSha256},preferLocal=false) {
@@ -384,6 +428,7 @@ class ComponentManager {
       }
       catch(error) {
         if(this.selection.previous)await this.restorePrevious('ENGINE_RUNTIME_FAILED');
+        else if(this.actor.dead)await this.restore();
         throw error;
       }
     });

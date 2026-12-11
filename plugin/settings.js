@@ -85,6 +85,7 @@ const strings = {
       'disabled-by-bili': '压缩已关闭', oversized: '请求过大，原样放行', bypassed: '处理失败，原样放行',
       'maintenance-failed': '版本操作失败', 'update-component': '已更新引擎',
       'rollback-component': '已执行版本恢复', 'remove-component': '已移除本地版本',
+      'export-local-state': '已准备迁移快照', 'import-local-state': '已导入开发版状态',
     },
     title: 'Bili 引擎',
     check: '检查更新',
@@ -110,6 +111,19 @@ const strings = {
     checking: '正在检查上游稳定版…',
     current: version => '已是最新稳定版（' + version + '）。',
     enableBundled: version => '启用内置组件 ' + version,
+    bundledAvailable: version => '可手动启用随包提供的 Bili ' + version + '。启用后可在本地版本管理中恢复旧版。',
+    migrationTitle: '开发版数据迁移',
+    migration: {
+      export: '为同一 Cindy 账号的市场版准备当前 Bili 版本、会话和用量的快照。',
+      exported: '快照已就绪。在同一账号的市场版打开「版本」页导入。',
+      'import-waiting': '如曾使用本地开发版，请先在该副本的「版本」页准备快照。',
+      'import-ready': '已找到此账号准备的快照。导入后将继续使用原来的 Bili 版本及状态。',
+      imported: '已导入开发版的 Bili 版本、会话和用量。',
+      'in-use': '市场版已有本地状态。该副本将继续使用自己的状态。',
+    },
+    migrationExport: '准备迁移快照',
+    migrationImport: '导入开发版状态',
+    migrationFailed: '迁移操作未完成，请稍后重试。',
     newer: version => '最新稳定版 ' + version + ' 可以安装。旧版本可在「本地版本管理」中恢复。',
     awaitingBundle: version => '上游已发布 ' + version + '。请更新 Cindy 插件包后再切换引擎。',
     updated: version => '已启用 Bili 引擎 v' + version + '。',
@@ -120,6 +134,8 @@ const strings = {
     automaticRollback: '新版本启动或运行异常，已自动回退到可用版本。',
     phases: {
       opening: '正在读取组件状态…',
+      exporting: '正在准备迁移快照…',
+      importing: '正在校验并导入迁移快照…',
       validating: '正在校验组件完整性…',
       probing: '正在验证原生折叠能力…',
       'preparing-state': '正在保存回退检查点…',
@@ -214,6 +230,7 @@ const strings = {
       'disabled-by-bili': 'Compression disabled', oversized: 'Oversized request passed through',
       bypassed: 'Processing failed, request passed through', 'maintenance-failed': 'Version operation failed',
       'update-component': 'Engine updated', 'rollback-component': 'Version restore requested', 'remove-component': 'Local version removed',
+      'export-local-state': 'Migration snapshot prepared', 'import-local-state': 'Development data imported',
     },
     title: 'Bili Engine',
     check: 'Check for updates',
@@ -239,6 +256,19 @@ const strings = {
     checking: 'Checking upstream stable releases…',
     current: version => 'Up to date with the latest stable release (' + version + ').',
     enableBundled: version => 'Enable bundled component ' + version,
+    bundledAvailable: version => 'Bundled Bili ' + version + ' is available to enable. You can restore your previous version under Local versions.',
+    migrationTitle: 'Development data migration',
+    migration: {
+      export: 'Prepare a snapshot of your current Bili version, sessions, and usage for the marketplace copy under this Cindy account.',
+      exported: 'Snapshot ready. Open Versions in the marketplace copy under this account to import it.',
+      'import-waiting': 'If you used the local development copy, prepare a snapshot from its Versions tab.',
+      'import-ready': 'A snapshot prepared under this account is ready. Import it to keep your original Bili version and state.',
+      imported: 'Imported the Bili version, sessions, and usage from the development copy.',
+      'in-use': 'This marketplace copy already has local data and will continue to use it.',
+    },
+    migrationExport: 'Prepare snapshot',
+    migrationImport: 'Import development data',
+    migrationFailed: 'The migration did not complete. Please try again.',
     newer: version => 'The latest stable release, ' + version + ', is ready to install. You can restore the previous version under Local versions.',
     awaitingBundle: version => 'Upstream ' + version + ' is available. Update the Cindy plugin package to switch to this engine version.',
     updated: version => 'Bili Engine v' + version + ' is now active.',
@@ -249,6 +279,8 @@ const strings = {
     automaticRollback: 'The newer component failed to start or run. A working version was restored.',
     phases: {
       opening: 'Reading component status…',
+      exporting: 'Preparing the migration snapshot…',
+      importing: 'Verifying and importing the snapshot…',
       validating: 'Checking component integrity…',
       probing: 'Verifying native folding…',
       'preparing-state': 'Saving rollback checkpoint…',
@@ -262,6 +294,8 @@ const STATE_TONES = {
   folded: 'badge-success',
   'update-component': 'badge-success',
   'rollback-component': 'badge-success',
+  'export-local-state': 'badge-success',
+  'import-local-state': 'badge-success',
   prepared: 'badge-info',
   received: 'badge-info',
   oversized: 'badge-warning',
@@ -890,6 +924,7 @@ async function init() {
     refresh.hidden = tab.id === 'tab-releases';
     dashboardError.hidden = true;
     if (!refresh.hidden) void refreshDashboard();
+    else void run(() => ask('maintenance-status', 65000));
   }
 
   for (const [index, tab] of tabs.entries()) {
@@ -912,6 +947,12 @@ async function init() {
   const progress = document.querySelector('#progress');
   const check = document.querySelector('#check');
   const update = document.querySelector('#update');
+  const updateDot = document.querySelector('#bundled-update-dot');
+  const updateHint = document.querySelector('#bundled-update');
+  const versionTab = document.querySelector('#tab-releases');
+  const migration = document.querySelector('#migration');
+  const migrationMessage = document.querySelector('#migration-message');
+  const migrationAction = document.querySelector('#migration-action');
   const versions = document.querySelector('#versions');
   const versionCount = document.querySelector('#version-count');
   const versionList = document.querySelector('#version-list');
@@ -922,6 +963,7 @@ async function init() {
 
   let component = null;
   let maintenanceActive = false;
+  let migrationCommand;
   let busy = false;
 
   const setNotice = (text, tone = 'info') => {
@@ -947,6 +989,7 @@ async function init() {
       sourceBadge.textContent = current.bundled ? labels.bundled : labels.local;
     } else {
       statusDot.dataset.state = 'error';
+      overviewVersion.hidden = true;
       active.textContent = labels.unavailable;
       active.classList.add('is-placeholder');
       sourceBadge.hidden = true;
@@ -960,6 +1003,7 @@ async function init() {
   const setButtonsDisabled = disabled => {
     check.disabled = disabled;
     update.disabled = disabled || update.hidden;
+    migrationAction.disabled = disabled || !migrationCommand;
     for (const button of versionList.querySelectorAll('button')) {
       button.disabled = disabled;
     }
@@ -971,7 +1015,20 @@ async function init() {
     maintenanceActive = state.active;
     progress.hidden = !state.active;
     update.hidden = !component?.bundledUpdate;
-    if (!update.hidden) update.textContent = labels.enableBundled('v' + component.bundledVersion);
+    updateDot.hidden = updateHint.hidden = update.hidden;
+    if (!update.hidden) {
+      const version = 'v' + component.bundledVersion;
+      update.textContent = labels.enableBundled(version);
+      updateHint.textContent = labels.bundledAvailable(version);
+      versionTab.setAttribute('aria-label', labels.releases + ' · ' + updateHint.textContent);
+    } else versionTab.removeAttribute('aria-label');
+    const migrationState = state.migration;
+    migration.hidden = !labels.migration[migrationState];
+    migrationMessage.textContent = labels.migration[migrationState] ?? '';
+    migrationCommand = migrationState === 'export' ? 'export-local-state' :
+      migrationState === 'import-ready' ? 'import-local-state' : undefined;
+    migrationAction.hidden = !migrationCommand;
+    migrationAction.textContent = migrationState === 'export' ? labels.migrationExport : labels.migrationImport;
     needsStatisticsUpgrade = Boolean(component?.bundledUpdate && !component.diagnostics);
     globalError.textContent = needsStatisticsUpgrade ? labels.statisticsUpgrade : labels.globalUnavailable;
     if (needsStatisticsUpgrade && !nativeAvailable && nativeInfo.textContent === labels.nativeSessionsFailed)
@@ -988,7 +1045,7 @@ async function init() {
     renderVersions(state.versions ?? []);
 
     if (state.error) {
-      setNotice(labels.failed, 'error');
+      setNotice(state.error === 'MIGRATION_OPERATION_FAILED' ? labels.migrationFailed : labels.failed, 'error');
     } else if (state.phase === 'updated') {
       setNotice(labels.updated(component.version), 'success');
     } else if (state.phase === 'removed') {
@@ -1170,6 +1227,9 @@ async function init() {
 
   update.addEventListener('click', () => {
     if (component?.bundledUpdate) void run(() => ask('update-component', 65000, 'v' + component.bundledVersion));
+  });
+  migrationAction.addEventListener('click', () => {
+    if (migrationCommand) void run(() => ask(migrationCommand, 65000));
   });
 
   void run(() => ask('maintenance-status', 65000));
