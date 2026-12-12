@@ -7,6 +7,16 @@ const strings = {
     releases: '版本',
     refresh: '刷新',
     activityTitle: '本次运行',
+    runtimeScope: '汇总本机当前插件实例收到的请求，后台重启后清零。刷新仅重新读取。增量请求原样放行，预热不计入请求数。',
+    stages: (i,r,n,s,a) => `增量放行 ${i} · 有候选范围 ${r} · 已注入提示 ${n} · 摘要提交 ${s} · 原生应用 ${a}`,
+    last: '最近处理结果',
+    folds: n => `原生账本记录 ${n} 次折叠`,
+    reasons: {
+      incremental:'增量请求，等待完整历史', prewarm:'预热请求', route:'不支持该路由', target:'无法确认会话',
+      deadline:'请求时间不足', retained:'正文含外置内容', oversized:'正文过大', failed:'处理失败，已放行',
+      'no-gateway':'未匹配 Cindy 工具入口', 'unsupported-body':'原生引擎不支持此请求形态', identity:'无法确认插件实例',
+      disabled:'引擎未提供压缩工具', 'no-range':'暂无候选范围', eligible:'已有候选范围', nudged:'已注入压缩提示', folded:'视图包含压缩块',
+    },
     requests: '模型请求',
     received: '已解析',
     transforms: '已准备压缩视图',
@@ -50,7 +60,7 @@ const strings = {
     savedSoFar: '累计节省',
     contextUpper: '上下文上界',
     globalTitle: '全局统计',
-    globalScope: '覆盖当前 Bili 引擎的会话。命中率、用量明细和回本只统计原生账本里可归因到单次请求的样本。Cindy 轮次累计用量在伙伴主对话的 Token 用量小窗查看。',
+    globalScope: '仅统计本机当前账号和插件实例中，当前引擎已保存的 Bili 会话。仅解析或放行的请求不计入。命中率、用量明细和回本只统计原生账本里可归因到单次请求的样本。Cindy 轮次累计用量在伙伴主对话的 Token 用量小窗查看。',
     globalUnavailable: '当前引擎暂未返回全局统计。',
     statisticsUpgrade: '当前组件不支持此统计。前往「版本」启用内置组件。',
     billingNote: '带 ≈ 的金额由 Bili 按已知用量和模型价格计算，用于判断压缩是否回本。实际金额以账单为准。',
@@ -193,8 +203,18 @@ const strings = {
     sessionTokensSaved: 'Tokens covered by compression',
     savedSoFar: 'Saved so far',
     contextUpper: 'Context upper bound',
+    runtimeScope: 'Across sessions in this plugin instance on this computer. Restarting the background resets these counters. Refresh only reads them. Incremental requests pass through. Warmups are excluded.',
+    stages: (i,r,n,s,a) => `Incremental ${i} · With ranges ${r} · Nudges injected ${n} · Summaries submitted ${s} · Applied by Bili ${a}`,
+    last: 'Latest result',
+    folds: n => `${n} folds in the native ledger`,
+    reasons: {
+      incremental:'Incremental request, awaiting full history', prewarm:'Warmup', route:'Unsupported route', target:'Unresolved session',
+      deadline:'Insufficient time', retained:'Externalized content', oversized:'Payload too large', failed:'Processing failed, passed through',
+      'no-gateway':'No matching Cindy tool gateway', 'unsupported-body':'Unsupported request shape', identity:'Unknown plugin instance',
+      disabled:'Compression tool unavailable', 'no-range':'No candidate ranges', eligible:'Candidate ranges available', nudged:'Compression nudge injected', folded:'View contains folded blocks',
+    },
     globalTitle: 'Global statistics',
-    globalScope: 'Covers the active Bili engine’s sessions. Cache hit rate, usage details, and payback use native-ledger samples tied to individual requests. Cindy turn totals are available in the companion chat’s Token usage popover.',
+    globalScope: 'Covers sessions saved by the current Bili engine for this account and plugin instance on this computer. Parse-only and bypassed requests are excluded. Cache hit rate, usage details, and payback use native-ledger samples tied to individual requests. Cindy turn totals are available in the companion chat’s Token usage popover.',
     globalUnavailable: 'This engine has yet to return global statistics.',
     statisticsUpgrade: 'This component lacks these statistics. Open Versions to enable the bundled component.',
     billingNote: 'Bili estimates amounts marked ≈ from known usage and model prices. Check your bill for actual charges.',
@@ -494,7 +514,8 @@ async function init() {
         span: 'is-half',
         notes: [Number.isFinite(live) && Number.isFinite(total) ? g.lifetime(amount(live), amount(total - live)) : ''],
       }),
-      globalTile(g.requests, amount(o?.requests), { span: 'is-half' }),
+      globalTile(g.requests, amount(o?.requests), { span: 'is-half',
+        notes: Number.isFinite(o?.foldsTotal) ? [labels.folds(amount(o.foldsTotal))] : [] }),
     );
   }
 
@@ -779,6 +800,13 @@ async function init() {
     const errCell = document.querySelector('[data-error-cell]');
     if (errCell) errCell.classList.toggle('is-danger', Number.isFinite(data.stats.errors) && data.stats.errors > 0);
     renderRunComposition(data.stats);
+    const {stages, lastReason} = data.stats;
+    document.querySelector('#compression-stages').textContent = stages ? labels.stages(
+      number.format(stages.incremental), number.format(stages.rangesOffered),
+      stages.unreported ? '—' : number.format(stages.nudges),
+      number.format(stages.submitted), number.format(stages.applied)) : '';
+    document.querySelector('#latest-reason').textContent = labels.reasons[lastReason]
+      ? labels.last + ' · ' + labels.reasons[lastReason] : '';
 
     if (data.stats.engineVersion) {
       overviewVersion.textContent = 'Bili v' + data.stats.engineVersion;
@@ -876,7 +904,7 @@ async function init() {
     const names = new Map(data.sessions.map(session => [session.id, session.label]));
     eventList.replaceChildren(...data.events.map(event => {
       const row = element('li', undefined, 'event-row');
-      const stateLabel = labels.states[event.state] ?? event.state;
+      const stateLabel = labels.reasons[event.reason] ?? labels.states[event.state] ?? event.state;
       const sessionName = event.sessionId && (names.get(event.sessionId) || event.sessionId.slice(0, 12));
       const main = element('span', undefined, 'event-main');
       main.append(element('span', stateLabel, 'badge ' + (STATE_TONES[event.state] ?? 'badge-neutral')));

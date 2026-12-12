@@ -799,6 +799,7 @@
     } catch {
       failed = true;
     } finally {
+      if (failed) details = undefined;
       refreshing = false;
       loading = false;
       if (!lifetime.signal.aborted) {

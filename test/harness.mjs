@@ -88,7 +88,7 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
   vm.runInNewContext(readFileSync(path.join(root, 'plugin/main.js'), 'utf8'), {
     cindy, crypto: webcrypto, BroadcastChannel: Channel,
     Date: class extends Date { static now() { return now(); } },
-    setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
+    clearTimeout, setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
     fetch: async (url, options) => {
       if (url === '/agent-models') return { json: async () => ({ ok: true, models: modelCatalog }) };
       if (url === '/kv') {

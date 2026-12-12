@@ -60,6 +60,7 @@ for (const format of ['openai', 'anthropic']) {
         const verdict = await send(tools, `shared-${index}`);
         assert.equal(verdict.action, 'transform', `${cindy} beside foreign gateways`);
         const note = noteOf(verdict);
+        assert.doesNotMatch(note, /mcp__bili__compress/);
         assert.match(note, new RegExp(`registered tool ${cindy} with`));
         assert.doesNotMatch(note, /other_+ghost_call/);
         assert.deepEqual(verdict.request.tools, tools);
@@ -90,6 +91,7 @@ test('Gemini binding ignores foreign ghost_call tools', async () => {
     const shared = await send([{ name: 'mcp_other_ghost_call', parametersJsonSchema: gatewaySchema },
       { name: 'mcp_cindy_ghost_call', parametersJsonSchema: gatewaySchema }], 'google-shared');
     assert.equal(shared.action, 'transform');
+    assert.doesNotMatch(JSON.stringify(shared.request.systemInstruction), /mcp__bili__compress/);
     assert.match(JSON.stringify(shared.request.systemInstruction), /registered tool mcp_cindy_ghost_call with/);
   });
 });
@@ -130,3 +132,34 @@ for (const [label, systemInstruction, texts] of systemForms) {
     });
   });
 }
+
+test('pending compression follows the exact offered prefix and ignores transport cache marks', async () => {
+  await withWorker('billion-candy-pending-', async host => {
+    const raw = {...textConversation(), tools:[{name:'mcp__cindy__ghost_call',input_schema:gatewaySchema}]};
+    const send = async body => {
+      const [decision] = await host.emit(payloadEvent('pending',body,{deadlineMs:5000}));
+      assert.equal(decision.action,'transform');
+      return host.nodeReplies.filter(r=>r.method==='bridge/prepare').at(-1).reply.result;
+    };
+    const offer = await send(raw);
+    const range = offer.ranges[0];
+    const content = JSON.stringify([{startId:range.startRef,endId:range.endRef,
+      summary:'OFFER_BOUND_ONLY: The synthetic conversation was reviewed and its results recorded.'}]);
+    const submit = async () => (await host.emit({type:'tool-call',callId:'submit',tool:'compress',
+      args:{session_context:{session_id:'pending'},content}}))[0].result.status;
+    assert.equal(await submit(),'pending');
+    const edit = structuredClone(raw);
+    edit.messages[0].content += ' changed';
+    const changed = await send(edit);
+    assert.notEqual(changed.nativeSessionId,offer.nativeSessionId);
+    assert.equal(changed.outcome,null);
+    assert.equal(changed.blocks,0);
+    assert.equal(await submit(),'pending');
+    const cacheOnly = structuredClone(edit);
+    cacheOnly.messages[0].cache_control = {type:'ephemeral'};
+    cacheOnly.messages.push({role:'user',content:'Continue'});
+    const next = await send(cacheOnly);
+    assert.equal(next.nativeSessionId,changed.nativeSessionId);
+    assert.match(JSON.stringify(next.request),/OFFER_BOUND_ONLY/);
+  });
+});

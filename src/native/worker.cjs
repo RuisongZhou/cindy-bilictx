@@ -142,6 +142,21 @@ function renameResponses(body, gateway, unwrap, original) {
   const from = unwrap ? gateway : { name: 'mcp__bili__compress' };
   const to = unwrap ? { name: 'mcp__bili__compress' } : gateway;
   for (const item of body.input) {
+    if (gateway.name === 'exec' && item?.type === 'custom_tool_call' && item.name === from.name &&
+        item.namespace === undefined && typeof item.input === 'string' && item.call_id) {
+      // Parse only the literal Cindy wrapper. Never evaluate historical JS.
+      if (unwrap) {
+        const args = compressionArguments(JSON.stringify({input:item.input}), true, 'exec');
+        if (args === undefined) continue;
+        original.set(item.call_id, item.input);
+        item.input = args;
+      } else {
+        if (!original.has(item.call_id)) throw Error('Cannot restore Codex tool call');
+        item.input = original.get(item.call_id);
+      }
+      item.name = to.name;
+      continue;
+    }
     if (item?.type !== 'function_call' || item.name !== from.name || item.namespace !== from.namespace ||
       typeof item.arguments !== 'string') continue;
     const prior = !unwrap && item.call_id !== undefined ? original.get(item.call_id) : undefined;
@@ -307,7 +322,7 @@ async function dispatch(method,params){
   }
   if(method!=='bridge/prepare')throw Error('Unknown method');
   const upload=uploads.get(params.id);uploads.delete(params.id);if(!upload)throw Error('Missing upload');
-  const {sessionId,target,wireName,wireNamespace,wireToolSummary,deferredGateway,googleSdk,request,pending}=JSON.parse(upload.text);
+  const {sessionId,target,wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway,googleSdk,request,pending}=JSON.parse(upload.text);
   if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
   const startedAt = performance.now();
@@ -331,7 +346,15 @@ async function dispatch(method,params){
   const generation=same?prior.generation:randomUUID();
   const binding='cindy-'+hash(JSON.stringify([scope,generation]));
   let outcome;
-  if(same&&pending){try{outcome=await api.rpc('tools/call',{name:'compress',arguments:pending},binding);}catch{outcome={isError:true,content:[{type:'text',text:'Pending compression was discarded after the prepared view expired.'}]};}}
+  // The persisted fingerprints already cover the whole offered prefix.
+  // Check both its length and its exact engine binding before consuming it.
+  if (same && pending?.binding === binding && pending.count === prior.fingerprints.length) {
+    try {
+      outcome = await api.rpc('tools/call',{name:'compress',arguments:{content:pending.content}},binding);
+    } catch {
+      outcome = {isError:true,content:[{type:'text',text:'Pending compression was discarded after the prepared view expired.'}]};
+    }
+  }
   const body=structuredClone(nativeRequest),pi=wireName==='cindy_mcp_call_tool',gateway=/(?:^|_)ghost_call$/.test(wireName);
   const responseGateway={name:wireName,namespace:wireNamespace};
   const native=(await api.rpc('tools/list')).tools.find(t=>t.name==='compress');
@@ -339,17 +362,20 @@ async function dispatch(method,params){
   const agy=google&&wireName==='call_mcp_tool';
   const historicalCalls=new Map();
   let originalGoogleCalls;
+  // Use the native declaration in the private prepare call. Declaring an MCP
+  // server here makes Bili tell the model to call a nonexistent public tool.
+  // Keep historical aliases internal and restore the original wire tools.
   if(google){
-    body.tools=[{functionDeclarations:[{name:'mcp__bili__compress',description:native.description,parametersJsonSchema:native.inputSchema}]}];
+    body.tools=[{functionDeclarations:[{name:native.name,description:native.description,parametersJsonSchema:native.inputSchema}]}];
     originalGoogleCalls=prepareGoogleCalls(body,wireName,pi,agy);
   }else if(responses){
-    body.tools=[{type:'function',name:'mcp__bili__compress',description:native.description,parameters:native.inputSchema}];
+    body.tools=[{type:'function',name:native.name,description:native.description,parameters:native.inputSchema}];
     renameResponses(body,responseGateway,true,historicalCalls);
   }else if(chat){
-    body.tools=[{type:'function',function:{name:'mcp__bili__compress',description:native.description,parameters:native.inputSchema}}];
+    body.tools=[{type:'function',function:{name:native.name,description:native.description,parameters:native.inputSchema}}];
     renameChat(body,wireName,true,historicalCalls);
   }else{
-    body.tools=[{name:'mcp__bili__compress',description:native.description,input_schema:native.inputSchema}];
+    body.tools=[{name:native.name,description:native.description,input_schema:native.inputSchema}];
     rename(body,wireName,'mcp__bili__compress',true,pi,gateway,historicalCalls);
   }
   const example=ghostTarget({content:'<Bili ranges as a JSON string>'});
@@ -357,15 +383,16 @@ async function dispatch(method,params){
   const grok=responses&&wireName==='use_tool';
   const codex=responses&&wireName==='exec';
   const execExample='text(await tools.mcp__cindy__ghost_call('+JSON.stringify(example)+'));';
-  const rawArgs=codex?JSON.stringify({input:execExample}):grok?'{tool_name:"cindy__ghost_call",tool_input:'+toolTarget+'}':
+  const rawArgs=codex?(wireCustom?execExample:JSON.stringify({input:execExample})):grok?'{tool_name:"cindy__ghost_call",tool_input:'+toolTarget+'}':
     agy?'{ServerName:"cindy",ToolName:"ghost_call",Arguments:'+toolTarget+'}':
     pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
   const args=google&&wireToolSummary?rawArgs.slice(0,-1)+',toolSummary:"Compact conversation"}':rawArgs;
-  const inspect=deferredGateway?'First load the Cindy MCP gateway with ToolSearch using {query:"select:mcp__cindy__ghost_call"}. If it is unavailable, continue normally. ':
+  const inspect=codex&&wireCustom?'Check that tools.mcp__cindy__ghost_call is available in exec before submitting a summary. If unavailable, continue normally. Pass raw JavaScript to exec. ':
+    deferredGateway?'First load the Cindy MCP gateway with ToolSearch using {query:"select:mcp__cindy__ghost_call"}. If it is unavailable, continue normally. ':
     grok?'First find the Cindy MCP gateway with search_tool using {query:"cindy__ghost_call"}. If it is unavailable, continue normally. ':
     pi?'First inspect cindy/ghost_call using cindy_mcp_list_tools with {server:"cindy",tool:"ghost_call"}. ':'';
   const note=inspect+
-    'Cindy transport: use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
+    'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');
   const transport={tools:nativeRequest.tools,note};
   if(responses)body.instructions=[body.instructions,note].filter(Boolean).join('\n\n');

@@ -26,6 +26,16 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 
 > 当前仅绑定原生 `compress` 工具，未接入 `decompress`、`search_context` 与 `acp_status`。详细插件说明见 [plugin/README.zh-CN.md](plugin/README.zh-CN.md) 与 [plugin/README.md](plugin/README.md)。
 
+### 从另一台电脑查看伙伴
+
+以 Mac mini 执行、MacBook Pro 通过 Device Link 查看同一伙伴为例，压缩取决于执行端的安装、授权和模型请求钩子。Cindy 0.1.174 在远程会话中不挂载插件状态栏，查看端看不到这两个入口。请在执行端查看 Bili 窗口和用量。另一台电脑上的本地插件不会代读执行端的压缩状态。
+
+### 如何理解统计
+
+- `status` 和「本次运行」汇总本设备当前插件实例自后台启动以来的请求。刷新只重新读取。后台重启时这组计数清零。只有宿主投递的请求才可见。增量请求计入请求数并原样放行，预热单独计数。
+- `received` 表示引擎已解析，`transforms` 表示插件提交了变换视图。`lastReason` 说明最近处理阶段或旁路原因。`stages` 分别计数增量、预热、有候选范围的请求、注入提示、模型提交摘要与原生应用。`ranges` 和 `blocks` 描述最近一次已解析的结果。旧组件没有上报提示时，设置页显示「—」。
+- 「全局统计」来自当前账号、设备、插件实例和引擎状态目录的已保存会话，重启后可恢复。历史被修订时，同一聊天可生成新的 Bili 会话。没有逐请求回执时，命中率、净节省和回本可能无法计算。模型没有提交可用摘要时，即使收到压缩提示，折叠数也可以是 0。
+
 ## 环境要求
 
 - **运行环境**：Cindy `0.1.165` 及以上。ACP 宿主管理模型路由和伙伴委派独立授权需要包含 [#16583](https://github.com/makecindy/cindy/pull/16583) 的 [Cindy `0.1.172` 正式发布版](https://github.com/makecindy/cindy/releases/tag/v0.1.172) 或更新版本。

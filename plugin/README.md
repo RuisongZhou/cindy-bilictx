@@ -14,6 +14,8 @@ On the local desktop, the context indicator appears when a companion's main chat
 
 Open Token usage to switch between this turn and session totals. When a companion main chat mounts, the plugin queries up to eight recent messages to restore the usage entry. The popover refreshes recent usage while open and pages through the current chat's assistant replies when viewing Session totals, refreshing the aggregate to reflect edits and deletions. Cindy's history API returns records that include message content. The plugin extracts usage and the identifiers it needs, without forwarding that content to the Node worker or storing it for usage statistics. The cache hit rate is weighted by input tokens. When reported input is unavailable, the turn view can show a labeled estimate of the latest payload, excluding server-retained history.
 
+Cindy 0.1.174 hides plugin status bars when you view a companion on another computer through Device Link. Compression depends on the grants and model request hooks on the computer running the companion. View the metrics there.
+
 ## Compatibility
 
 | Route / Scope | Status | Behavior |

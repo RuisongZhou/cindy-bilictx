@@ -98,7 +98,7 @@ export async function createNativeEngine() {
               true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
         }
         rememberPluginMessages(session.id, result.processedMessages, result.originalMessages, result.nudge, metadata);
-        const outgoing = JSON.parse(result.body);
+        const outgoing = result.parsedBody ?? JSON.parse(result.body);
         let context;
         const estimate = session.stats.lastLocalTextEstimate;
         if (transport && result.parsedBody && Number.isFinite(estimate)) {
@@ -140,6 +140,8 @@ export async function createNativeEngine() {
         }
         markDirty(session);
         return { request: outgoing, ranges: result.nudge?.compressibleRanges ?? [],
+          nudgeOutcome: result.nudgeOutcome ?? 'not-injected',
+          growthThreshold: result.nudge?.breakdown?.effectiveThreshold,
           blocks: session.state.blocks.filter(block => block.active).length, context };
       });
       active.add(sessionId);

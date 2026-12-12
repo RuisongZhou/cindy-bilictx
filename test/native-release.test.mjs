@@ -136,6 +136,8 @@ test('formal package: native folding in main chats and individually selected tas
     assert.deepEqual(Array.from(dashboard.sessions, item=>item.id),['selected-task','canonical']);
     assert.equal(dashboard.sessions[1].context.foldCount,1);
     assert.equal(dashboard.stats.transforms,4);
+    assert.equal(dashboard.stats.stages.submitted,2);
+    assert.equal(dashboard.stats.stages.applied,2);
     assert.equal(dashboard.stats.inputTokens,12000);
     assert.equal(dashboard.stats.cacheReadTokens,8000);
     assert.equal(dashboard.protocols[0].requests,4);
