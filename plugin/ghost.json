@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,14 +32,15 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "伙伴主对话的上下文统计与压缩状态分开显示。内置引擎和 ACP 插件在没有 Bili 读数时可显示 Cindy 上报的上下文用量，仅在同一线路的窗口上限可信时显示占比。新增任务控制权限组，仅调用读取当前会话运行状态和窗口的两个接口。",
+  "releaseNotes": "伙伴主对话的「上下文」小窗新增「压缩上下文」，确认后由当前引擎执行自带的压缩，聊天记录会保留。引擎压缩期间，Bili 不再注入压缩提示，自动压缩同样适用。插件现在会使用已有的「任务控制」权限，仅在你确认后压缩当前伙伴主对话。修复 Claude Code 对话中 Bili 折叠提交后不生效的问题。修复 Windows 上 Bili 引擎无法启动的问题。要在引擎压缩时沿用已有的 Bili 折叠，请在「版本」页启用内置组件。",
   "mcpApps": {
     "ui": {
       "resources": [
         { "uri": "ui://bili-turn-usage", "file": "ui/usage.html", "initialHeight": 260 }
       ],
       "tools": {
-        "read_turn_usage": { "visibility": ["app"] }
+        "read_turn_usage": { "visibility": ["app"] },
+        "compact_context": { "visibility": ["app"] }
       }
     },
     "host": {
@@ -89,6 +90,14 @@
       "parameters": {
         "type": "object",
         "properties": { "view": { "type": "string", "enum": ["context", "history"] } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "compact_context",
+      "description": "Ask the current engine to run its own context compaction for the companion chat bound to this popover, after the user confirms.",
+      "parameters": {
+        "type": "object",
         "additionalProperties": false
       }
     },

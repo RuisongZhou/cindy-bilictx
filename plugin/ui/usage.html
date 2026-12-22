@@ -357,6 +357,72 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* Engine compaction */
+  .compact {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--bili-border);
+    background: var(--bili-surface);
+  }
+
+  .compact:has(> #compact-status[hidden]):has(> #compact-confirm[hidden]) {
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .compact p {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--bili-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .compact p[data-state="error"] { color: var(--bili-danger); }
+  .compact p[data-state="warning"] { color: var(--bili-warning); }
+  .compact p[data-state="success"] { color: var(--bili-success); }
+
+  .compact strong {
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .compact-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .compact button {
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 28px;
+    padding: 4px 11px;
+    color: var(--bili-text);
+    border: 1px solid var(--bili-border);
+    border-radius: 7px;
+    background: var(--color-background-primary, light-dark(#ffffff, color-mix(in srgb, currentColor 14%, transparent)));
+    cursor: pointer;
+  }
+
+  .compact button:hover:not(:disabled) { border-color: var(--bili-muted); }
+  .compact button:disabled { opacity: 0.5; cursor: default; }
+
+  .compact button:focus-visible {
+    outline: 2px solid var(--bili-accent);
+    outline-offset: 1px;
+  }
+
+  .compact #compact-confirm-button {
+    font-weight: 600;
+    border-color: var(--bili-accent);
+  }
+
   /* Recent folds section */
   #recent {
     display: flex;
@@ -588,6 +654,19 @@
     <div class="kv-row is-highlight" id="compressed-row" hidden><dt id="compressed-label"></dt><dd id="compressed"></dd></div>
   </dl>
 
+  <section id="compact" class="compact" hidden>
+    <p id="compact-status" role="status" hidden></p>
+    <div id="compact-confirm" hidden>
+      <strong id="compact-question"></strong>
+      <p id="compact-explanation"></p>
+    </div>
+    <div class="compact-actions">
+      <button id="compact-button" type="button"></button>
+      <button id="compact-cancel" type="button" hidden></button>
+      <button id="compact-confirm-button" type="button" hidden></button>
+    </div>
+  </section>
+
   <section id="recent" hidden>
     <div class="section-bar">
       <h2 id="recent-label"></h2>
@@ -611,8 +690,51 @@
   let loading = true;
   let failed = false;
   let refreshing = false;
+  let confirming = false;
+  let requesting = false;
+  let requestLost = false;
   let refreshTimer;
   const lifetime = new AbortController();
+
+  function renderCompaction(zh, used, format, folded) {
+    const { state = 'idle', busy, reason, before, after } = details?.compaction ?? {};
+    const running = requesting || state === 'running';
+    if (running || busy || !details?.compaction) confirming = false;
+    find('compact').hidden = !details?.compaction && !requesting;
+    const reasons = zh ? {
+      busy: '对话正在运行，结束后再压缩。', unsupported: '当前引擎不支持手动压缩。', unavailable: '当前无法压缩此对话。',
+      rejected: '引擎未完成压缩，可以稍后重试。',
+    } : {
+      busy: 'This chat is running. Compact it after the turn ends.', unsupported: 'This engine does not support manual compaction.',
+      unavailable: 'This chat cannot be compacted right now.', rejected: 'The engine did not finish compacting. You can try again later.',
+    };
+    const change = known(before) && known(after) ? ` ${format(before)} → ${format(after)} tok` : '';
+    const [text, tone] = running ? [zh ? '当前引擎正在压缩上下文，可以关闭此窗口。' : 'The engine is compacting the context. You can close this window.', '']
+      : requestLost && state === 'idle' ? [zh ? '没有确认压缩已开始，请等状态更新后再试。' : 'The request was not confirmed. Wait for the status to update before trying again.', 'warning']
+      : state === 'unconfirmed' ? [zh ? '未能确认压缩结果。请先查看对话，再决定是否重试。' : 'The result could not be confirmed. Check the chat before trying again.', 'warning']
+      : state === 'completed' ? [(zh ? '上下文已压缩。' : 'Context compacted.') + change, 'success']
+      : state === 'ended' ? [zh ? '引擎已结束本次压缩，结果以对话中的提示为准。' : 'The engine finished this request. Check the chat for its result.', '']
+      : state === 'noop' ? [zh ? '内容较少，无需压缩。' : 'There is not enough content to compact.', '']
+      : state === 'failed' && (reason !== 'busy' || busy) ? [reasons[reason] ?? reasons.rejected, 'error']
+      : busy ? [reasons.busy, ''] : ['', ''];
+    const status = find('compact-status');
+    status.textContent = text;
+    status.dataset.state = tone;
+    status.hidden = !text || confirming;
+    find('compact-confirm').hidden = !confirming;
+    set('compact-question', zh ? '压缩上下文？' : 'Compact the context?');
+    set('compact-explanation', (known(used) ? (zh ? `当前约 ${format(used)} tok。` : `About ${format(used)} tok in use. `) : '') + (zh
+      ? '当前引擎会把较早的对话总结成摘要，部分细节可能丢失。聊天记录会保留。'
+      : 'The engine will summarize earlier messages, and some detail may be lost. Your chat history stays intact.') +
+      (folded ? (zh ? 'Bili 会从压缩后的历史重新开始折叠。' : ' Bili will start folding again from the compacted history.') : ''));
+    const button = find('compact-button');
+    button.textContent = running ? (zh ? '压缩中…' : 'Compacting…') : (zh ? '压缩上下文' : 'Compact context');
+    button.disabled = running || busy === true;
+    button.hidden = confirming;
+    set('compact-cancel', zh ? '取消' : 'Cancel');
+    set('compact-confirm-button', zh ? '压缩' : 'Compact');
+    find('compact-cancel').hidden = find('compact-confirm-button').hidden = !confirming;
+  }
 
   function render() {
     const host = app.getHostContext() ?? {};
@@ -682,6 +804,7 @@
       find('compressed-row').hidden = !known(compressed);
       set('compressed-label', zh ? '累计压缩 Token' : 'Total compressed tokens');
       set('compressed', tokens(compressed));
+      renderCompaction(zh, used, compact.format, recentFolds.length > 0);
       find('recent').hidden = !recentFolds.length;
       set('recent-label', zh ? '近期压缩记录 · 原文 → 摘要' : 'Recent folds · Original → summary');
       const clock = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' });
@@ -717,11 +840,13 @@
       if (compression?.state === 'available') compressionNote = zh ? 'Bili 压缩已就绪。' : 'Bili compression is ready.';
       if (compression?.state === 'waiting') compressionNote = zh ? 'Bili 尚未收到本轮模型请求正文。' : 'Bili is waiting for a model request body.';
       if (compression?.state === 'unavailable') {
-        compressionNote = compression.reason === 'no-payload'
+        compressionNote = compression.reason === 'compacting' ? ''
+          : compression.reason === 'compacted' ? (zh ? '下一轮对话会重新计算上下文用量。' : 'Context usage will update on the next turn.')
+          : compression.reason === 'no-payload'
           ? (zh ? '本轮未收到模型请求正文，Bili 压缩不可用。' : 'Bili compression is unavailable because no model request body arrived this turn.')
           : (zh ? '当前没有可用于 Bili 压缩的请求。' : 'No current request is available for Bili compression.');
       }
-      const usageNote = !known(used) ? historyNote || (compression?.state === 'unavailable'
+      const usageNote = !known(used) && !['compacting', 'compacted'].includes(compression?.reason) ? historyNote || (compression?.state === 'unavailable'
         ? (zh ? '当前上下文用量不可读。' : 'Current context usage is unavailable.') : '') : '';
       const noteText = failed ? unavailable : loading ? waiting : [usageNote, compressionNote].filter(Boolean).join(' ');
       noteEl.textContent = noteText;
@@ -831,6 +956,40 @@
       void refresh();
     });
   }
+
+  // Compacting rewrites the engine's context. Send it only on a confirmed
+  // click and never repeat it automatically after a lost reply.
+  async function compactContext() {
+    if (requesting) return;
+    confirming = false;
+    requesting = true;
+    requestLost = false;
+    render();
+    try {
+      const long = 30 * 60 * 1000;
+      const result = await app.callServerTool({ name: 'compact_context', arguments: {} },
+        { timeout: long, maxTotalTimeout: long, signal: lifetime.signal });
+      const reply = result.structuredContent ?? JSON.parse(result.content?.find(block => block.type === 'text')?.text ?? 'null');
+      if (result.isError || !reply?.compaction) throw Error('Compaction reply unavailable');
+      details = { ...details, compaction: reply.compaction };
+    } catch {
+      requestLost = true;
+    } finally {
+      requesting = false;
+      if (!lifetime.signal.aborted) {
+        render();
+        void refresh();
+      }
+    }
+  }
+  function confirmCompaction(open) {
+    confirming = open;
+    render();
+    find(open ? 'compact-confirm-button' : 'compact-button').focus();
+  }
+  find('compact-button').addEventListener('click', () => confirmCompaction(true));
+  find('compact-cancel').addEventListener('click', () => confirmCompaction(false));
+  find('compact-confirm-button').addEventListener('click', () => void compactContext());
   app.onhostcontextchanged = render;
   app.onteardown = async () => { clearTimeout(refreshTimer); lifetime.abort(); return {}; };
   try {

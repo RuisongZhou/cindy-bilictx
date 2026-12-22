@@ -606,3 +606,24 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
     fs.rmSync(f.directory,{recursive:true,force:true});
   }
 });
+
+test('an older adapter leaves the harness summary request untouched', async () => {
+  const f = await fixture();
+  const { adapterVersion } = JSON.parse(fs.readFileSync(path.join(f.bundled,'component.json'),'utf8'));
+  editComponent(f.bundled, code => code.replace(`adapterVersion: ${adapterVersion}, `,'adapterVersion: 7, '),
+    manifest => { manifest.adapterVersion = 7; });
+  const worker = startWorker(f.env,{entry:f.entry,timeoutMs:15000});
+  try {
+    const host = createHost({worker,resolveSession:id=>({kind:'task',id})});
+    const raw = request();
+    assert.equal((await host.emit(payloadEvent('task',raw,{deadlineMs:8000})))[0].action,'transform');
+    const compact = structuredClone(raw);
+    compact.messages.push({role:'user',content:'Your task is to create a detailed summary of the conversation so far.'});
+    assert.equal((await host.emit(payloadEvent('task',compact,{deadlineMs:8000})))[0].action,'allow');
+    assert.equal((await worker.request('component/status',{})).result.adapterVersion,7);
+    assert.equal((await host.emit(payloadEvent('task',raw,{deadlineMs:8000})))[0].action,'transform');
+  } finally {
+    await worker.stop();
+    fs.rmSync(f.directory,{recursive:true,force:true});
+  }
+});
