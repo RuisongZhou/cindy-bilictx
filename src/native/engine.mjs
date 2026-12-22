@@ -64,8 +64,12 @@ export async function createNativeEngine() {
       return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens,
         canPrepareResponses,canPrepareOpenAIChat,canPrepareGoogle};
     },
-    async prepare({ sessionId, request, transport, label, format = 'anthropic' }) {
+    async prepare({ sessionId, request, transport, label, format = 'anthropic', compaction = false }) {
       const parsed = structuredClone(request);
+      // The harness is asking for its own summary. Serve existing folds, but
+      // keep Bili's compression prompt and nudges out of that request.
+      const opts = compaction
+        ? { ...engine.opts, compress: { ...engine.opts.compress, injectNudge: false, injectTool: false } } : engine.opts;
       const model = parsed.model;
       const settings = resolveCompress(engine.opts.routes, undefined, model, engine.opts.compress);
       const config = resolveRequestConfig(engine.config, engine.opts.routes, undefined, model, undefined, engine.opts.compress, engine.opts.namedProviders);
@@ -82,20 +86,20 @@ export async function createNativeEngine() {
         let result;
         switch (format) {
           case 'google':
-            result = await prepareGoogle(parsed, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+            result = await prepareGoogle(parsed, opts, engine.core, config, prompts, surface.surface, engine.log, session,
               true, config.modelContextLimit, model, true, settings.visibilityMarkers ?? true, 'https://upstream.invalid', headers);
             break;
           case 'responses':
-            result = await prepareResponses(parsed, headers, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+            result = await prepareResponses(parsed, headers, opts, engine.core, config, prompts, surface.surface, engine.log, session,
               { value: sessionId, source: 'header', clientProvided: false }, true, 'https://upstream.invalid',
               config.modelContextLimit, settings.reasoning, settings.visibilityMarkers ?? true);
             break;
           case 'openai':
-            result = await prepareOpenai(parsed, headers, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+            result = await prepareOpenai(parsed, headers, opts, engine.core, config, prompts, surface.surface, engine.log, session,
               true, 'https://upstream.invalid', config.modelContextLimit, settings.reasoning, settings.visibilityMarkers ?? true);
             break;
           default:
-            result = await prepareAnthropic(parsed, headers, engine.opts, engine.core, config, prompts, surface.surface, engine.log, session,
+            result = await prepareAnthropic(parsed, headers, opts, engine.core, config, prompts, surface.surface, engine.log, session,
               true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
         }
         rememberPluginMessages(session.id, result.processedMessages, result.originalMessages, result.nudge, metadata);

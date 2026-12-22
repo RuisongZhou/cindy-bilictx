@@ -10,7 +10,8 @@ function noteStage(reason) {
   saveActivity();
   if (reason === 'incremental' || reason === 'prewarm') stages[reason]++;
 }
-function preparedReason(result, wireName, namespace) {
+function preparedReason(result, wireName, namespace, compaction) {
+  if (compaction) return 'compacting';
   if (result.state === 'disabled-by-bili') return 'disabled';
   if (result.request) {
     if (result.ranges?.length) stages.rangesOffered++;
@@ -38,6 +39,9 @@ const statusRefreshTimers = new Map();
 const activeTurns = new Map();
 const receiptCandidates = new Map();
 const latestPayloads = new Map();
+// Native compactions requested from the context popover. Display state only.
+const compactions = new Map();
+const isCompacting = sessionId => compactions.get(sessionId)?.state === 'running';
 const listeningSince = Date.now();
 const recentSessions = new Map();
 const recentEvents = [];
@@ -84,7 +88,8 @@ function turnDetails(context, recorded) {
 }
 
 function contextDetails(context, recorded) {
-  if (recorded?.preparing) return;
+  // Every reading taken before a compaction describes the old context.
+  if (recorded?.preparing || context?.compactedAt) return;
   const { window, processingMs } = context ?? {};
   // The host measures occupancy even on routes where Bili never sees a
   // request. Never combine a count from one source with another's limit.
@@ -110,6 +115,7 @@ function contextDetails(context, recorded) {
 }
 
 function compressionDetails(sessionId) {
+  if (isCompacting(sessionId)) return { state: 'unavailable', reason: 'compacting' };
   if (cindyUsageBySession.get(sessionId)?.preparing) return { state: 'waiting', reason: 'waiting-for-payload' };
   const context = contextBySession.get(sessionId);
   if (context?.compressionReason) return { state: 'unavailable', reason: context.compressionReason };
@@ -196,13 +202,13 @@ function cindyUsage(sessionId) {
 
 // Control also contains write operations. Restrict this reader to two
 // read-only probes, scoped to the companion session resolved by the caller.
+// The only write is the compaction a user confirms in the context popover.
 async function readHostState(sessionId) {
   if (!cindy.host?.capabilities) return;
   const caps = await cindy.host.capabilities();
   if (!caps?.ok) return;
   async function probe(group, name) {
-    if (!caps.hostTools?.some(service => service.group === group && service.server === 'cindy_helper' &&
-        service.available && service.tools?.includes(name))) return;
+    if (!offersTool(caps, group, name)) return;
     try {
       const reply = await cindy.host.call('cindy_helper', name, { session_id: sessionId });
       if (reply.isError) return;
@@ -217,7 +223,8 @@ async function readHostState(sessionId) {
   ]);
   const switchedAt = Math.max(Date.parse(digest?.last_route_change?.at) || 0,
     Date.parse(runtime?.last_route_change?.at) || 0);
-  const state = { switchedAt, queued: digest?.queued_count > 0 || digest?.phase === 'provisioning' || !!runtime?.pending };
+  const state = { switchedAt, queued: digest?.queued_count > 0 || digest?.phase === 'provisioning' || !!runtime?.pending,
+    active: runtime?.active === true, compactable: !!runtime && offersTool(caps, 'control', 'control_session') };
   const used = runtime?.context_tokens;
   const route = runtime?.effective;
   if (state.queued || !route || !Number.isSafeInteger(used) || used < 0) return state;
@@ -282,6 +289,8 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
     ]);
     if (state.read !== read || state.revision !== revision || state !== cindyUsageBySession.get(sessionId)) return state;
     state.historyStatus = undefined;
+    state.compactable = preparation?.compactable === true;
+    state.busy = preparation?.active === true;
     const user = page.messages.find(message => message.role === 'user' && message.sessionId === sessionId);
     const latest = latestReply(page.messages, sessionId, user);
     const snapshot = JSON.stringify([latest?.id, latest?.counts]);
@@ -304,7 +313,7 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
       ? latest.replyTo === user.clientId : latest?.at >= userAt);
     // Some routes don't emit turn events. A newer saved user turn supersedes
     // a previous Bili request, even if the model ID stayed the same.
-    const lastActivity = context?.requestAt ?? context?.turnStarted;
+    const lastActivity = context?.compactedAt ?? context?.requestAt ?? context?.turnStarted;
     const afterPayload = !payload || userAt > payload.at;
     if (afterPayload && userAt > (lastActivity ?? payload?.at)) {
       // Preserve a boundary even while an aborted turn is being retried.
@@ -458,6 +467,7 @@ async function updateUsageHistory(sessionId, sample) {
 }
 
 function forgetCompanion(sessionId) {
+  compactions.delete(sessionId);
   receiptCandidates.delete(sessionId);
   latestPayloads.delete(sessionId);
   if (views.get(sessionId)?.target.kind === 'bot') views.delete(sessionId);
@@ -513,6 +523,7 @@ function publishContext(sessionId) {
     if (!context?.source && !companionStatusSessions.has(sessionId)) return { visible: false };
     const chinese = statusLocale === 'zh-CN';
     const label = chinese ? '上下文' : 'Context';
+    if (isCompacting(sessionId)) return { title: label + (chinese ? ' · 压缩中…' : ' · Compacting…'), visible: true };
     const percent = isCount(context?.percent) ? `${context.percent}%`
       : isCount(context?.used) ? `${context.source === 'cindy' ? '' : '≈'}${compactTokens.format(context.used)} tok` : '—';
     const unavailable = compressionDetails(sessionId).reason === 'no-payload'
@@ -1101,6 +1112,128 @@ async function rpc(method,params){
   const reply=await cindy.node.request({method,params,timeoutMs:1000});
   if(!reply.ok)throw Error('Native worker unavailable');return reply.result;
 }
+
+function offersTool(caps, group, name) {
+  return caps?.ok === true && !!caps.hostTools?.some(service => service.group === group &&
+    service.server === 'cindy_helper' && service.available && service.tools?.includes(name));
+}
+
+// Claude Code and its derivatives send their summary request as an ordinary
+// turn. Only the instruction in the final user message identifies it.
+const summaryPrompt = new RegExp('Your task is to create a detailed summary of (?:the RECENT portion of )?(?:the|this) conversation' +
+  '|<analysis> block followed by a <summary> block|Wrap your summary in <summary></summary> tags', 'i');
+function isSummaryRequest(request) {
+  const last = Array.isArray(request.messages) ? request.messages.at(-1) : undefined;
+  if (last?.role !== 'user') return false;
+  const parts = Array.isArray(last.content) ? last.content : [{ type: 'text', text: last.content }];
+  return parts.some(part => part?.type === 'text' && typeof part.text === 'string' && summaryPrompt.test(part.text));
+}
+
+// A rejected call has an unknown outcome. An error result does not.
+async function callControl(name, args) {
+  const reply = await cindy.host.call('cindy_helper', name, args);
+  let value = reply.structuredContent;
+  try { value ??= JSON.parse(reply.content?.find(part => part.type === 'text')?.text ?? 'null'); } catch { /* Plain text error. */ }
+  return { ok: !reply.isError && value?.ok === true && value.session_id === args.session_id, value,
+    code: value?.errorCode ?? reply.errorCode };
+}
+
+// Claude Code accepts /compact as a turn and returns before it ends.
+async function compactionEnd(sessionId, entry) {
+  let started = false, idle = 0;
+  while (compactions.get(sessionId) === entry && Date.now() - entry.at < 11 * 60000) {
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    const { ok, value } = await callControl('get_session_runtime', { session_id: sessionId }).catch(() => ({}));
+    if (!ok) continue;
+    started ||= value.active || Date.parse(value.started_at) >= entry.at;
+    if (value.active) idle = 0;
+    else if (started) return value;
+    else if (++idle >= 5) return;
+  }
+}
+
+function finishCompaction(sessionId, entry, state, details) {
+  if (compactions.get(sessionId) !== entry) return;
+  Object.assign(entry, { state, finishedAt: Date.now() }, details);
+  if (['completed', 'ended', 'unconfirmed'].includes(state)) {
+    views.delete(sessionId);
+    receiptCandidates.delete(sessionId);
+    const { window, estimatedWindow, ...context } = contextBySession.get(sessionId) ?? {};
+    rememberContext(sessionId, { ...context, compactedAt: entry.finishedAt, compressionReason: 'compacted' });
+  }
+  recordEvent({ state: 'compaction-' + state, sessionId });
+  publishContext(sessionId);
+}
+
+async function runCompaction(sessionId, entry) {
+  const finish = (state, details) => finishCompaction(sessionId, entry, state, details);
+  let runtime;
+  try {
+    if (!offersTool(await cindy.host.capabilities(), 'control', 'control_session')) return finish('failed', { reason: 'unsupported' });
+    runtime = await callControl('get_session_runtime', { session_id: sessionId });
+  } catch { /* Nothing was sent. */ }
+  if (!runtime?.ok) return finish('failed', { reason: 'unavailable' });
+  if (runtime.value.active) {
+    cindyUsage(sessionId).busy = true;
+    return finish('failed', { reason: 'busy' });
+  }
+  // An offer or queued summary refers to the history about to be replaced.
+  views.delete(sessionId);
+  let result;
+  try {
+    result = await callControl('control_session', { session_id: sessionId, action: 'compact' });
+  } catch {
+    // The host may have started before the reply was lost. Never send again.
+    await compactionEnd(sessionId, entry);
+    return finish('unconfirmed');
+  }
+  if (!result.ok) return finish('failed', { reason: result.code === 'UNSUPPORTED_CAPABILITY' ? 'unsupported'
+    : result.code === 'SESSION_RUNNING' ? 'busy' : 'rejected' });
+  const { noop, tokensBefore, estimatedTokensAfter } = result.value.result ?? {};
+  if (noop) return finish('noop');
+  const counts = { before: tokensBefore > 0 ? tokensBefore : undefined, after: isCount(estimatedTokensAfter) ? estimatedTokensAfter : undefined };
+  if (!['claude-code', 'cc'].includes(runtime.value.effective?.harness)) return finish('completed', counts);
+  const end = await compactionEnd(sessionId, entry);
+  if (!end) return finish('unconfirmed');
+  if (end.phase === 'error') return finish('failed', { reason: 'rejected' });
+  // The end of that turn alone does not prove the summary was applied.
+  const before = runtime.value.context_tokens, after = end.context_tokens;
+  return after > 0 && after < before ? finish('completed', { before, after }) : finish('ended');
+}
+
+function compactionState(sessionId) {
+  const entry = compactions.get(sessionId);
+  const recorded = cindyUsageBySession.get(sessionId);
+  const recent = entry && (entry.state === 'running' || Date.now() - entry.finishedAt < 10 * 60000);
+  if (!recent && !recorded?.compactable) return;
+  const { state, reason, before, after } = recent ? entry : { state: 'idle' };
+  return { state, reason, before, after, busy: recorded?.busy === true };
+}
+
+async function compactContext(msg) {
+  const sessionId = msg.args?.session_context?.session_id;
+  const target = sessionId ? await cindy.targets.resolve({ session: sessionId }).catch(() => undefined) : undefined;
+  const reply = compaction => answer(msg, { content: [{ type: 'text', text: JSON.stringify({ compaction }) }] });
+  if (target?.kind !== 'bot' || !target.id || !cindy.host?.call || !cindy.host.capabilities) {
+    return reply({ state: 'failed', reason: 'unavailable' });
+  }
+  if (!isCompacting(sessionId)) {
+    const entry = { state: 'running', at: Date.now() };
+    compactions.delete(sessionId);
+    compactions.set(sessionId, entry);
+    for (const [id, item] of compactions) {
+      if (compactions.size <= 128) break;
+      if (item.state !== 'running') compactions.delete(id);
+    }
+    publishContext(sessionId);
+    const run = runCompaction(sessionId, entry);
+    // Most engines reply after the summary finishes, which can take minutes.
+    // The popover may close meanwhile and reads the outcome when reopened.
+    await Promise.race([run, new Promise(resolve => setTimeout(resolve, 1000))]);
+  }
+  return reply(compactionState(sessionId));
+}
+
 async function handle(msg, payload){
   if(msg.type==='tool-call'){
     if (msg.tool === 'status') {
@@ -1152,7 +1285,8 @@ async function handle(msg, payload){
       const context = contextBySession.get(sessionId);
       const details = { turn: turnDetails(context, recorded), context: contextDetails(context, recorded),
         history: showHistory(usageHistory(sessionId, recorded)), historyStatus: recorded?.historyStatus,
-        compression: msg.args?.view === 'context' ? compressionDetails(sessionId) : undefined };
+        compression: msg.args?.view === 'context' ? compressionDetails(sessionId) : undefined,
+        compaction: msg.args?.view === 'context' ? compactionState(sessionId) : undefined };
       return answer(msg, { content: [{ type: 'text', text: JSON.stringify(details) }] });
     }
     const sessionId = msg.args?.session_context?.session_id;
@@ -1223,13 +1357,16 @@ async function handle(msg, payload){
     const wireToolSummary=googleSchema?.required?.includes('toolSummary')===true;
     const prior=views.get(sessionId);
     const match = prior?.target.kind === target.kind && prior.target.id === target.id && !routeChanged(prior.route, route);
-    const pending = wireName && match && prior.format === format && Date.now()-prior.created < 60000
+    // Bili stands aside while the harness writes its own summary, whether the
+    // user requested it here or the harness started it near its limit.
+    const compaction = isCompacting(sessionId) || isSummaryRequest(request);
+    const pending = !compaction && wireName && match && prior.format === format && Date.now()-prior.created < 60000
       ? prior.pending : undefined;
-    if (wireName || !match) views.delete(sessionId);
+    if (compaction || wireName || !match) views.delete(sessionId);
     const label = typeof target.label === 'string' ? target.label.slice(0, 96) : undefined;
     const id = crypto.randomUUID();
     const metadata = JSON.stringify({sessionId,target:{kind:target.kind,id:target.id,label},wireName,
-      wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,pending});
+      wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,pending,compaction});
     // Both fragments are JSON.stringify output. Reuse the size-checked body.
     const text = metadata.slice(0,-1) + ',"request":' + serialized + '}';
     for(let offset=0;offset<text.length;offset+=16000){
@@ -1238,7 +1375,7 @@ async function handle(msg, payload){
     }
     if(Date.now()+40>=msg.deadline)throw Error('Deadline');
     const result=await wait(rpc('bridge/prepare',{id}));
-    const reason = preparedReason(result, wireName, params.namespace);
+    const reason = preparedReason(result, wireName, params.namespace, compaction);
     noteStage(reason);
     stats.nudgeOutcome = result.nudgeOutcome;
     stats.growthThreshold = result.growthThreshold;
@@ -1259,6 +1396,7 @@ async function handle(msg, payload){
       () => {
         recordRequest(sessionId, target, request, result, result.state);
         if (latestPayloads.get(sessionId) !== payload) return;
+        if (compaction) return target.kind === 'bot' ? rememberBypass(sessionId, payload, route, reason) : rememberContext(sessionId);
         if (result.request && result.nativeSessionId) {
           for (const [key,view] of views) if (Date.now()-view.created >= 60000) views.delete(key);
           views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:Date.now(),route,
@@ -1363,6 +1501,9 @@ cindy.onHostMessage(msg=>{
   }
   if (msg.type !== 'tool-call') return;
   if (msg.tool === 'read_turn_usage' || msg.tool === 'status') return handle(msg);
+  // The engine sends its summary request before this call can finish. Waiting
+  // in the payload queue would hold that request until its deadline.
+  if (msg.tool === 'compact_context') return compactContext(msg);
   const next=queue.then(()=>handle(msg));queue=next.catch(()=>{});return next;
 });
 if (cindy.ui) {

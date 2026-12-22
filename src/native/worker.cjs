@@ -44,8 +44,11 @@ const configDirectory=process.env.XDG_CONFIG_HOME||path.join(initialHome,'.confi
 const originalDataRoot=process.env.BILLION_CANDY_TEST_ROOT||path.join(initialHome,'.local','share','billion-candy');
 let owner,root,namespace,lineage,migration,api,manager,queue=Promise.resolve(),diagnosticQueue=Promise.resolve();
 const progress=phase=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'component-progress',params:{phase}})+'\n');
-function fingerprints(messages){return messages.map(({cache_control,...m})=>hash(JSON.stringify({...m,
-  ...(Array.isArray(m.content)?{content:m.content.map(({cache_control,...part})=>part)}:{})})));}
+// Claude Code turns its last string message into a cached text block, then back
+// into a string on the next request. Fingerprint both as the same content.
+function fingerprints(messages,blocks=true){return messages.map(({cache_control,...m})=>hash(JSON.stringify({...m,
+  ...(Array.isArray(m.content)?{content:m.content.map(({cache_control,...part})=>part)}:
+    blocks&&typeof m.content==='string'?{content:[{type:'text',text:m.content}]}:{})})));}
 function selectOwner(key,runtimeNamespace){
   if(!ownerKeyPattern.test(key??''))throw Error('Invalid private owner key');
   if(owner&&owner!==key)throw Error('Owner boundary changed');
@@ -377,7 +380,7 @@ async function dispatch(method,params){
   }
   if(method!=='bridge/prepare')throw Error('Unknown method');
   const upload=uploads.get(params.id);uploads.delete(params.id);if(!upload)throw Error('Missing upload');
-  const {sessionId,target,wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway,googleSdk,request,pending}=JSON.parse(upload.text);
+  const {sessionId,target,wireName:offeredName,wireNamespace,wireCustom,wireToolSummary,deferredGateway,googleSdk,request,pending,compaction}=JSON.parse(upload.text);
   if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
   usageOffers.delete(sessionId);
@@ -388,15 +391,30 @@ async function dispatch(method,params){
   const responses=receipt.format==='responses'&&receipt.canPrepareResponses===true;
   const chat=receipt.format==='openai'&&receipt.canPrepareOpenAIChat===true;
   const google=receipt.format==='google'&&receipt.canPrepareGoogle===true;
-  if((receipt.format!=='anthropic'&&!responses&&!chat&&!google)||!wireName||namespace===undefined)return observed('received',0);
+  if((receipt.format!=='anthropic'&&!responses&&!chat&&!google)||(!offeredName&&!compaction)||namespace===undefined)return observed('received',0);
   if(request.previous_response_id||request.conversation)return observed('received',0);
+  // Older adapters would add a compression nudge to the harness's own summary
+  // request. Leave that request untouched until the bundled one is activated.
+  if(compaction&&!(manager.status().adapterVersion>=8))return observed('received',0);
   // Keep the existing canonical keys and store individually enabled tasks separately.
   const scope=scopeKey(sessionId,target,receipt.format);
   const file=path.join(manager.dataRoot,'anchors',scope+'.json');
   const conversation=google?request.contents:responses?request.input:undefined;
   const prints=conversation?conversation.map(item=>hash(JSON.stringify(item))):fingerprints(request.messages);
   const prior=read(file);
-  const same=prior?.fingerprints?.every((value,i)=>value===prints[i]);
+  // Anchors saved before 0.3.6 hashed string content as it was sent.
+  const earlier=conversation?prints:fingerprints(request.messages,false);
+  // Claude Code appends its summary prompt to a trailing user message. Compare
+  // that message without the prompt so the folds before it still match.
+  const last=compaction&&!conversation?request.messages.at(-1):undefined;
+  const unprompted=Array.isArray(last?.content)&&last.content.length>1
+    ?fingerprints([{...last,content:last.content.slice(0,-1)}])[0]:undefined;
+  const same=prior?.fingerprints?.every((value,i)=>value===prints[i]||value===earlier[i]||
+    (unprompted!==undefined&&i===prints.length-1&&value===unprompted));
+  // A summary request may omit its tools. Its history still names the gateway
+  // used when these messages were prepared.
+  const wireName=offeredName??(receipt.format==='anthropic'?prior?.wireName:undefined);
+  if(compaction&&(!same||!wireName))return observed('received',0);
   const generation=same?prior.generation:randomUUID();
   const binding='cindy-'+hash(JSON.stringify([scope,generation]));
   let outcome;
@@ -448,13 +466,15 @@ async function dispatch(method,params){
   const note=inspect+
     'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');
-  const transport={tools:nativeRequest.tools,note};
-  if(responses)body.instructions=[body.instructions,note].filter(Boolean).join('\n\n');
-  if(chat)body.messages.unshift({role:'system',content:note});
-  if(google)body.systemInstruction={...body.systemInstruction,parts:[...(body.systemInstruction?.parts??[]),{text:note}]};
+  const transport=compaction?undefined:{tools:nativeRequest.tools,note};
+  if(!compaction&&responses)body.instructions=[body.instructions,note].filter(Boolean).join('\n\n');
+  if(!compaction&&chat)body.messages.unshift({role:'system',content:note});
+  if(!compaction&&google)body.systemInstruction={...body.systemInstruction,parts:[...(body.systemInstruction?.parts??[]),{text:note}]};
   const label=typeof target.label==='string'?target.label.trim().slice(0,96):undefined;
   migration.markUsed();
-  const view=await api.prepare({sessionId:binding,request:body,transport,label,format:receipt.format});
+  const view=await api.prepare({sessionId:binding,request:body,transport,label,format:receipt.format,compaction});
+  // Without a fold there is nothing to preserve. Send the original request.
+  if(compaction&&!view.blocks)return observed('received',0);
   if(google){
     restoreGoogleCalls(view.request,wireName,originalGoogleCalls);
     view.request={...request,contents:view.request.contents,...(googleSdk
@@ -470,9 +490,13 @@ async function dispatch(method,params){
   }else{
     view.request.tools=request.tools;
     rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway,historicalCalls);
-    view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
+    if(!compaction)view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
   }
-  await api.flush();atomic(file,{generation,fingerprints:prints});
+  await api.flush();
+  // The summary prompt is not part of the conversation. If the harness fails
+  // or cancels, the next turn must still match the folds prepared before it.
+  if(compaction)return {...view,...observed('folded',view.blocks),nativeSessionId:binding,outcome:null};
+  atomic(file,{generation,fingerprints:prints,wireName});
   if(manager.status().adapterVersion >= 6) {
     usageOffers.set(sessionId,{binding,format:receipt.format,requestId:params.id,epoch:manager.epoch});
     if(usageOffers.size>128)usageOffers.delete(usageOffers.keys().next().value);
