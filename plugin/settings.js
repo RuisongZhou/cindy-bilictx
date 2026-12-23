@@ -145,6 +145,7 @@ const strings = {
     updated: version => '已启用 Bili 引擎 v' + version + '。',
     ahead: latest => '当前版本高于上游最新稳定版（' + latest + '）。',
     checkFailed: '无法检查更新，请稍后重试。',
+    checkLimited: time => 'GitHub 的查询次数暂时用完了（使用代理时会与他人共用），请' + (time ? '在 ' + time + ' 后' : '稍后') + '重试。当前版本可正常使用。',
     failed: '操作未完成，请稍后重试。',
     reverted: '已恢复所选本地版本。',
     automaticRollback: '新版本启动或运行异常，已自动回退到可用版本。',
@@ -306,6 +307,7 @@ const strings = {
     updated: version => 'Bili Engine v' + version + ' is now active.',
     ahead: latest => 'Current version is newer than the latest stable release (' + latest + ').',
     checkFailed: 'Could not check for updates. Please try again.',
+    checkLimited: time => 'GitHub has reached its lookup limit for this network, which is shared when you use a proxy. Try again ' + (time ? 'after ' + time : 'later') + '. Your current version still works.',
     failed: 'Operation did not complete. Please try again.',
     reverted: 'Restored the selected local version.',
     automaticRollback: 'The newer component failed to start or run. A working version was restored.',
@@ -1301,7 +1303,9 @@ async function init() {
         if (!releaseDate.hidden) releaseDate.textContent = date.format(published);
         releaseDetails.hidden = false;
       }
-      if (!result.ok) {
+      if (result.limited) {
+        setNotice(labels.checkLimited(result.retryAt && clock.format(result.retryAt)), 'info');
+      } else if (!result.ok) {
         setNotice(labels.checkFailed, 'error');
       } else if (result.installable) {
         setNotice(labels.newer(result.tag), 'info');

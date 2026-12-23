@@ -432,7 +432,7 @@ async function dispatch(method,params){
   }
   if(method!=='bridge/prepare')throw Error('Unknown method');
   const upload=uploads.get(params.id);uploads.delete(params.id);if(!upload)throw Error('Missing upload');
-  const {sessionId,target,wireName:offeredName,wireNamespace,wireCustom,wireToolSummary,deferredGateway,googleSdk,request,pending,compaction}=JSON.parse(upload.text);
+  const {sessionId,target,wireName:offeredName,wireNamespace,wireCustom,wireToolSummary,deferredGateway,googleSdk,request,pending,compaction,contextLimit}=JSON.parse(upload.text);
   if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
   usageOffers.delete(sessionId);
@@ -530,7 +530,10 @@ async function dispatch(method,params){
   if(!compaction&&google)body.systemInstruction={...body.systemInstruction,parts:[...(body.systemInstruction?.parts??[]),{text:note}]};
   const label=typeof target.label==='string'?target.label.trim().slice(0,96):undefined;
   migration.markUsed();
-  const view=await api.prepare({sessionId:binding,request:body,transport,label,format:receipt.format,compaction});
+  const view=await api.prepare({sessionId:binding,request:body,transport,label,format:receipt.format,compaction,contextLimit});
+  // Older adapters fold against Bili's assumed 200K and report it as the window.
+  if(view.context&&!(manager.status().adapterVersion>=9)&&manager.config?.compress?.modelContextLimit===undefined)
+    view.context.windowLimit=contextLimit;
   // Without a fold there is nothing to preserve. Send the original request.
   if(compaction&&!view.blocks)return observed('received',0);
   if(google){

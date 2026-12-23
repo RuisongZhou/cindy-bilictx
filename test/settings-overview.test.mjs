@@ -6,7 +6,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 
 const script = fs.readFileSync(new URL('../plugin/settings.js', import.meta.url), 'utf8');
 
-async function openSettings(locale, overview, usage, session, dashboard) {
+async function openSettings(locale, overview, usage, session, dashboard, replies = {}) {
   const nodes = new Map();
   const element = id => ({
     id, style: {}, dataset: {}, children: [], attrs: {}, value: '',
@@ -30,11 +30,11 @@ async function openSettings(locale, overview, usage, session, dashboard) {
   };
   class BroadcastChannel {
     postMessage({type,reqId}) {
-      const reply = type === 'native-sessions'
+      const reply = replies[type] ?? (type === 'native-sessions'
         ? {ok:true,result:{total:1,unfilteredTotal:1,pageSize:20,sessions:[session]}}
         : type === 'native-session-detail' ? {ok:true,result:session}
         : type === 'measured-overview' ? {ok:!!usage,usage} : type === 'native-overview' ? {ok:!!overview, overview}
-        : {ok:true, stats:{stages:{}}, sessions:[], protocols:[], events:[], ...dashboard};
+        : {ok:true, stats:{stages:{}}, sessions:[], protocols:[], events:[], ...dashboard});
       queueMicrotask(() => this.onmessage({data:{from:'brain',reqId,...reply}}));
     }
   }
@@ -137,3 +137,19 @@ test('setup steps replace the zeros only until Bili has seen a chat',async()=>{
   // Unreadable history is a problem to report, not a first use.
   assert.deepEqual(panes(await open({received:0,stages:{},historyAvailable:false})),[true,false,false,false]);
 });
+
+for (const [locale, limited, plain] of [['zh-CN',/查询次数暂时用完.*在 .+ 后重试/,/无法检查更新/],['en',/lookup limit.*after .+\./,/Could not check/]]) {
+  test(locale+' update check explains a used-up GitHub allowance',async()=>{
+    const answer = {ok:false,limited:true,retryAt:1_798_006_770_000};
+    const find = await openSettings(locale,null,null,null,null,{'check-upstream':answer});
+    await tick();
+    find('#check').click();
+    for (let i=0;i<10;i++) await tick();
+    assert.match(find('#operation').textContent,limited);
+    assert.equal(find('#operation').dataset.tone,'info');
+    delete answer.limited;
+    find('#check').click();
+    for (let i=0;i<10;i++) await tick();
+    assert.match(find('#operation').textContent,plain);
+  });
+}

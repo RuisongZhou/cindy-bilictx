@@ -52,15 +52,16 @@ test('formal package: native folding in main chats and individually selected tas
     const range=prepared.ranges[0];
     assert(range,'Native range not offered');
     assert(prepared.context.windowTokens>0);
-    assert(prepared.context.windowLimit>0);
+    // Cindy did not report a window here, so none may be shown.
+    assert.equal(prepared.context.windowLimit,undefined);
     assert.equal(prepared.context.compressedTokens,0);
     assert.deepEqual(prepared.context.recentFolds,[]);
     const initialStatus=host.contributions.get('canonical');
     assert.equal(initialStatus.visible,true);
-    assert.match(initialStatus.title,/^上下文 \d+%$/);
+    assert.match(initialStatus.title,/^上下文 ≈[\d.]+K tok$/);
     const initialContext = (await readUsage(host)).context;
     assert.equal(initialContext.used, prepared.context.windowTokens);
-    assert.equal(initialContext.limit, prepared.context.windowLimit);
+    assert.equal(initialContext.limit, undefined);
     assert.equal(initialContext.compressed, 0);
     const content=JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'FORMAL_NATIVE_SUMMARY: Artificial modules were reviewed and their generated checks completed. Preserve the latest exchange and continue.'}]);
     const before=host.nodeCalls.length;
@@ -91,7 +92,7 @@ test('formal package: native folding in main chats and individually selected tas
     assert(!JSON.stringify(liveOverview).includes('FORMAL_NATIVE_SUMMARY'));
     const foldedStatus=host.contributions.get('canonical');
     const foldedMetrics = (await readUsage(host)).context;
-    assert.equal(foldedStatus.title, `上下文 ${foldedMetrics.percent}%`);
+    assert.match(foldedStatus.title, /^上下文 ≈[\d.]+K tok/);
     assert.equal(foldedMetrics.processingMs, prepared.processingMs + foldedReply.processingMs);
     assert.equal(foldedMetrics.compressed, foldedContext.compressedTokens);
     assert.deepEqual(foldedMetrics.recentFolds, [fold]);

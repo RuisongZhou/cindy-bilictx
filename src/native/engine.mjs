@@ -64,7 +64,7 @@ export async function createNativeEngine() {
       return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens,
         canPrepareResponses,canPrepareOpenAIChat,canPrepareGoogle};
     },
-    async prepare({ sessionId, request, transport, label, format = 'anthropic', compaction = false }) {
+    async prepare({ sessionId, request, transport, label, format = 'anthropic', compaction = false, contextLimit }) {
       const parsed = structuredClone(request);
       // The harness is asking for its own summary. Serve existing folds, but
       // keep Bili's compression prompt and nudges out of that request.
@@ -72,7 +72,17 @@ export async function createNativeEngine() {
         ? { ...engine.opts, compress: { ...engine.opts.compress, injectNudge: false, injectTool: false } } : engine.opts;
       const model = parsed.model;
       const settings = resolveCompress(engine.opts.routes, undefined, model, engine.opts.compress);
-      const config = resolveRequestConfig(engine.config, engine.opts.routes, undefined, model, undefined, engine.opts.compress, engine.opts.namedProviders);
+      // Cindy knows the window of the model behind this chat. Bili otherwise
+      // assumes 200K, which is a safe basis for folding but not a fact to show.
+      const native = Number.isSafeInteger(contextLimit) && contextLimit > 0 ? contextLimit : undefined;
+      const resolved = resolveRequestConfig(engine.config, engine.opts.routes, undefined, model, native, engine.opts.compress, engine.opts.namedProviders);
+      // Near the limit Bili cuts the middle out of long older messages. Without
+      // a billed sample it judges that from an upper-bound estimate, far too
+      // early, and the harness compacts before the real limit anyway. Leave
+      // the text whole unless the user set this threshold themselves.
+      const config = settings.emergencyThresholdPercent === undefined
+        ? { ...resolved, truncate: { ...resolved.truncate, threshold: Number.MAX_SAFE_INTEGER } } : resolved;
+      const windowLimit = native !== undefined || typeof settings.modelContextLimit === 'number' ? config.modelContextLimit : undefined;
       const surface = resolveCompressSurfaceDetailed(settings);
       const session = await getSessionAsync(sessionId, { protocol: format, label: 'Cindy authorized companion' });
       session.metadata.pluginAgent = 'cindy';
@@ -117,7 +127,7 @@ export async function createNativeEngine() {
           const after = countSystemAndToolsTokens(servedSystem, transport.tools);
           context = {
             windowTokens: Math.max(0, estimate - before + after),
-            windowLimit: config.modelContextLimit,
+            windowLimit,
             compressedTokens: session.state.stats.tokensCompressed,
           };
           try {
@@ -136,7 +146,8 @@ export async function createNativeEngine() {
               at, originalTokens: s, summaryTokens: sigma,
             }));
             if (typeof model === 'string' && model) session.metadata.lastModel = model;
-            session.metadata.effectiveContextLimit = config.modelContextLimit;
+            if (windowLimit) session.metadata.effectiveContextLimit = windowLimit;
+            else delete session.metadata.effectiveContextLimit;
             recordContextObservation(session, context.windowTokens, 'estimate');
           } catch {
             // A ledger or breakdown failure leaves the original request and

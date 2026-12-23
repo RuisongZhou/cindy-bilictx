@@ -617,6 +617,10 @@ test('an older adapter leaves the harness summary request untouched', async () =
     const host = createHost({worker,resolveSession:id=>({kind:'task',id})});
     const raw = request();
     assert.equal((await host.emit(payloadEvent('task',raw,{deadlineMs:8000})))[0].action,'transform');
+    // It reports an assumed 200K, which must not be shown as the model's window.
+    const {context} = host.nodeReplies.find(entry => entry.method === 'bridge/prepare').reply.result;
+    assert(context.windowTokens > 0);
+    assert.equal(context.windowLimit,undefined);
     const compact = structuredClone(raw);
     compact.messages.push({role:'user',content:'Your task is to create a detailed summary of the conversation so far.'});
     assert.equal((await host.emit(payloadEvent('task',compact,{deadlineMs:8000})))[0].action,'allow');

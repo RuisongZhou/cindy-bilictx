@@ -216,6 +216,59 @@ function modelSupplier(runtime, since) {
   return { since, name: name || undefined };
 }
 
+// A request carries the model name sent upstream, which can lack the source
+// prefix or the [1m] suffix of Cindy's own ID. Two different prefixes are two
+// sources whose windows can differ, so those never match.
+function sameModel(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const [x, y] = [a, b].map(id => id.replace(/\[[^\]]*\]$/, ''));
+  return x === y || x.endsWith('/' + y) || y.endsWith('/' + x);
+}
+
+// Trust a window only when Cindy reports it for the model that is in use.
+function reportedWindow(capacity, model) {
+  const limit = capacity?.current_window;
+  if (capacity?.available === true && Number.isSafeInteger(limit) && limit > 0 && sameModel(model, capacity.model)) return limit;
+}
+
+async function readHost(caps, sessionId, group, name) {
+  if (!offersTool(caps, group, name)) return;
+  try {
+    const reply = await cindy.host.call('cindy_helper', name, { session_id: sessionId });
+    if (reply.isError) return;
+    const value = reply.structuredContent ?? JSON.parse(reply.content?.find(part => part.type === 'text')?.text ?? 'null');
+    if (value?.ok && value.session_id === sessionId) return value;
+  } catch { /* Older hosts may support only a subset of the probes. */ }
+}
+
+// Bili folds relative to the model's window. The user can switch models or
+// resize the window at any time, so ask on every request. Cindy allows a hook
+// one second per request: only the first request for a model waits, briefly,
+// and later ones use the last answer while it refreshes.
+const modelWindows = new Map(), latestWindowLookup = new Map();
+async function modelWindow(sessionId, route) {
+  if (!cindy.host?.capabilities || !route?.model) return;
+  const { model, providerId } = route;
+  const known = modelWindows.get(sessionId);
+  const lookup = (async () => {
+    const capacity = await readHost(await cindy.host.capabilities(), sessionId, 'control', 'get_session_context_window');
+    // Some request routes leave the provider empty.
+    const limit = !providerId || providerId === capacity?.provider_id ? reportedWindow(capacity, model) : undefined;
+    // A late answer about the previous model must not replace a newer one.
+    if (latestWindowLookup.get(sessionId) !== lookup) return limit;
+    modelWindows.delete(sessionId);
+    if (limit) modelWindows.set(sessionId, { model, providerId, limit });
+    if (modelWindows.size > 128) modelWindows.delete(modelWindows.keys().next().value);
+    return limit;
+  })().catch(() => {});
+  latestWindowLookup.delete(sessionId);
+  latestWindowLookup.set(sessionId, lookup);
+  if (latestWindowLookup.size > 128) latestWindowLookup.delete(latestWindowLookup.keys().next().value);
+  if (known?.model === model && known.providerId === providerId) return known.limit;
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(resolve, 250); });
+  return Promise.race([lookup, late]).finally(() => clearTimeout(timer));
+}
 // Control also contains write operations. Restrict this reader to two
 // read-only probes, scoped to the companion session resolved by the caller.
 // The only write is the compaction a user confirms in the context popover.
@@ -223,15 +276,7 @@ async function readHostState(sessionId) {
   if (!cindy.host?.capabilities) return;
   const caps = await cindy.host.capabilities();
   if (!caps?.ok) return;
-  async function probe(group, name) {
-    if (!offersTool(caps, group, name)) return;
-    try {
-      const reply = await cindy.host.call('cindy_helper', name, { session_id: sessionId });
-      if (reply.isError) return;
-      const value = reply.structuredContent ?? JSON.parse(reply.content?.find(part => part.type === 'text')?.text ?? 'null');
-      if (value?.ok && value.session_id === sessionId) return value;
-    } catch { /* Older hosts may support only a subset of the probes. */ }
-  }
+  const probe = (group, name) => readHost(caps, sessionId, group, name);
   const [digest, runtime, capacity] = await Promise.all([
     probe('history', 'get_task_digest'),
     probe('control', 'get_session_runtime'),
@@ -250,11 +295,9 @@ async function readHostState(sessionId) {
   // A route switch can precede the next turn. Its initial counter may still
   // belong to the previous route, even after the queued input disappears.
   if (switchedAt && !(started >= switchedAt)) return state;
-  const limit = capacity?.current_window;
-  const matched = capacity?.available === true && Number.isSafeInteger(limit) && limit > 0 &&
-    route.model && route.model === capacity.model && route.harness && route.harness === capacity.harness &&
-    (route.provider_id ?? null) === (capacity.provider_id ?? null);
-  state.measurement = { source:'cindy', used, ...(matched ? {limit, percent:Math.round(100 * used / limit)} : {}) };
+  const limit = route.harness && route.harness === capacity?.harness && route.model === capacity.model &&
+    (route.provider_id ?? null) === (capacity.provider_id ?? null) ? reportedWindow(capacity, route.model) : undefined;
+  state.measurement = { source:'cindy', used, ...(limit ? {limit, percent:Math.round(100 * used / limit)} : {}) };
   state.route = { model:route.model, providerId:route.provider_id };
   state.started = started;
   state.completed = runtime.phase === 'completed' && !runtime.active;
@@ -1420,6 +1463,7 @@ async function handle(msg, payload){
       recordRequest(sessionId, target, request, undefined, stats.state);
       return allow(msg.hookId);
     }
+    const windowLookup=modelWindow(sessionId,route);
     const cfg=await wait(settings());
     const params=await wait(runtimeParams(cfg));
     if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
@@ -1453,8 +1497,9 @@ async function handle(msg, payload){
       ? prior.pending : undefined;
     if (compaction || wireName || !match) views.delete(sessionId);
     const label = typeof target.label === 'string' ? target.label.slice(0, 96) : undefined;
+    const contextLimit = await wait(windowLookup);
     const id = crypto.randomUUID();
-    const metadata = JSON.stringify({sessionId,target:{kind:target.kind,id:target.id,label},wireName,
+    const metadata = JSON.stringify({sessionId,contextLimit,target:{kind:target.kind,id:target.id,label},wireName,
       wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,pending,compaction});
     // Both fragments are JSON.stringify output. Reuse the size-checked body.
     const text = metadata.slice(0,-1) + ',"request":' + serialized + '}';
@@ -1785,6 +1830,17 @@ channel.onmessage = async ({ data }) => {
       headers: { Accept: 'application/vnd.github+json' },
       timeoutMs: 10000,
     });
+    // GitHub counts anonymous lookups per public IP, so people behind the same
+    // proxy share one hourly allowance and can find it already used up.
+    const headers = reply.headers ?? {};
+    if (reply.ok && (reply.status === 429 ||
+        reply.status === 403 && (headers['x-ratelimit-remaining'] === '0' || headers['retry-after']))) {
+      const wait = Number(headers['retry-after']) * 1000;
+      const reset = Number(headers['x-ratelimit-reset']) * 1000;
+      const retryAt = wait > 0 ? Date.now() + wait : reset > Date.now() ? reset : undefined;
+      respond({ ok: false, limited: true, retryAt, error: 'GitHub rate limit' });
+      return;
+    }
     if (!reply.ok || reply.status !== 200) throw new Error('GitHub HTTP ' + (reply.status ?? 'unknown'));
     const release = JSON.parse(reply.body);
     if (release.draft || release.prerelease || !stableTag.test(release.tag_name)) {
