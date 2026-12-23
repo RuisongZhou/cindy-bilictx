@@ -213,7 +213,7 @@ for (const [name,after,phase,expected] of [
   await tick();
   const result = await f.state();
   assert.equal(result.state,expected);
-  assert.equal(result.after,expected==='completed'?after:undefined);
+  assert.equal(result.after,undefined,'the first reading leaves out the system prompt and tools');
   assert.equal(f.calls.length,1);
 });
 

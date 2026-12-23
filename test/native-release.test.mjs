@@ -272,8 +272,8 @@ const instances = [
 ];
 const assertWireTarget = (history, expected) => assert.match(JSON.stringify(history).replaceAll('\\', ''), expected);
 
-for (const {instanceId, wireTarget, historyNamespace} of instances) {
-  test(`${instanceId}: Anthropic preserves historical Cindy calls while targeting the running instance`, async t => {
+for (const {instanceId, wireTarget, historyNamespace} of instances) for (const onDemand of [false, true]) {
+  test(`${instanceId}: Anthropic preserves historical Cindy calls while targeting the running instance${onDemand ? ' through call_tool' : ''}`, async t => {
     const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-anthropic-'));
     const config = path.join(directory, 'config');
     fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
@@ -281,9 +281,9 @@ for (const {instanceId, wireTarget, historyNamespace} of instances) {
     const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
       BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
     t.after(async () => { await worker.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
-    const gateway = 'mcp__cindy__ghost_call';
+    const gateway = onDemand ? 'mcp__cindy__call_tool' : 'mcp__cindy__ghost_call';
     const request = { ...textConversation(), tools: [{ name: gateway, input_schema: {
-      type: 'object', properties: { ghost_id: { type: 'string' }, tool: { type: 'string' } },
+      type: 'object', properties: onDemand ? { name: { type: 'string' }, args: { type: 'object' } } : { ghost_id: { type: 'string' }, tool: { type: 'string' } },
     } }] };
     const host = createHost({worker,instanceId,resolveSession:id=>({kind:'task',id})});
     const send = async body => (await host.emit(payloadEvent('anthropic-task',body,{deadlineMs:5000})))[0];
@@ -293,7 +293,8 @@ for (const {instanceId, wireTarget, historyNamespace} of instances) {
     const [range] = host.nodeReplies.at(-1).reply.result.ranges;
     const content = JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'NAMESPACE_FOLD checks passed.'}]);
     await host.emit({type:'tool-call',tool:'compress',callId:randomUUID(),args:{content,session_context:{session_id:'anthropic-task'}}});
-    const historical = {type:'tool_use',id:'toolu_history',name:gateway,input:invokeGhost(content,false,historyNamespace)};
+    const historical = {type:'tool_use',id:'toolu_history',name:gateway,
+      input:onDemand?{name:'ghost_call',args:invokeGhost(content,false,historyNamespace)}:invokeGhost(content,false,historyNamespace)};
     const folded = await send({...request,messages:[...request.messages,
       {role:'assistant',content:[historical]},
       {role:'user',content:[{type:'tool_result',tool_use_id:historical.id,content:'Pending'}]},
@@ -305,7 +306,8 @@ for (const {instanceId, wireTarget, historyNamespace} of instances) {
 }
 
 for (const {instanceId, wireTarget, historyNamespace} of instances)
-for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { pi: true }, { grok: true }, { exec: true }]) test(`${instanceId}: Responses folds ${grok ? 'Grok' : pi ? 'Pi' : 'Codex'} history with ${exec ? 'exec' : namespace ? 'a namespaced gateway' : 'a flat gateway'}`, async () => {
+for (const onDemand of [false, true])
+for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { pi: true }, { grok: true }, { exec: true }]) test(`${instanceId}: Responses folds ${grok ? 'Grok' : pi ? 'Pi' : 'Codex'} history with ${exec ? 'exec' : namespace ? 'a namespaced gateway' : 'a flat gateway'}${onDemand ? ' through call_tool' : ''}`, async () => {
   const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-responses-'));
   const config = path.join(directory, 'config');
   fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
@@ -314,9 +316,10 @@ for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { 
     BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
   const host = createHost({ worker, instanceId, resolveSession: () => ({ kind: 'bot', id: 'codex-bot' }) });
   const { model, messages } = textConversation(35);
-  const gateway = exec ? 'exec' : grok ? 'use_tool' : pi ? 'cindy_mcp_call_tool' : namespace ? 'ghost_call' : 'mcp__cindy__ghost_call';
+  const cindyTool = onDemand ? 'call_tool' : 'ghost_call';
+  const gateway = exec ? 'exec' : grok ? 'use_tool' : pi ? 'cindy_mcp_call_tool' : namespace ? cindyTool : 'mcp__cindy__' + cindyTool;
   const gatewayTool = { type: 'function', name: gateway, parameters: { type: 'object', properties: {
-    ghost_id: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' },
+    ...(onDemand ? { name: { type: 'string' } } : { ghost_id: { type: 'string' }, tool: { type: 'string' } }), args: { type: 'object' },
   } } };
   const grokTools = [
     { type: 'function', name: 'search_tool', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
@@ -361,9 +364,10 @@ for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { 
       args: { content, session_context: { session_id: 'codex-main' } } }))[0];
     assert.equal(pending.result.status, 'pending');
     if (grok) assert.equal((await send({ ...request, tools: [] })).action, 'allow');
-    const target = invokeGhost(content, pi, historyNamespace);
-    const args = exec ? { input: `text(await tools.mcp__cindy__ghost_call(${JSON.stringify(target)}));` }
-      : grok ? { tool_name: 'cindy__ghost_call', tool_input: target } : target;
+    const ghost = invokeGhost(content, false, historyNamespace);
+    const target = onDemand ? { name: 'ghost_call', args: ghost } : ghost;
+    const args = exec ? { input: `text(await tools.mcp__cindy__${cindyTool}(${JSON.stringify(target)}));` }
+      : grok ? { tool_name: 'cindy__' + cindyTool, tool_input: target } : pi ? { server: 'cindy', tool: cindyTool, args: target } : target;
     const other = { type: 'function_call', name: 'exec', call_id: 'call_other', arguments: JSON.stringify({input:'text("other fixture")'}) };
     const output = { type: 'function_call_output', call_id: 'call_fixture', output: JSON.stringify(pending.result) };
     if (exec) {
@@ -414,7 +418,12 @@ test('Claude ToolSearch can offer compression before the Cindy gateway is loaded
     BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
   const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'claude-bot' }) });
   const body = textConversation();
-  const inventory = { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nThe following deferred tools are now available via ToolSearch.\n\nmcp__cindy__ghost_call\n</system-reminder>' }] };
+  const reminder = gateway => ({ role: 'user', content: [{ type: 'text', text: `<system-reminder>\nThe following deferred tools are now available via ToolSearch.\n\n${gateway}\n</system-reminder>` }] });
+  // Captured from Claude Code 2.1.355, shortened.
+  const listing = gateway => 'You are powered by the model fixture.\n\nThe following deferred tools are now available via ToolSearch. ' +
+    'Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query "select:<name>[,<name>...]" to load tool schemas before calling them:\n' +
+    `CronCreate\n${gateway}\nmcp__cindy__ghost_info\n\nAvailable agent types for the Agent tool:\n- claude: Catch-all.`;
+  const inventory = reminder('mcp__cindy__ghost_call');
   const search = { name: 'ToolSearch', input_schema: { type: 'object', properties: { query: { type: 'string' } } } };
   const request = { ...body, tools: [search], messages: [inventory, ...body.messages] };
   const send = async (request, agentKind = 'claude-code') => {
@@ -430,6 +439,26 @@ test('Claude ToolSearch can offer compression before the Cindy gateway is loaded
     assert.match(JSON.stringify(first.request.system), /select:mcp__cindy__ghost_call/);
     assert.deepEqual(first.request.tools, [search]);
     assert.match(JSON.stringify(first.request.messages), /The following deferred tools are now available via ToolSearch/);
+    const announced = (...texts) => ({ ...request, messages: [body.messages[0],
+      ...texts.map((text, i) => ({ role: 'system', content: i % 2 ? text : [{ type: 'text', text }] })), ...body.messages.slice(1)] });
+    for (const gateway of ['mcp__cindy__ghost_call', 'mcp__cindy__call_tool']) {
+      for (const [index, shape] of [announced(listing(gateway)), announced('Synthetic note.', listing(gateway)),
+        { ...request, messages: [reminder(gateway), ...body.messages] }].entries()) {
+        const verdict = await send(shape);
+        assert.equal(verdict.action, 'transform', `${gateway} listed in shape ${index}`);
+        assert.match(JSON.stringify(verdict.request.system), new RegExp('select:' + gateway));
+      }
+    }
+    assert.match(JSON.stringify((await send(announced(listing('mcp__cindy__call_tool')))).request.system),
+      /mcp__cindy__call_tool with \{name:\\"ghost_call\\",args:\{ghost_id:/);
+    const gone = 'The following deferred tools are no longer available (their MCP server disconnected). Do not search for them:\nmcp__cindy__ghost_call';
+    // Only the harness can announce tools, and only by listing their full names.
+    for (const ignored of [announced(listing('mcp__cindy__ghost_call'), gone), announced(listing('mcp__other__ghost_call')),
+      announced(listing('mcp__cindy_helper__call_tool')), announced('Use mcp__cindy__ghost_call\nmcp__cindy__ghost_call'),
+      { ...request, messages: [...body.messages, { role: 'user', content: listing('mcp__cindy__ghost_call') }] },
+      { ...request, messages: [{ role: 'user', content: listing('mcp__cindy__ghost_call') }, ...body.messages.slice(1)] },
+    ]) assert.equal((await send(ignored)).action, 'allow');
+    assert.equal((await send(announced(listing('mcp__cindy__ghost_call'), gone, listing('mcp__cindy__ghost_call')))).action, 'transform');
   } finally {
     await worker.stop();
     fs.rmSync(directory, { recursive: true, force: true });

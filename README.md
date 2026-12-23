@@ -18,7 +18,7 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 | 通道 / 场景 | 当前状态 | 说明 |
 | --- | --- | --- |
 | Pi | 已支持原生压缩 | 支持 Anthropic Messages、OpenAI Chat、完整历史 Responses 和 Gemini API |
-| Claude Code / Codex | 请求可用时支持原生压缩 | Claude Code 可通过 `ToolSearch` 加载 Cindy 工具，Codex 可通过 `exec` 调用。支持 Anthropic Messages 和完整历史 Responses。压缩在宿主提供完整历史时生效。增量请求原样放行，待提交的摘要等下一次完整历史请求。 |
+| Claude Code / Codex | 请求可用时支持原生压缩 | Claude Code 可通过 `ToolSearch` 按需加载 Cindy 工具，Codex 可通过 `exec` 调用。支持 Anthropic Messages 和完整历史 Responses。压缩在宿主提供完整历史时生效。增量请求原样放行，待提交的摘要等下一次完整历史请求。 |
 | 经 Cindy 宿主管理模型路由的 ACP | 需 Cindy 和引擎支持 | 支持带 Cindy 工具网关的 Anthropic Messages、OpenAI Chat、完整历史 Responses 和 Gemini API。Grok 通过原生 MCP 工具目录使用网关。 |
 | Kiro CLI 3.9.0 | 尚无可用接口 | Kiro 自行生成并应用摘要，公开 ACP 与压缩钩子未提供替换历史或应用外部摘要的接口。 |
 | 缺少模型请求钩子的连接 | 原样放行 | 连接只有在向插件提供请求正文时才能压缩 |
@@ -39,8 +39,34 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 - **压缩期间**：点击确认后，Bili 不注入提示、不接收新摘要。Claude Code 自动发起的压缩请求按末条用户消息中的摘要指令识别，处理方式相同。
 - **沿用折叠**：适配器 8 会对历史一致的压缩请求沿用已有折叠。旧适配器、历史不一致或没有折叠时原样放行，Codex 的原生压缩请求也始终原样放行。压缩请求不更新历史指纹，压缩失败后原有折叠仍然有效。
 - **压缩之后**：历史已改写，Bili 新建会话并重新开始折叠。
-- **结果判断**：Claude Code 的 `/compact` 只返回已受理，插件等回合结束后再读一次用量，用量下降才显示「已压缩」。
+- **结果判断**：Claude Code 的 `/compact` 只返回已受理，插件等回合结束后再读一次用量，用量下降才显示「已压缩」。此时的读数不含系统提示和工具声明，0.3.7 起不再显示为压缩后的用量。
 - **远程查看**：入口位于插件状态栏，通过 Device Link 查看时不显示，可在对话中发送 `/new`。
+
+### 消息标签
+
+Bili 在历史消息开头加上 `<acp …>mNNNNN</acp>`，供模型选择压缩范围。模型看到自己的历史回复都以标签开头，偶尔会照着写进新回复。Bili 自带的代理会在回复中过滤，Cindy 的 `will-model-request` 只能修改请求，插件无法过滤已显示的回复。0.3.7 起，发给模型的助手历史不再带标签，已抄写的也一并去掉。这些引用移到下一条用户消息开头，标为 `of="earlier reply"`，仍可用于压缩。
+
+Bili 的提示要求在切换模型后先调用 `acp_status`，而 Cindy 只提供 `compress`。每次请求都会重新生成引用，插件因此在提示中说明可直接使用当前请求里的引用。
+
+### 模型由另一台电脑提供
+
+0.3.7 起，插件用 `get_session_runtime` 的 `route_source` 判断模型由哪台电脑提供。请求从那台电脑发出，本机收不到正文，供应端使用另一个会话 ID，也没有该伙伴的授权，因此两端都安装插件仍无法使用 Bili 压缩（[宿主需求 #19366](https://github.com/makecindy/cindy/issues/19366)）。此时压缩状态为 `remote-model`，`computer` 给出电脑名称，「压缩上下文」仍可使用引擎自带的压缩。
+
+2026-12-22 双机实测，Cindy 0.1.202，任务在 MacBook Pro，模型由 Mac mini 提供，经 `control_session` 压缩。压缩后三个引擎均能答出压缩前约定的校验词：
+
+| 引擎 | 压缩前 | 下一轮实际输入 |
+| --- | --- | --- |
+| Codex | 84,214 | 18,878 |
+| Claude Code | 103,535 | 33,561 |
+| Pi | 90,752 | 44,337 |
+
+### Cindy 工具入口
+
+压缩摘要通过 Cindy 的 `ghost_call` 提交。插件识别以下声明方式：
+
+- **直接声明或按需加载**：Claude Code 2.1.355 把待加载工具列在 `system` 消息中，旧版写在首条用户消息开头的提醒里。0.3.7 起两种都能识别，加载工具前即可提供压缩。只采信 Claude Code 自身写入的清单。
+- **随对话输入声明**：Pi 1.10.0 使用 ChatGPT 模型时，工具写在 `input` 的 `additional_tools` 中，请求顶层没有 `tools`。0.3.7 起会读取这些声明，并遵从后续的工具移除说明。
+- **`call_tool` 转发**：Cindy [#23615](https://github.com/makecindy/cindy/pull/23615) 可以只公开 `list_tools` 和 `call_tool`，目前默认关闭。插件兼容这种方式。Codex `exec` 和 Pi 的工具声明看不出采用哪种方式，提示中会给出备用写法。
 
 ### 从另一台电脑查看伙伴
 

@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "伙伴主对话的「上下文」小窗新增「压缩上下文」，确认后由当前引擎执行自带的压缩，聊天记录会保留。引擎压缩期间，Bili 不再注入压缩提示，自动压缩同样适用。插件现在会使用已有的「任务控制」权限，仅在你确认后压缩当前伙伴主对话。修复 Claude Code 对话中 Bili 折叠提交后不生效的问题。修复 Windows 上 Bili 引擎无法启动的问题。要在引擎压缩时沿用已有的 Bili 折叠，请在「版本」页启用内置组件。",
+  "releaseNotes": "修复新版 Claude Code 中 Bili 长时间不生效的问题：0.3.6 要等模型自行加载 Cindy 工具后才能开始压缩，现在从第一轮起即可使用。伙伴主对话的模型由另一台电脑提供时，直接说明是哪台电脑、Bili 为何不可用，并提示改用「压缩上下文」。从另一台电脑调用 status 时，可查看本机最近使用的伙伴的上下文和压缩状态。修复 Pi 使用 ChatGPT 模型时 Bili 一直不生效的问题。修复对话有排队消息时 Codex 提交的摘要被拒绝的问题。模型不再因为找不到状态查询工具而放弃压缩，也不再看到自己的历史回复带有 <acp> 标签，避免照抄到新回复中。没有内容可压缩时，不再计为一次成功压缩。兼容 Cindy 按需展开工具的新方式。Claude Code 压缩后不再显示偏小的用量，下一轮再更新。",
   "mcpApps": {
     "ui": {
       "resources": [
@@ -120,7 +120,7 @@
     },
     {
       "name": "status",
-      "description": "Read instance counters, the current companion chat’s compression status and any available context reading with its source. Excludes chat text and credentials.",
+      "description": "Read instance counters, the current companion chat’s compression status and any available context reading with its source. Without a current chat, for example when called from another computer, list the recent companions on this computer by name. Excludes chat text and credentials.",
       "parameters": {
         "type": "object",
         "additionalProperties": false

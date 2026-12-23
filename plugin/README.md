@@ -18,9 +18,20 @@ On the local desktop, open the context indicator under the main chat's input box
 
 ### Compact the context manually
 
-In the context popover, click **Compact context** and confirm. The current engine then runs its own compaction. Claude Code, Codex and Pi use their native compaction, and ACP engines follow Cindy's existing rules. You cannot compact while the chat is running. Earlier messages are summarized and some detail may be lost, but your Cindy chat history stays intact. You can close the popover and reopen it later to see the result.
+In the context popover, click **Compact context** and confirm. The current engine then runs its own compaction. Claude Code, Codex and Pi use their native compaction, and ACP engines follow Cindy's existing rules. You cannot compact while the chat is running. Earlier messages are summarized and some detail may be lost, but your Cindy chat history stays intact. You can close the popover and reopen it later to see the result. After Claude Code compacts, the new usage appears on the next turn.
 
 During engine compaction, Bili adds no compression nudge and accepts no new Bili summary. It also stands aside when it recognizes an automatic compaction request from Claude Code. From adapter 8, a Claude compaction request with full history can reuse existing Bili folds. Older adapters, and requests that cannot reuse folds, pass through unchanged. Bili starts folding again from the compacted history.
+
+### Use more than one computer
+
+Bili can only compress model requests sent from the computer it runs on. What matters is where the companion runs and which computer provides its model:
+
+- **Companion and model on the same computer:** install the plugin there and grant it access to the companion. You can use the chat remotely from another computer.
+- **Companion here, model provided by another computer:** Bili never receives the request, even if both computers have the plugin. The popover names the computer that provides the model. Use **Compact context** for the engine's own compaction, or make that computer the companion's main computer.
+
+Grants are saved on each computer. After you change the main computer, grant access there too.
+
+From Cindy 0.1.202, an agent on one computer can call `status` on another. These calls carry no current chat, so `companions` lists up to five companions recently used on that computer, with name, model, context usage and compression status. Chat text and session IDs are left out.
 
 In `status`, `currentContext` gives the available estimate and its source for this chat. `currentCompression` reports whether Bili is waiting for a request, ready to compress or unavailable. If a turn completes with usage but Bili received no request body, compression is unavailable for that turn. For Codex, `currentGateway` shows tool declaration counts and the matching result. Instance counters span multiple chats.
 

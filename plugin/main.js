@@ -116,8 +116,14 @@ function contextDetails(context, recorded) {
 
 function compressionDetails(sessionId) {
   if (isCompacting(sessionId)) return { state: 'unavailable', reason: 'compacting' };
-  if (cindyUsageBySession.get(sessionId)?.preparing) return { state: 'waiting', reason: 'waiting-for-payload' };
   const context = contextBySession.get(sessionId);
+  const recorded = cindyUsageBySession.get(sessionId);
+  // Another computer sends these requests, so no body will arrive here. A
+  // later request on this computer proves the route can be compressed again.
+  const { supplier } = recorded ?? {};
+  if (supplier && context?.compressionReason !== 'compacted' && !(context?.requestAt > supplier.since))
+    return { state: 'unavailable', reason: 'remote-model', computer: supplier.name };
+  if (recorded?.preparing) return { state: 'waiting', reason: 'waiting-for-payload' };
   if (context?.compressionReason) return { state: 'unavailable', reason: context.compressionReason };
   const view = views.get(sessionId);
   if (context?.requestAt !== undefined) {
@@ -156,6 +162,7 @@ function historyFailure(state, error) {
   state.hostContext = undefined;
   state.hostCompleted = false;
   state.liveSample = undefined;
+  state.supplier = undefined;
   if (state.historyStatus === 'denied') {
     state.revision = (state.revision ?? 0) + 1;
     state.latest = undefined;
@@ -200,6 +207,15 @@ function cindyUsage(sessionId) {
   return state;
 }
 
+// Cindy names the computer whose account runs the model for this chat.
+function modelSupplier(runtime, since) {
+  const source = runtime?.route_source;
+  const device = source?.provider_device_id ?? runtime?.effective?.provider_device_id;
+  if ((runtime?.pending && !runtime.active) || (source ? !['device', 'share'].includes(source.kind) : !device || device === 'local')) return;
+  const name = typeof source?.provider_device_name === 'string' ? source.provider_device_name.trim().slice(0, 64) : '';
+  return { since, name: name || undefined };
+}
+
 // Control also contains write operations. Restrict this reader to two
 // read-only probes, scoped to the companion session resolved by the caller.
 // The only write is the compaction a user confirms in the context popover.
@@ -223,8 +239,10 @@ async function readHostState(sessionId) {
   ]);
   const switchedAt = Math.max(Date.parse(digest?.last_route_change?.at) || 0,
     Date.parse(runtime?.last_route_change?.at) || 0);
-  const state = { switchedAt, queued: digest?.queued_count > 0 || digest?.phase === 'provisioning' || !!runtime?.pending,
-    active: runtime?.active === true, compactable: !!runtime && offersTool(caps, 'control', 'control_session') };
+  // Messages and route choices waiting behind a running turn do not affect it.
+  const waiting = runtime?.active !== true && (digest?.queued_count > 0 || !!runtime?.pending);
+  const state = { switchedAt, queued: waiting || digest?.phase === 'provisioning',
+    supplier: modelSupplier(runtime, switchedAt), active: runtime?.active === true, compactable: !!runtime && offersTool(caps, 'control', 'control_session') };
   const used = runtime?.context_tokens;
   const route = runtime?.effective;
   if (state.queued || !route || !Number.isSafeInteger(used) || used < 0) return state;
@@ -291,6 +309,7 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
     state.historyStatus = undefined;
     state.compactable = preparation?.compactable === true;
     state.busy = preparation?.active === true;
+    state.supplier = preparation?.supplier;
     const user = page.messages.find(message => message.role === 'user' && message.sessionId === sessionId);
     const latest = latestReply(page.messages, sessionId, user);
     const snapshot = JSON.stringify([latest?.id, latest?.counts]);
@@ -526,8 +545,9 @@ function publishContext(sessionId) {
     if (isCompacting(sessionId)) return { title: label + (chinese ? ' · 压缩中…' : ' · Compacting…'), visible: true };
     const percent = isCount(context?.percent) ? `${context.percent}%`
       : isCount(context?.used) ? `${context.source === 'cindy' ? '' : '≈'}${compactTokens.format(context.used)} tok` : '—';
-    const unavailable = compressionDetails(sessionId).reason === 'no-payload'
-      ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable') : '';
+    const { reason } = compressionDetails(sessionId);
+    const unavailable = reason === 'no-payload' ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable')
+      : reason === 'remote-model' ? (chinese ? ' · Bili 不可用' : ' · Bili unavailable') : '';
     return { title: `${label} ${percent}${unavailable}`, visible: true };
   }, { sessionId }).catch(() => {});
   void cindy.ui.updateContribution(usageStatusId, () => {
@@ -582,6 +602,8 @@ function clearTurnMetrics(sessionId, turnStarted, details) {
 
 function rememberBypass(sessionId, payload, route, reason) {
   if (latestPayloads.get(sessionId) !== payload) return;
+  const recorded = cindyUsageBySession.get(sessionId);
+  if (recorded) recorded.supplier = undefined;
   clearTurnMetrics(sessionId, payload.at, {
     model: route?.model, providerId: route?.providerId, compressionReason: reason,
   });
@@ -943,9 +965,15 @@ function piBinding(tools, schemaOf) {
 }
 // Only Cindy's own MCP server names may carry the compression summary; another
 // server can expose a tool with the same ghost_call suffix and arguments.
-const cindyGatewayName = /^(?:mcp__cindy(?:_ghosts)?__ghost_call|mcp_cindy(?:_ghosts)?_ghost_call)$/;
+// Cindy lists ghost_call itself, or only a call_tool that reaches it by name.
+const cindyGatewayName = /^(?:mcp__cindy(?:_ghosts)?__|mcp_cindy(?:_ghosts)?_)(ghost_call|call_tool)$/;
+function isCindyGateway(name, properties) {
+  const tool = cindyGatewayName.exec(name ?? '')?.[1];
+  return tool === 'ghost_call' ? !!(properties?.ghost_id && properties.tool)
+    : tool === 'call_tool' && !!(properties?.name && properties.args);
+}
 function binding(request){
-  const gateway=request.tools?.filter(t=>cindyGatewayName.test(t.name??'')&&t.input_schema?.properties?.ghost_id&&t.input_schema?.properties?.tool);
+  const gateway=request.tools?.filter(t=>isCindyGateway(t.name,t.input_schema?.properties));
   if(gateway?.length===1)return gateway[0].name;
   const pi=request.tools?.find(t=>t.name==='cindy_mcp_call_tool'&&t.input_schema?.properties?.server&&t.input_schema?.properties?.args);
   return pi&&request.tools?.some(t=>t.name==='cindy_mcp_list_tools')?pi.name:undefined;
@@ -954,12 +982,30 @@ function claudeDeferredBinding(request, route) {
   if (route?.agentKind !== 'cc' && route?.agentKind !== 'claude-code') return;
   const search = request.tools?.find(tool => tool?.name === 'ToolSearch');
   if (search?.input_schema?.properties?.query?.type !== 'string') return;
-  const first = request.messages?.[0];
-  if (first?.role !== 'user' || !Array.isArray(first.content)) return;
-  const inventory = first.content.find(block => block?.type === 'text' &&
-    block.text?.startsWith('<system-reminder>\nThe following deferred tools are now available via ToolSearch.'));
-  const names = inventory?.text.split('</system-reminder>', 1)[0].split('\n');
-  return names?.includes('mcp__cindy__ghost_call') ? 'mcp__cindy__ghost_call' : undefined;
+  // Claude Code 2.1.355 lists these tools in a system message, together with
+  // other notes. Older versions open the first user message with a reminder.
+  const names = new Set();
+  for (const [index, { role, content }] of request.messages.entries()) {
+    if (role !== 'system' && (index || role !== 'user')) continue;
+    for (const block of typeof content === 'string' ? [{ type: 'text', text: content }] : content ?? []) {
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue;
+      if (role === 'system') readDeferredTools(block.text, names);
+      else if (block.text.startsWith('<system-reminder>\nThe following deferred tools')) {
+        readDeferredTools(block.text.slice(18).split('</system-reminder>', 1)[0], names);
+      }
+    }
+  }
+  return ['mcp__cindy__ghost_call', 'mcp__cindy__call_tool'].find(name => names.has(name));
+}
+// Each announcement is a sentence followed by one tool name per line.
+function readDeferredTools(text, names) {
+  let change;
+  for (const line of text.split('\n')) {
+    if (/^The following deferred tools are (?:now )?available via ToolSearch\b/.test(line)) change = 'add';
+    else if (/^The following (?:deferred )?tools are no longer available\b/.test(line)) change = 'delete';
+    else if (/^[\w.:-]+$/.test(line)) { if (change) names[change](line); }
+    else if (line) change = undefined;
+  }
 }
 function codexBinding(tools, input, diagnostic) {
   // Only counts and fixed result codes leave this function in diagnostics.
@@ -1043,19 +1089,37 @@ function codexPair(group) {
       exec.format.definition.includes('@exec:') && wait.parameters?.properties?.cell_id?.type === 'string')
     return { ...binding, custom:true };
 }
+// Pi can declare tools inside the conversation instead of request.tools. Each
+// later list adds to the earlier ones, and a developer note removes tools.
+function piDeclaredTools(request) {
+  const declared = new Map();
+  const add = tools => { for (const tool of Array.isArray(tools) ? tools : []) if (tool?.name) declared.set(tool.name, tool); };
+  add(request.tools);
+  for (const item of request.input) {
+    if ((item?.type === 'additional_tools' && item.role === 'developer') ||
+        (item?.type === 'tool_search_output' && item.execution === 'client')) add(item.tools);
+    else if (['developer', 'system'].includes(item?.role) && typeof item.content === 'string') {
+      const removed = item.content.split('The following tools are no longer available. Do not call them:\n')[1];
+      for (const line of removed?.split('\n') ?? []) {
+        if (!line.startsWith('- ')) break;
+        declared.delete(line.slice(2));
+      }
+    }
+  }
+  return [...declared.values()];
+}
 function responsesBinding(request, route, diagnostic) {
-  const tools = request.tools ?? [];
+  const tools = route?.agentKind === 'pi' ? piDeclaredTools(request) : request.tools ?? [];
   if (!Array.isArray(tools)) return;
-  const isGateway = tool => tool?.type === 'function' &&
-    tool.parameters?.properties?.ghost_id && tool.parameters?.properties?.tool;
+  const isGateway = (tool, name) => tool?.type === 'function' && isCindyGateway(name, tool.parameters?.properties);
   const gateways = [];
   for (const tool of tools) {
-    if (isGateway(tool) && cindyGatewayName.test(tool.name ?? '')) {
+    if (isGateway(tool, tool?.name)) {
       gateways.push({ name: tool.name });
     }
     if (tool?.type !== 'namespace' || !/^mcp__cindy(?:_ghosts)?$/.test(tool.name ?? '') || !Array.isArray(tool.tools)) continue;
     for (const nested of tool.tools) {
-      if (nested?.name === 'ghost_call' && isGateway(nested)) {
+      if (isGateway(nested, `${tool.name}__${nested?.name}`)) {
         gateways.push({ name: nested.name, namespace: tool.name });
       }
     }
@@ -1079,8 +1143,7 @@ function responsesBinding(request, route, diagnostic) {
 function openAIChatBinding(request) {
   if (!Array.isArray(request.tools)) return;
   const gateways = request.tools.filter(tool => tool?.type === 'function' &&
-    cindyGatewayName.test(tool.function?.name ?? '') &&
-    tool.function?.parameters?.properties?.ghost_id && tool.function?.parameters?.properties?.tool);
+    isCindyGateway(tool.function?.name, tool.function?.parameters?.properties));
   if (gateways.length === 1) return gateways[0].function.name;
   if (!gateways.length) return piBinding(request.tools.filter(tool => tool?.type === 'function').map(tool => tool.function),
     tool => tool?.parameters)?.name;
@@ -1090,11 +1153,7 @@ function googleBinding(tools, route) {
   const declarations = tools.flatMap(tool => Array.isArray(tool?.functionDeclarations) ? tool.functionDeclarations : []);
   const schemaOf = tool => tool?.parametersJsonSchema ?? tool?.parameters;
   const gateways = declarations
-    .filter(tool => {
-      const properties = schemaOf(tool)?.properties;
-      return cindyGatewayName.test(tool?.name ?? '') &&
-        properties?.ghost_id && properties?.tool;
-    });
+    .filter(tool => isCindyGateway(tool?.name, schemaOf(tool)?.properties));
   if (gateways.length === 1) return gateways[0];
   if (gateways.length > 1) return;
   const pi = piBinding(declarations, schemaOf);
@@ -1198,7 +1257,9 @@ async function runCompaction(sessionId, entry) {
   if (end.phase === 'error') return finish('failed', { reason: 'rejected' });
   // The end of that turn alone does not prove the summary was applied.
   const before = runtime.value.context_tokens, after = end.context_tokens;
-  return after > 0 && after < before ? finish('completed', { before, after }) : finish('ended');
+  // Until the next turn, Claude Code counts only the summary, without the
+  // system prompt and tools. It proves the change but not the new size.
+  return after > 0 && after < before ? finish('completed') : finish('ended');
 }
 
 function compactionState(sessionId) {
@@ -1234,6 +1295,45 @@ async function compactContext(msg) {
   return reply(compactionState(sessionId));
 }
 
+async function companionStatus(sessionId) {
+  // A hosted retry can start inside the popover cache interval. Verify
+  // a cached measurement against this session before returning it.
+  const prior = contextBySession.get(sessionId);
+  const recorded = cindyUsageBySession.get(sessionId);
+  if (cindy.host?.capabilities || prior?.requestAt !== undefined || recorded?.current || (prior?.compressionReason === 'no-payload' && recorded?.latest)) {
+    await refreshCindyUsage(sessionId, { force: true });
+  }
+  const live = contextBySession.get(sessionId);
+  const refreshed = cindyUsageBySession.get(sessionId);
+  const context = contextDetails(live, refreshed);
+  const expired = live?.requestAt !== undefined && Date.now() - live.requestAt > 60000;
+  const status = {};
+  if (context?.source && (!expired || context.source === 'cindy') && (!refreshed?.historyStatus || activeTurns.has(sessionId))) {
+    status.currentContext = context;
+  }
+  if (live?.gateway && !expired && !refreshed?.preparing) status.gateway = live.gateway;
+  status.currentCompression = compressionDetails(sessionId);
+  return status;
+}
+
+// The last few companion chats on this computer, without chat text or IDs.
+async function recentCompanions() {
+  const seen = new Set([...companionStatusSessions, ...contextBySession.keys()]);
+  const sessions = [...recentSessions.values()].filter(session => session.kind === 'bot').reverse();
+  for (const session of sessions) seen.delete(session.id);
+  const candidates = [...sessions, ...[...seen].reverse().map(id => ({ id }))].slice(0, 12);
+  const resolved = await Promise.all(candidates.map(async session => {
+    const target = await cindy.targets.resolve({ session: session.id }).catch(() => undefined);
+    return target?.kind === 'bot' && target.id ? { session, target } : undefined;
+  }));
+  return Promise.all(resolved.filter(Boolean).slice(0, 5).map(async ({ session, target }) => {
+    const { currentContext, currentCompression } = await companionStatus(session.id).catch(() => ({}));
+    return { name: typeof target.label === 'string' ? target.label.slice(0, 96) : session.label, model: session.model,
+      requests: session.requests, lastRequestAt: session.at ? new Date(session.at).toISOString() : undefined,
+      lastResult: session.reason, context: currentContext, compression: currentCompression };
+  }));
+}
+
 async function handle(msg, payload){
   if(msg.type==='tool-call'){
     if (msg.tool === 'status') {
@@ -1243,25 +1343,14 @@ async function handle(msg, payload){
         ? await cindy.targets.resolve({session:sessionId}).catch(() => undefined) : undefined;
       const status = runtimeStatus();
       if (target?.kind === 'bot' && target.id) {
-        // A hosted retry can start inside the popover cache interval. Verify
-        // a cached measurement against this session before returning it.
-        const prior = contextBySession.get(sessionId);
-        const recorded = cindyUsageBySession.get(sessionId);
-        if (cindy.host?.capabilities || prior?.requestAt !== undefined || recorded?.current || (prior?.compressionReason === 'no-payload' && recorded?.latest)) {
-          await refreshCindyUsage(sessionId, { force: true });
-        }
-        const live = contextBySession.get(sessionId);
-        const refreshed = cindyUsageBySession.get(sessionId);
-        const context = contextDetails(live, refreshed);
-        const expired = live?.requestAt !== undefined && Date.now() - live.requestAt > 60000;
-        if (context?.source && (!expired || context.source === 'cindy') && (!refreshed?.historyStatus || activeTurns.has(sessionId))) {
-          status.currentContext = context;
-        }
-        if (live?.gateway && !expired && !refreshed?.preparing) status.currentGateway = live.gateway;
-        status.currentCompression = compressionDetails(sessionId);
+        const { gateway, ...reading } = await companionStatus(sessionId);
+        Object.assign(status, reading, gateway && { currentGateway: gateway });
       } else if (sessionId && (views.get(sessionId)?.target.kind === 'bot' || cindyUsageBySession.has(sessionId) ||
           contextBySession.get(sessionId)?.requestAt !== undefined)) {
         forgetCompanion(sessionId);
+      } else if (!sessionId) {
+        // Cindy removes the conversation when another computer calls this tool.
+        status.companions = await recentCompanions();
       }
       return answer(msg,status);
     }
@@ -1385,7 +1474,8 @@ async function handle(msg, payload){
     if (result.request) {
       if(Date.now()+20>=msg.deadline)throw Error('Deadline');
       // This diagnostic contains only the native apply flag/count, no summary text.
-      if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=outcome.outcome==='applied';if(stats.lastApplied)stages.applied++;}catch{stats.lastApplied=false;}}
+      // Bili also reports "applied" when nothing was left to fold.
+      if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=(outcome.blocksCreated??(outcome.outcome==='applied'?1:0))>0;if(stats.lastApplied)stages.applied++;}catch{stats.lastApplied=false;}}
       stats.transforms++;
     }
     const verdict = result.request

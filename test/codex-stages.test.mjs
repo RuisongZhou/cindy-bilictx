@@ -245,6 +245,28 @@ test('Codex developer tool catalog reaches a native nudge and applies a namespac
   assert.equal(stats.blocks,1);
 });
 
+test('a summary for protected recent messages is submitted but not counted as applied',async t=>{
+  const host=await fixture(t)();
+  const body=catalogRequest(80);
+  // Long enough to fold, but still inside Bili's protected recent messages.
+  body.input.push({type:'message',role:'assistant',content:[{type:'output_text',text:'Recent synthetic record. '.repeat(400)}]},
+    {type:'message',role:'user',content:[{type:'input_text',text:'Summarize the latest record.'}]});
+  const first=await send(host,body);
+  const ref=JSON.stringify(first.request.input).match(/m\d{5}(?=<)/g).at(-2);
+  const content=JSON.stringify([{startId:ref,endId:ref,summary:'SYNTHETIC_RECENT_SUMMARY: The latest synthetic record was reviewed and needs no follow-up.'}]);
+  const [reply]=await host.emit({type:'tool-call',tool:'compress',callId:randomUUID(),
+    args:{content,session_context:{session_id:'canonical'}}});
+  assert.equal(reply.result.status,'pending');
+  await send(host,body);
+  const native=JSON.parse(host.nodeReplies.filter(r=>r.method==='bridge/prepare').at(-1).reply.result.outcome.content[0].text);
+  assert.equal(native.outcome,'applied');
+  assert.equal(native.blocksCreated,0);
+  const stats=await status(host);
+  assert.equal(stats.stages.submitted,1);
+  assert.equal(stats.stages.applied,0);
+  assert.equal(stats.blocks,0);
+});
+
 test('Codex ignores untrusted, mixed and ambiguous catalog entries',async t=>{
   const host=await fixture(t)();
   const body=catalogRequest(2);

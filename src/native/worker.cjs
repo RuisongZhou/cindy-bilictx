@@ -179,16 +179,50 @@ function companionUsage({ownerKey, namespace:runtimeNamespace, sessionId, sample
 function ghostTarget(args) {
   return {ghost_id:'billion-candy',namespace,tool:'compress',args};
 }
+// Cindy can keep ghost_call behind its server's own call_tool. Both carry the
+// same arguments, so a conversation may contain either form.
+const wrapGhost = (tool, target) => tool === 'call_tool' ? { name: 'ghost_call', args: target } : target;
+// Bili's proxy filters message tags that a model copies into its reply. This
+// adapter only sees requests, so it keeps the tags out of the model's own
+// replies: drop copies made earlier, and list the refs of replies at the start
+// of the next user message. A model that never sees itself write a tag has
+// nothing to imitate, and the refs stay available for choosing ranges.
+const refTags=/^\s*(?:<acp\b[^<>]*>m\d{5,}<\/acp>\s*)+/;
+function textSlots(message){
+  if(typeof message?.content==='string')return [{get text(){return message.content;},set text(value){message.content=value;}}];
+  const parts=Array.isArray(message?.content)?message.content:Array.isArray(message?.parts)?message.parts:[];
+  return parts.filter(part=>typeof part?.text==='string');
+}
+const isReply=message=>message?.role==='assistant'||message?.role==='model';
+function stripEchoedRefs(messages){
+  for(const message of messages??[])if(isReply(message))
+    for(const slot of textSlots(message))slot.text=slot.text.replace(refTags,'')||slot.text;
+}
+function moveReplyRefs(messages){
+  let refs=[];
+  for(const message of messages??[]){
+    if(isReply(message))for(const slot of textSlots(message)){
+      const tags=slot.text.match(refTags)?.[0];
+      if(!tags||tags.length===slot.text.length)continue;
+      refs.push(...tags.match(/<acp\b[^<>]*>m\d{5,}<\/acp>/g).map(tag=>tag.replace('<acp','<acp of="earlier reply"')));
+      slot.text=slot.text.slice(tags.length);
+    }else if(message?.role==='user'&&refs.length){
+      const slot=textSlots(message).find(part=>refTags.test(part.text));
+      if(!slot)continue;
+      slot.text=refs.join('\n')+'\n'+slot.text;refs=[];
+    }
+  }
+}
 function rename(body,from,to,unwrap,pi,gateway,original){
   for(const message of body.messages??[])for(const part of Array.isArray(message.content)?message.content:[]){
     if(part.type!=='tool_use'||part.name!==from)continue;
-    const args=unwrap?(pi||gateway?unwrapCompression(part.input,pi):part.input?.args):part.input;
+    const args=unwrap?(pi||gateway?unwrapCompression(part.input,pi,gateway):part.input?.args):part.input;
     if(args===undefined)continue;
     if(unwrap&&part.id!==undefined)original.set(part.id,part.input);
     const prior=!unwrap&&part.id!==undefined?original.get(part.id):undefined;
     const target=ghostTarget(args);
     part.name=to;
-    part.input=unwrap?args:prior??(pi?{server:'cindy',tool:'ghost_call',args:target}:gateway?target:{args});
+    part.input=unwrap?args:prior??(pi?{server:'cindy',tool:'ghost_call',args:target}:gateway?wrapGhost(gateway,target):{args});
   }
 }
 function renameResponses(body, gateway, unwrap, original) {
@@ -224,13 +258,24 @@ function renameResponses(body, gateway, unwrap, original) {
     item.arguments = args;
   }
 }
-function unwrapCompression(input, pi) {
-  if (pi && (input?.server !== 'cindy' || input?.tool !== 'ghost_call')) return;
-  const target = pi ? input.args : input;
+function unwrapCompression(input, pi, tool = 'ghost_call') {
+  if (pi) {
+    if (input?.server !== 'cindy') return;
+    tool = input.tool;
+    input = input.args;
+  }
+  if (tool === 'call_tool' && input?.name === 'ghost_call') input = input.args;
+  else if (tool !== 'ghost_call') return;
+  const target = input;
   if (target?.ghost_id === 'billion-candy' && target.tool === 'compress' &&
       (target.namespace == null || target.namespace === 'local' || target.namespace === namespace)) {
     return target.args ?? {};
   }
+}
+// Pi, Grok, Antigravity and Codex name the Cindy tool inside their arguments.
+function gatewayTool(wireName) {
+  if (/(?:^|_)ghost_call$/.test(wireName)) return 'ghost_call';
+  if (/^(?:mcp__?cindy(?:_ghosts)?__?)?call_tool$/.test(wireName)) return 'call_tool';
 }
 function compressionArguments(raw, unwrap, wireName) {
   let input;
@@ -239,19 +284,24 @@ function compressionArguments(raw, unwrap, wireName) {
   const pi = wireName === 'cindy_mcp_call_tool';
   const grok = wireName === 'use_tool';
   const codex = wireName === 'exec';
+  let tool = gatewayTool(wireName);
   if (unwrap) {
-    if (grok && (input.tool_name !== 'cindy__ghost_call' || input.file !== undefined || input.tool_input_file !== undefined)) return;
-    if (codex) {
-      const args = typeof input.input === 'string' && /^\s*text\(\s*await\s+tools\.mcp__cindy__ghost_call\(\s*([\s\S]+?)\s*\)\s*\)\s*;?\s*$/.exec(input.input);
-      if (!args) return;
-      try { input = JSON.parse(args[1]); } catch { return; }
+    if (grok) {
+      if (input.file !== undefined || input.tool_input_file !== undefined) return;
+      tool = /^cindy__(\w+)$/.exec(input.tool_name)?.[1] ?? null;
     }
-    return JSON.stringify(unwrapCompression(grok ? input.tool_input : input, pi));
+    if (codex) {
+      const args = typeof input.input === 'string' && /^\s*text\(\s*await\s+tools\.mcp__cindy__(ghost_call|call_tool)\(\s*([\s\S]+?)\s*\)\s*\)\s*;?\s*$/.exec(input.input);
+      if (!args) return;
+      tool = args[1];
+      try { input = JSON.parse(args[2]); } catch { return; }
+    }
+    return JSON.stringify(unwrapCompression(grok ? input.tool_input : input, pi, tool));
   }
   const target = ghostTarget(input);
   if (grok) return JSON.stringify({ tool_name: 'cindy__ghost_call', tool_input: target });
   if (codex) return JSON.stringify({ input: `text(await tools.mcp__cindy__ghost_call(${JSON.stringify(target)}));` });
-  return JSON.stringify(pi ? { server: 'cindy', tool: 'ghost_call', args: target } : target);
+  return JSON.stringify(pi ? { server: 'cindy', tool: 'ghost_call', args: target } : wrapGhost(tool, target));
 }
 function renameChat(body, wireName, unwrap, original) {
   const from = unwrap ? wireName : 'mcp__bili__compress';
@@ -291,14 +341,16 @@ function prepareGoogleCalls(body, wireName, pi, agy) {
   rewriteGooglePairs(body.contents, wireName, 'mcp__bili__compress', (call, signature) => {
     const input = call.args;
     let target = input;
+    let tool = gatewayTool(wireName);
     if (agy) {
-      if (input?.ServerName !== 'cindy' || input?.ToolName !== 'ghost_call') return;
+      if (input?.ServerName !== 'cindy') return;
+      tool = input.ToolName ?? null;
       target = input.Arguments;
       if (typeof target === 'string') {
         try { target = JSON.parse(target); } catch { return; }
       }
     }
-    const args = unwrapCompression(target, pi);
+    const args = unwrapCompression(target, pi, tool);
     if (args === undefined) return;
     original.push({ id: call.id, signature, normalized: JSON.stringify(args), input });
     return args;
@@ -427,10 +479,11 @@ async function dispatch(method,params){
       outcome = {isError:true,content:[{type:'text',text:'Pending compression was discarded after the prepared view expired.'}]};
     }
   }
-  const body=structuredClone(nativeRequest),pi=wireName==='cindy_mcp_call_tool',gateway=/(?:^|_)ghost_call$/.test(wireName);
+  const body=structuredClone(nativeRequest),pi=wireName==='cindy_mcp_call_tool',gateway=gatewayTool(wireName);
   const responseGateway={name:wireName,namespace:wireNamespace};
   const native=(await api.rpc('tools/list')).tools.find(t=>t.name==='compress');
   if(!native)return observed('disabled-by-bili',0);
+  stripEchoedRefs(body.messages??body.input??body.contents);
   const agy=google&&wireName==='call_mcp_tool';
   const historicalCalls=new Map();
   let originalGoogleCalls;
@@ -454,17 +507,22 @@ async function dispatch(method,params){
   const toolTarget='{ghost_id:"billion-candy",namespace:'+JSON.stringify(example.namespace)+',tool:"compress",args:{content:...}}';
   const grok=responses&&wireName==='use_tool';
   const codex=responses&&wireName==='exec';
-  const execExample='text(await tools.mcp__cindy__ghost_call('+JSON.stringify(example)+'));';
+  const execCall=tool=>'text(await tools.mcp__cindy__'+tool+'('+JSON.stringify(wrapGhost(tool,example))+'));';
+  const execExample=execCall('ghost_call');
   const rawArgs=codex?(wireCustom?execExample:JSON.stringify({input:execExample})):grok?'{tool_name:"cindy__ghost_call",tool_input:'+toolTarget+'}':
     agy?'{ServerName:"cindy",ToolName:"ghost_call",Arguments:'+toolTarget+'}':
-    pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
+    pi?'{server:"cindy",tool:"ghost_call",args:'+toolTarget+'}':gateway==='call_tool'?'{name:"ghost_call",args:'+toolTarget+'}':gateway?toolTarget:'{args:{content:...}}';
   const args=google&&wireToolSummary?rawArgs.slice(0,-1)+',toolSummary:"Compact conversation"}':rawArgs;
   const inspect=codex&&wireCustom?'Check that tools.mcp__cindy__ghost_call is available in exec before submitting a summary. If unavailable, continue normally. Pass raw JavaScript to exec. ':
-    deferredGateway?'First load the Cindy MCP gateway with ToolSearch using {query:"select:mcp__cindy__ghost_call"}. If it is unavailable, continue normally. ':
+    deferredGateway?'First load the Cindy MCP gateway with ToolSearch using {query:"select:'+wireName+'"}. If it is unavailable, continue normally. ':
     grok?'First find the Cindy MCP gateway with search_tool using {query:"cindy__ghost_call"}. If it is unavailable, continue normally. ':
     pi?'First inspect cindy/ghost_call using cindy_mcp_list_tools with {server:"cindy",tool:"ghost_call"}. ':'';
+  // These engines name the Cindy tool in their arguments, so the declared
+  // tools alone cannot show which of the two forms this host offers.
+  const alternative=codex?' If tools.mcp__cindy__ghost_call is missing but tools.mcp__cindy__call_tool is available, use '+execCall('call_tool')+' in exec instead.':
+    pi||grok||agy?' If the Cindy server lists call_tool but not ghost_call, name call_tool instead and pass {name:"ghost_call",args:<the ghost_call arguments>}.':'';
   const note=inspect+
-    'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress. The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; do not call unregistered context tools.'+
+    'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress.'+alternative+' The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; acp_status, search_context and decompress are not. This replaces every instruction to call acp_status before compressing: each request is prepared afresh, so the message refs visible in it are current, also after a model or engine switch. Choose ranges directly from those refs; a ref that does not resolve is rejected without changing the conversation. The <acp> tags are added to user messages automatically. A tag marked of="earlier reply" gives the ref of your reply before that message. Never write such a tag in a reply.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');
   const transport=compaction?undefined:{tools:nativeRequest.tools,note};
   if(!compaction&&responses)body.instructions=[body.instructions,note].filter(Boolean).join('\n\n');
@@ -492,6 +550,7 @@ async function dispatch(method,params){
     rename(view.request,'mcp__bili__compress',wireName,false,pi,gateway,historicalCalls);
     if(!compaction)view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
   }
+  moveReplyRefs(view.request.messages??view.request.input??view.request.contents);
   await api.flush();
   // The summary prompt is not part of the conversation. If the harness fails
   // or cancels, the next turn must still match the folds prepared before it.

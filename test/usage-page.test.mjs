@@ -89,6 +89,16 @@ for (const [locale,theme,inputLabel,savedLabel,unavailable] of [
       assert.equal(nodes.get('percent').textContent,'70%');
       assert.equal(nodes.get('capacity-fraction').textContent,'350K / 500K tok');
       assert.equal(nodes.get('limit-row').hidden,false);
+      details.compression={state:'unavailable',reason:'remote-model',computer:'Studio Mac'};
+      await refresh();
+      assert.match(nodes.get('context-note').textContent,/Studio Mac/);
+      assert.doesNotMatch(nodes.get('context-note').textContent,/压缩上下文|Compact context/);
+      details.compaction={state:'idle'};
+      await refresh();
+      assert.match(nodes.get('context-note').textContent,/压缩上下文|Compact context/);
+      details.compression={state:'unavailable',reason:'remote-model'};
+      await refresh();
+      assert.match(nodes.get('context-note').textContent,/另一台电脑|another computer/);
       details={compression:{state:'waiting'}};
       await refresh();
       assert.equal(nodes.get('source-pill').hidden,true);

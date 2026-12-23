@@ -660,3 +660,82 @@ test('a late host counter cannot replace a newer read or survive loss of the run
   assert.equal((await read(host,'context')).context,undefined);
   assert.equal(calls,2);
 });
+
+const remoteRoute = {kind:'device',provider_device_id:'mini-id',provider_device_name:'Studio Mac'};
+test('a model on another computer is named at once and recovers with a local request', async()=>{
+  const {host,runtime,digest,capacity,status}=hostMetrics('codex',{contextStatus:true});
+  await new Promise(setImmediate);
+  runtime.route_source=remoteRoute;
+  let result=await status();
+  assert.deepEqual(JSON.parse(JSON.stringify(result.currentCompression)),{state:'unavailable',reason:'remote-model',computer:'Studio Mac'});
+  assert.equal(result.currentContext.used,350000);
+  assert.doesNotMatch(JSON.stringify(result),/mini-id/);
+  assert.match(host.contributions.get(sessionId).title,/Bili 不可用/);
+  assert.equal((await read(host,'context')).compression.computer,'Studio Mac');
+  // A message still in the queue will also run on the other computer.
+  digest.queued_count=1;
+  assert.equal((await status()).currentCompression.reason,'remote-model');
+  runtime.pending={generation:2};
+  assert.equal((await status()).currentCompression.reason,'waiting-for-payload');
+  digest.queued_count=0;
+  runtime.pending=null;
+  assert.equal((await status()).currentCompression.reason,'remote-model');
+
+  // Hosts without route_source still report the provider's computer.
+  delete runtime.route_source;
+  runtime.effective.provider_device_id='mini-id';
+  assert.deepEqual(JSON.parse(JSON.stringify((await status()).currentCompression)),{state:'unavailable',reason:'remote-model'});
+  runtime.effective.provider_device_id='local';
+  assert.notEqual((await status()).currentCompression.reason,'remote-model');
+
+  // A request handled here after the last switch proves Bili can work again.
+  runtime.route_source=remoteRoute;
+  assert.equal((await status()).currentCompression.reason,'remote-model');
+  assert.equal((await host.emit(event()))[0].action,'transform');
+  assert.equal((await read(host,'context')).compression.state,'available');
+  runtime.route_source={kind:'local',provider_device_id:'local'};
+  assert.equal((await status()).currentCompression.state,'available');
+  // The old request says nothing about a later switch to the other computer.
+  runtime.route_source=remoteRoute;
+  digest.last_route_change={at:new Date(Date.now()+1000).toISOString()};
+  assert.equal((await status()).currentCompression.reason,'remote-model');
+  assert.equal(capacity.session_id,sessionId);
+});
+
+test('status without a conversation lists recent companions only, without IDs or text', async()=>{
+  const targets=new Map([[sessionId,{...bot,label:'Fixture buddy'}],['task-1',{kind:'task',id:'task-1',label:'private task'}],
+    ['gone',{kind:'bot',id:'gone-bot',label:'private gone'}]]);
+  const host=createHost({worker:worker(),resolveSession:id=>{ if(!targets.has(id))throw Error('gone'); return targets.get(id); }});
+  for(const id of ['gone','task-1',sessionId]) await host.emit(payloadEvent(id,request));
+  targets.delete('gone');
+  const call=async args=>(await host.emit({type:'tool-call',tool:'status',callId:randomUUID(),args}))[0].result;
+  for(const args of [{},{session_context:{session_id:null}}]){
+    const {companions,...counters}=await call(args);
+    assert.equal(counters.received,3);
+    assert.equal(companions.length,1);
+    const [entry]=companions;
+    assert.deepEqual([entry.name,entry.requests,entry.model,entry.context.percent,entry.compression.state],['Fixture buddy',1,'fixture',40,'available']);
+    assert.match(entry.lastRequestAt,/^\d{4}-/);
+    assert.doesNotMatch(JSON.stringify(companions),/private|canonical|fixture-bot|synthetic/);
+  }
+  assert.equal((await call({session_context:{session_id:sessionId}})).companions,undefined);
+  assert.equal((await call({session_context:{session_id:'task-1'}})).companions,undefined);
+});
+
+test('a message queued behind the running turn does not reject its summary', async()=>{
+  const {host,runtime,digest,messages,status}=hostMetrics('codex',{contextStatus:true});
+  await new Promise(setImmediate);
+  messages.length=0;
+  assert.equal((await host.emit(event()))[0].action,'transform');
+  // This companion route sends no turn events. The host still reports a run.
+  Object.assign(runtime,{phase:'running',active:true,started_at:new Date(Date.now()-50).toISOString()});
+  digest.queued_count=1;
+  assert.equal((await status()).currentCompression.state,'available');
+  assert.equal((await host.emit(tool('compress',{content:'[]'})))[0].result.status,'pending');
+  // A route picked for the next message does not change the running turn either.
+  runtime.pending={generation:2};
+  assert.equal((await status()).currentCompression.state,'available');
+  // Once the turn ends, the queued message is being prepared.
+  Object.assign(runtime,{phase:'completed',active:false});
+  assert.equal((await status()).currentCompression.reason,'waiting-for-payload');
+});

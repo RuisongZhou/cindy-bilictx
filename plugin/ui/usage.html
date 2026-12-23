@@ -696,6 +696,12 @@
   let refreshTimer;
   const lifetime = new AbortController();
 
+  function remoteNote(zh, computer, compactable) {
+    const name = computer || (zh ? '另一台电脑' : 'another computer');
+    return zh ? `模型由${computer ? `「${name}」` : name}提供，Bili 无法压缩此对话。` + (compactable ? '可点击「压缩上下文」，用当前引擎压缩。' : '')
+      : `The model runs on ${name}, so Bili cannot compress this chat.` + (compactable ? ' Use “Compact context” to compact it with the current engine.' : '');
+  }
+
   function renderCompaction(zh, used, format, folded) {
     const { state = 'idle', busy, reason, before, after } = details?.compaction ?? {};
     const running = requesting || state === 'running';
@@ -842,6 +848,7 @@
       if (compression?.state === 'unavailable') {
         compressionNote = compression.reason === 'compacting' ? ''
           : compression.reason === 'compacted' ? (zh ? '下一轮对话会重新计算上下文用量。' : 'Context usage will update on the next turn.')
+          : compression.reason === 'remote-model' ? remoteNote(zh, compression.computer, !!details?.compaction)
           : compression.reason === 'no-payload'
           ? (zh ? '本轮未收到模型请求正文，Bili 压缩不可用。' : 'Bili compression is unavailable because no model request body arrived this turn.')
           : (zh ? '当前没有可用于 Bili 压缩的请求。' : 'No current request is available for Bili compression.');
