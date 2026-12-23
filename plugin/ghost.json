@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "更新插件后自动启用新的内置组件，不用再到「版本」页手动点击。当前请求结束后才切换，已有的压缩结果会保留。\n新组件启动失败时继续使用旧组件。你手动恢复旧版后，插件不会自动切回同一版本，等内置组件再次更新时才会切换。\n修正「版本」页的标记：内置组件重新打包后，不再误显示为「本地」。",
+  "releaseNotes": "修正误报：对话闲置超过 1 分钟，或刚更新插件、重启 Cindy 后，「上下文」小窗不再提示「暂时无法自动压缩」。\n真的无法自动压缩时会写明原因，例如请求内容太大、处理超时。\nBili 遇到无法识别的单个请求时，不再因此退回旧组件。\n模型偶尔会在回复开头写出 <acp ref=… /> 这类内部标签。插件现在会从发给模型的历史中去掉它，减少再次出现。已经显示的回复不会改变。",
   "mcpApps": {
     "ui": {
       "resources": [

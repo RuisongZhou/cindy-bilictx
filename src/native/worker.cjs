@@ -188,6 +188,10 @@ const wrapGhost = (tool, target) => tool === 'call_tool' ? { name: 'ghost_call',
 // of the next user message. A model that never sees itself write a tag has
 // nothing to imitate, and the refs stay available for choosing ranges.
 const refTags=/^\s*(?:<acp\b[^<>]*>m\d{5,}<\/acp>\s*)+/;
+// Models also invent forms Bili never renders, such as <acp ref="m00004" />.
+// Bili may have folded such a reply already and must keep seeing the same
+// text, so these are dropped from its output instead of its input.
+const echoedTags=/^\s*(?:(?:<acp\b[^<>]*>m\d{5,}<\/acp>|<acp\s[^<>]*\bm\d{5,}\b[^<>]*(?:\/>|>\s*<\/acp>))\s*)+/;
 function textSlots(message){
   if(typeof message?.content==='string')return [{get text(){return message.content;},set text(value){message.content=value;}}];
   const parts=Array.isArray(message?.content)?message.content:Array.isArray(message?.parts)?message.parts:[];
@@ -202,10 +206,11 @@ function moveReplyRefs(messages){
   let refs=[];
   for(const message of messages??[]){
     if(isReply(message))for(const slot of textSlots(message)){
-      const tags=slot.text.match(refTags)?.[0];
-      if(!tags||tags.length===slot.text.length)continue;
-      refs.push(...tags.match(/<acp\b[^<>]*>m\d{5,}<\/acp>/g).map(tag=>tag.replace('<acp','<acp of="earlier reply"')));
-      slot.text=slot.text.slice(tags.length);
+      const tags=slot.text.match(refTags)?.[0]??'';
+      if(tags.length===slot.text.length)continue;
+      if(tags)refs.push(...tags.match(/<acp\b[^<>]*>m\d{5,}<\/acp>/g).map(tag=>tag.replace('<acp','<acp of="earlier reply"')));
+      const text=slot.text.slice(tags.length);
+      slot.text=text.replace(echoedTags,'')||text;
     }else if(message?.role==='user'&&refs.length){
       const slot=textSlots(message).find(part=>refTags.test(part.text));
       if(!slot)continue;
@@ -522,7 +527,7 @@ async function dispatch(method,params){
   const alternative=codex?' If tools.mcp__cindy__ghost_call is missing but tools.mcp__cindy__call_tool is available, use '+execCall('call_tool')+' in exec instead.':
     pi||grok||agy?' If the Cindy server lists call_tool but not ghost_call, name call_tool instead and pass {name:"ghost_call",args:<the ghost_call arguments>}.':'';
   const note=inspect+
-    'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress.'+alternative+' The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; acp_status, search_context and decompress are not. This replaces every instruction to call acp_status before compressing: each request is prepared afresh, so the message refs visible in it are current, also after a model or engine switch. Choose ranges directly from those refs; a ref that does not resolve is rejected without changing the conversation. The <acp> tags are added to user messages automatically. A tag marked of="earlier reply" gives the ref of your reply before that message. Never write such a tag in a reply.'+
+    'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress.'+alternative+' The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; acp_status, search_context and decompress are not. This replaces every instruction to call acp_status before compressing: each request is prepared afresh, so the message refs visible in it are current, also after a model or engine switch. Choose ranges directly from those refs; a ref that does not resolve is rejected without changing the conversation. The <acp> tags are added to user messages automatically. A tag marked of="earlier reply" gives the ref of your reply before that message. Never write an <acp> element in a reply, in any form.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');
   const transport=compaction?undefined:{tools:nativeRequest.tools,note};
   if(!compaction&&responses)body.instructions=[body.instructions,note].filter(Boolean).join('\n\n');

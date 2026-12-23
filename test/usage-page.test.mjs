@@ -103,6 +103,23 @@ for (const [locale,theme,inputLabel,savedLabel,unavailable] of [
       details.compression={state:'unavailable',reason:'remote-model'};
       await refresh();
       assert.match(nodes.get('context-note').textContent,/另一台电脑|another computer/);
+      // Each reason reads differently, and one that clears itself needs no action.
+      const notes=new Set();
+      for(const reason of ['no-payload','oversized','incremental','disabled','no-gateway','unsupported-body','deadline','failed','unknown']){
+        details={compression:{state:'unavailable',reason},compaction:{state:'idle'}};
+        await refresh();
+        const note=nodes.get('context-note').textContent;
+        notes.add(note);
+        assert.equal(/压缩上下文|Compact context/.test(note),!['deadline','failed'].includes(reason),reason);
+        assert.equal(/下次发消息会自动重试|try again with your next message/.test(note),['deadline','failed'].includes(reason),reason);
+      }
+      assert.equal(notes.size,9);
+      details.compression.reason='retained';
+      await refresh();
+      assert.match(nodes.get('context-note').textContent,/内容太大|too large/);
+      details={compression:{state:'available'}};
+      await refresh();
+      assert.equal(nodes.get('context-note').dataset.state,'success');
       details={compression:{state:'waiting'}};
       await refresh();
       assert.equal(nodes.get('source-pill').hidden,true);

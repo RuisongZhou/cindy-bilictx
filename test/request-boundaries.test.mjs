@@ -558,7 +558,8 @@ for (const engine of ['acp','codex','cc','pi']) test(engine+' reads host occupan
   const {host,status,capacity,calls}=hostMetrics(engine);
   const result=await status();
   assert.deepEqual(JSON.parse(JSON.stringify(result.currentContext)),{source:'cindy',used:350000});
-  assert.equal(result.currentCompression.state,'unavailable');
+  // This turn ended before the plugin started, so nothing was missed yet.
+  assert.equal(result.currentCompression.state,'waiting');
   assert.equal((await host.emit(tool('compress',{content:'[]'})))[0].result.status,'unavailable');
   assert.doesNotMatch(JSON.stringify(result),/private/);
   assert.deepEqual((await read(host,'context')).context,{source:'cindy',used:350000});
@@ -632,6 +633,114 @@ test('a Bili snapshot keeps its own limit when host usage is also available',asy
   assert.equal(result.currentContext.source,'bili');
   assert.equal(result.currentContext.limit,100);
   assert.equal(result.currentCompression.state,'available');
+});
+
+test('an idle chat stays ready while its expired view still rejects a summary', async()=>{
+  let now=Date.now();
+  const host=createHost({resolveSession:()=>bot,now:()=>now,worker:worker()});
+  const send=()=>{const msg=event();msg.deadline=now+2000;return host.emit(msg);};
+  const compress=async()=>(await host.emit(tool('compress',{content:'[]'})))[0].result.status;
+  await send();
+  now+=61000;
+  assert.deepEqual((await read(host,'context')).compression,{state:'available'});
+  assert.equal((await host.emit(tool('status')))[0].result.currentCompression.state,'available');
+  assert.equal(await compress(),'unavailable');
+  now+=3600000;
+  assert.deepEqual((await read(host,'context')).compression,{state:'available'});
+  await send();
+  assert.equal(await compress(),'pending');
+  // A real failure is still reported, however long the chat then stays idle.
+  const huge=event({...request,messages:[{role:'user',content:'x'.repeat(950001)}]});
+  huge.deadline=now+2000;
+  await host.emit(huge);
+  now+=61000;
+  assert.deepEqual((await read(host,'context')).compression,{state:'unavailable',reason:'oversized'});
+});
+
+test('a side request without tools keeps the state of the conversation', async()=>{
+  const native=worker();
+  const host=createHost({resolveSession:()=>bot,worker:{async request(method,params){
+    if(method==='bridge/upload')this.request.body=(params.offset?this.request.body:'')+params.text;
+    const reply=await native.request(method,params);
+    if(method!=='bridge/prepare')return reply;
+    const {wireName,request:sent}=JSON.parse(this.request.body);
+    const receipt={format:'anthropic',messageCount:sent.messages.length};
+    return {result:wireName?{...reply.result,receipt}:{receipt,state:'received',processingMs:1}};
+  }}});
+  const say=(count,tools)=>host.emit(event({...request,tools,messages:Array.from({length:count},(_,i)=>({role:i%2?'assistant':'user',content:'synthetic'}))}));
+  const state=async()=>(await read(host,'context'));
+  const compress=async()=>(await host.emit(tool('compress',{content:'[]'})))[0].result.status;
+  const other=[{name:'unrelated',input_schema:{}}];
+  await say(5,request.tools);
+  for(const [count,tools] of [[1,undefined],[5,undefined],[7,[]],[2,other]]){
+    await say(count,tools);
+    const {compression,context}=await state();
+    assert.deepEqual(compression,{state:'available'});
+    assert.equal(context.used,40);
+    assert.equal(await compress(),'pending');
+  }
+  // The conversation itself has moved on without the gateway.
+  await say(7,other);
+  assert.equal((await state()).compression.reason,'no-gateway');
+  assert.equal(await compress(),'unavailable');
+});
+
+test('a request that times out behind another chat keeps its reason in the popover', async()=>{
+  const slow=Promise.withResolvers();
+  const host=createHost({resolveSession:id=>id==='busy'?slow.promise:bot,worker:worker()});
+  await host.emit(event());
+  const blocked=host.emit(payloadEvent('busy',request,{deadlineMs:3000}));
+  const started=host.emit(turn('start'));
+  await new Promise(resolve=>setTimeout(resolve,5));
+  await host.emit({...event(),deadline:Date.now()+100});
+  slow.resolve(bot);
+  await Promise.all([blocked,started]);
+  assert.equal((await read(host,'context')).compression.reason,'deadline');
+  await host.emit({...turn('end'),data:{sessionId,usage,endReason:'completed'}});
+  assert.equal((await read(host,'context')).compression.reason,'deadline','the turn did reach Bili');
+  await host.emit(turn('start'));
+  assert.equal((await read(host,'context')).compression.state,'waiting');
+});
+
+test('a slow target lookup does not remove the companion from the status bar', async()=>{
+  let slow;
+  const host=createHost({resolveSession:()=>slow?.promise??bot,contextStatus:true,worker:worker()});
+  await new Promise(setImmediate);
+  await host.emit(event());
+  assert.equal(host.contributions.get(sessionId).title,'上下文 40%');
+  slow=Promise.withResolvers();
+  await host.emit({...event(),deadline:Date.now()+100});
+  slow.resolve(bot);
+  assert.equal(host.contributions.get(sessionId).visible,true);
+  assert.equal((await read(host,'context')).compression.reason,'deadline');
+});
+
+test('only a turn that ran while the plugin was listening can count as missed', async()=>{
+  let now=Date.now(), generation=1;
+  const native=worker();
+  const {host,messages,runtime,status}=hostMetrics('codex',{now:()=>now,resolveSession:id=>({...bot,id}),
+    worker:{request:async(method,params)=>method==='runtime/open'
+      ? {result:{component:{componentId:'fixture',generation}}} : native.request(method,params)}});
+  const send=id=>{const msg=payloadEvent(id,request);msg.deadline=now+2000;return host.emit(msg);};
+  const next=id=>{
+    now+=1000;
+    messages.unshift(...savedTurn(id,now,now+100));
+    delete messages[0].agentMeta.turnUsageDetails;
+    runtime.started_at=new Date(now+10).toISOString();
+    now+=200;
+  };
+  delete messages[0].agentMeta.turnUsageDetails;
+  assert.equal((await status()).currentCompression.state,'waiting');
+  next('missed');
+  assert.deepEqual(JSON.parse(JSON.stringify((await status()).currentCompression)),{state:'unavailable',reason:'no-payload'});
+  next('received');
+  await send(sessionId);
+  assert.equal((await status()).currentCompression.state,'available');
+  // Another chat's request brings in a new engine and clears every reading.
+  generation++;
+  now+=1000;
+  await send('another-chat');
+  assert.equal((await status()).currentCompression.state,'waiting');
 });
 
 test('a late host counter cannot replace a newer read or survive loss of the runtime capability', async()=>{

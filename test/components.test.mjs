@@ -744,3 +744,47 @@ test('an engine that fails its check leaves the old one working and is not retri
   await app.send(raw);
   assert.equal((await app.settled()).component.version, '0.1.218');
 });
+
+test('a request the engine cannot read leaves the updated engine and its folds in place', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  await app.send(raw);
+  f.update();
+  app = await f.start();
+  await app.send(raw);
+  assert.equal((await app.settled()).component.previousVersion, '0.1.216');
+  await app.send(raw);
+  const before = await app.status();
+  const unreadable = structuredClone(raw);
+  unreadable.messages[2].content = null;
+  for (const body of [{model:'fixture', input:'plain text', tools:[]}, unreadable])
+    assert.equal((await app.send(body)).action, 'allow');
+  const {version, runtimeId, lastRollback} = await app.status();
+  assert.deepEqual({version, runtimeId, lastRollback}, {version:'0.1.218', runtimeId:before.runtimeId, lastRollback:null});
+  assert.equal((await app.send(raw)).action, 'transform');
+});
+
+test('an updated engine that stops loading is not reactivated from an older checkpoint', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  await app.send(raw);
+  f.update();
+  app = await f.start();
+  await app.send(raw);
+  await app.settled();
+  const newest = read(f.selectionFile).current;
+  await app.worker.stop();
+  // The package is intact but its isolate cannot start this time.
+  const states = path.join(path.dirname(f.selectionFile), 'states', newest.state);
+  fs.renameSync(states, states + '-away');
+  app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  await app.idle();
+  const status = await app.status();
+  assert.deepEqual([status.version, status.autoUpdate, status.bundledUpdate], ['0.1.216', false, true]);
+  fs.renameSync(states + '-away', states);
+  const listed = (await app.host.fromSettings({type:'maintenance-status', reqId:'versions'}))[0].maintenance.versions;
+  assert.equal(listed.find(item => item.id === newest.id).restorable, true, 'its folds can still be restored');
+});

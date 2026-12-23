@@ -31,7 +31,7 @@ Grants are saved on each computer. After you change the main computer, grant acc
 
 From Cindy 0.1.202, an agent on one computer can call `status` on another. These calls carry no current chat, so `companions` lists up to five companions recently used on that computer, with name, model, context usage and compression status. Chat text and session IDs are left out.
 
-In `status`, `currentContext` gives the available estimate and its source for this chat. `currentCompression` reports whether Bili is waiting for a request, ready to compress or unavailable. If a turn completes with usage but Bili received no request body, compression is unavailable for that turn. For Codex, `currentGateway` shows tool declaration counts and the matching result. Instance counters span multiple chats.
+In `status`, `currentContext` gives the available estimate and its source for this chat. `currentCompression` reports whether Bili is waiting for a request, ready to compress or unavailable. If a turn completes with usage but Bili received no request body, compression is unavailable for that turn. After Bili handles a request, the chat stays ready while idle. If Bili could not handle it, the popover gives the reason, such as a request that is too large or a timeout. For Codex, `currentGateway` shows tool declaration counts and the matching result. Instance counters span multiple chats.
 
 On hosts with task digests, the plugin checks the chat's queue and most recent route change time to hide old usage while waiting for new measurements. Input estimates show token counts only. Percentages use the same Bili snapshot or an available host window matching the session, engine, model and provider. During a turn, the host count appears after an observed change or on completion.
 

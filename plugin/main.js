@@ -125,12 +125,11 @@ function compressionDetails(sessionId) {
     return { state: 'unavailable', reason: 'remote-model', computer: supplier.name };
   if (recorded?.preparing) return { state: 'waiting', reason: 'waiting-for-payload' };
   if (context?.compressionReason) return { state: 'unavailable', reason: context.compressionReason };
-  const view = views.get(sessionId);
-  if (context?.requestAt !== undefined) {
-    return view && Date.now() - view.created <= 60000 ? { state: 'available' }
-      : { state: 'unavailable', reason: 'no-fresh-view' };
-  }
-  if (cindyUsageBySession.get(sessionId)?.hostCompleted) return { state:'unavailable', reason:'no-fresh-view' };
+  // Bili prepared the last request here. Its view expires after a minute, but
+  // the next request gets a new one, so an idle chat is still ready. The
+  // compress tool checks the age of the view itself.
+  if (context?.requestAt !== undefined) return { state: 'available' };
+  if (recorded?.missedTurn) return { state: 'unavailable', reason: 'no-payload' };
   return { state: 'waiting', reason: 'waiting-for-payload' };
 }
 
@@ -160,7 +159,7 @@ function historyFailure(state, error) {
   state.historyExpires = undefined;
   state.current = undefined;
   state.hostContext = undefined;
-  state.hostCompleted = false;
+  state.missedTurn = false;
   state.liveSample = undefined;
   state.supplier = undefined;
   if (state.historyStatus === 'denied') {
@@ -305,11 +304,11 @@ async function readHostState(sessionId) {
   return state;
 }
 
-function updateHostContext(state, host, live, user, reply, active) {
+function updateHostContext(state, host, live, user, reply, active, unseen) {
   const previous = state.liveSample;
   state.liveSample = undefined;
   state.hostContext = undefined;
-  state.hostCompleted = false;
+  state.missedTurn = false;
   if (!host?.measurement || state.preparing || routeChanged(host.route, live) ||
       routeChanged(host.route, state.current)) return;
   if (host.running) {
@@ -329,7 +328,8 @@ function updateHostContext(state, host, live, user, reply, active) {
       !(Date.parse(reply.createdAt) >= Date.parse(user.createdAt)))) return;
   if (reply && Date.parse(reply.createdAt) < Math.max(host.switchedAt, live?.turnStarted ?? 0)) return;
   state.hostContext = host.measurement;
-  state.hostCompleted = true;
+  // A turn from before the plugin started says nothing about the next one.
+  state.missedTurn = unseen;
 }
 
 async function refreshCindyUsage(sessionId, { force = false } = {}) {
@@ -390,7 +390,7 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
     state.current = !activeTurns.has(sessionId) && !previousTurn && answersUser ? latest : undefined;
     const live = contextBySession.get(sessionId);
     updateHostContext(state, context === previous && !previousTurn ? preparation : undefined,
-      live, user, reply, activeTurns.has(sessionId));
+      live, user, reply, activeTurns.has(sessionId), userAt > listeningSince && afterPayload);
     if (!state.preparing && userAt > listeningSince && afterPayload && !live?.compressionReason &&
         live?.requestAt === undefined && currentReply(live, state)) {
       rememberContext(sessionId, { ...live, turnStarted: live?.turnStarted ?? userAt, compressionReason: 'no-payload' });
@@ -636,7 +636,7 @@ function clearTurnMetrics(sessionId, turnStarted, details) {
     recorded.preparing = false;
     recorded.current = undefined;
     recorded.hostContext = undefined;
-    recorded.hostCompleted = false;
+    recorded.missedTurn = false;
     recorded.liveSample = undefined;
     recorded.checked = undefined;
   }
@@ -666,6 +666,7 @@ function rememberResult(sessionId, target, result, route, requestAt, compression
   const { inputTokens, canPrepareResponses } = result.receipt;
   const estimatedWindow = !result.request && canPrepareResponses && isCount(inputTokens) ? inputTokens : undefined;
   rememberContext(sessionId, { window, processingMs, inputTokens, estimatedWindow, gateway, requestAt,
+    messages: result.request ? result.receipt.messageCount : undefined,
     turnStarted: activeTurns.get(sessionId)?.startedAt, model: route?.model, providerId: route?.providerId,
     agentKind: route?.agentKind, agentDeviceId: route?.agentDeviceId, compressionReason });
 }
@@ -873,6 +874,15 @@ async function refreshCompletedTurn(sessionId) {
   }, 500);
 }
 
+// Payloads are counted on arrival, while turn events wait for the queue. Count
+// them on the turn that has begun, even if its start is still waiting.
+const arrivedTurns = new Map();
+function noteTurnStart(sessionId) {
+  arrivedTurns.delete(sessionId);
+  arrivedTurns.set(sessionId, { requests: 0, startedAt: Date.now() });
+  if (arrivedTurns.size > 128) arrivedTurns.delete(arrivedTurns.keys().next().value);
+}
+
 function handleTurn(msg) {
   if (msg.dropped) {
     views.clear();
@@ -883,12 +893,15 @@ function handleTurn(msg) {
   const { sessionId, usage, model } = msg.data ?? {};
   if (!sessionId) return;
   if (msg.name === 'did-turn-start') {
+    const turn = msg.turn ?? { requests: 0, startedAt: Date.now() };
+    if (arrivedTurns.get(sessionId) === turn) arrivedTurns.delete(sessionId);
     activeTurns.delete(sessionId);
     receiptCandidates.delete(sessionId);
-    const startedAt = Date.now();
-    activeTurns.set(sessionId, {requests:0, startedAt});
+    activeTurns.set(sessionId, turn);
     if (activeTurns.size > 128) activeTurns.delete(activeTurns.keys().next().value);
-    clearTurnMetrics(sessionId, startedAt, { model });
+    // A request of this turn may already have been sent unchanged. Keep why.
+    if (turn.requests && contextBySession.get(sessionId)?.turnStarted >= turn.startedAt) return;
+    clearTurnMetrics(sessionId, turn.startedAt, { model });
     return;
   }
   const turn = activeTurns.get(sessionId);
@@ -1551,6 +1564,13 @@ async function handle(msg, payload){
             setTimeout(() => void checkReceipt(candidate), 8000);
           }
         }
+        // The harness also sends side requests, for example to name the chat.
+        // They carry a shorter history or no tools at all, and say nothing
+        // about the conversation Bili has just prepared. Codex can keep its
+        // tools inside the history, so there only the length counts.
+        const main = reason === 'no-gateway' ? contextBySession.get(sessionId)?.messages : undefined;
+        if (main > result.receipt.messageCount ||
+            (main && ['anthropic','openai'].includes(format) && !request.tools?.length)) return;
         rememberResult(sessionId, target, result, route, started, result.request ? undefined : reason, diagnostic);
       },
       () => rememberBypass(sessionId, payload, route, 'failed'),
@@ -1568,8 +1588,9 @@ async function handle(msg, payload){
     clearTimeout(timer);
     if (!submitted && latestPayloads.get(sessionId) === payload) {
       views.delete(sessionId);
-      if (!target?.id) forgetCompanion(sessionId);
-      else if (target.kind === 'bot' && bypassReason) rememberBypass(sessionId, payload, msg.data.route, bypassReason);
+      // A slow lookup says nothing about whether the companion still exists.
+      if (!target?.id && bypassReason !== 'deadline') forgetCompanion(sessionId);
+      else if (target?.kind !== 'task' && bypassReason) rememberBypass(sessionId, payload, msg.data.route, bypassReason);
       else rememberContext(sessionId);
     }
   }
@@ -1599,7 +1620,7 @@ cindy.onHostMessage(msg=>{
     latestPayloads.set(sessionId, payload);
     if (latestPayloads.size>128) latestPayloads.delete(latestPayloads.keys().next().value);
     receiptCandidates.delete(sessionId);
-    const turn = activeTurns.get(sessionId);
+    const turn = arrivedTurns.get(sessionId) ?? activeTurns.get(sessionId);
     if (turn) turn.requests++;
     const bypass = reason => {
       rememberBypass(sessionId, payload, route, reason);
@@ -1631,8 +1652,12 @@ cindy.onHostMessage(msg=>{
   if (msg.type === 'event' && (msg.name === 'did-turn-start' || msg.name === 'did-turn-end')) {
     // Order turn bookkeeping with payloads. The caller may await the ledger
     // write, but the next model request does not depend on it.
-    let write;
-    const applied = queue.then(() => { write = handleTurn(msg); });
+    let write, turn;
+    if (msg.name === 'did-turn-start' && msg.data?.sessionId) {
+      noteTurnStart(msg.data.sessionId);
+      turn = arrivedTurns.get(msg.data.sessionId);
+    }
+    const applied = queue.then(() => { write = handleTurn({ ...msg, turn }); });
     queue = applied.catch(() => {});
     return applied.then(() => write);
   }
@@ -1681,7 +1706,8 @@ async function maintain(data){
       })().finally(() => { maintenanceStatusRequest=undefined; });
       await maintenanceStatusRequest;
       publishMaintenance(data.reqId);
-      void followBundled(maintenance.component);
+      // An automatic switch would count as use and withdraw the offered import.
+      if (!['import-ready','import-waiting'].includes(maintenance.migration)) void followBundled(maintenance.component);
     } catch {
       channel.postMessage({from:'brain',reqId:data.reqId,type:'maintenance-state',ok:false,
         maintenance:{...maintenance,error:'COMPONENT_WORKER_UNAVAILABLE'}});

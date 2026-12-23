@@ -729,6 +729,24 @@
       : `The model runs on ${name}, so Bili cannot compress this chat automatically.` + (compactable ? ' Use “Compact context” when you need it.' : '');
   }
 
+  // Name what stopped Bili from handling the last request.
+  function unavailableNote(zh, reason, manual) {
+    // Large images reach this limit as well, even in a short chat.
+    const tooLarge = zh ? '上次请求的内容太大（对话太长或带有大图片），Bili 暂时无法自动压缩。' : 'The last request was too large for Bili to compress, because of a long chat or large images.';
+    const notes = {
+      'no-payload': zh ? 'Bili 没有收到这一轮的内容，暂时无法自动压缩。' : 'Bili did not receive this turn, so automatic compression is unavailable.',
+      oversized: tooLarge, retained: tooLarge,
+      incremental: zh ? '引擎这次只发送了新增内容，Bili 看不到完整对话，暂时无法自动压缩。' : 'The engine sent only what was new. Bili needs the whole chat to compress it automatically.',
+      disabled: zh ? 'Bili 的压缩功能已关闭。' : 'Compression is turned off in Bili.',
+      'no-gateway': zh ? '这次请求没有带上 Bili 需要的 Cindy 工具，暂时无法自动压缩。' : 'The last request did not include the Cindy tool Bili needs, so automatic compression is unavailable.',
+      'unsupported-body': zh ? 'Bili 不支持这次请求的格式，暂时无法自动压缩。' : 'Bili does not support the format of the last request, so automatic compression is unavailable.',
+    };
+    // These affect one request only. The next message tries again by itself.
+    if (reason === 'deadline') return zh ? 'Bili 处理上一次请求时超时，下次发消息会自动重试。' : 'Bili ran out of time on the last request. It will try again with your next message.';
+    if (reason === 'failed') return zh ? 'Bili 处理上一次请求时出错，下次发消息会自动重试。' : 'Bili could not process the last request. It will try again with your next message.';
+    return (notes[reason] ?? (zh ? 'Bili 暂时无法自动压缩这个对话。' : 'Bili cannot compress this chat automatically right now.')) + manual;
+  }
+
   function renderCompaction(zh, used, format, folded, percent) {
     const { state = 'idle', busy, reason, before, after } = details?.compaction ?? {};
     const running = requesting || state === 'running';
@@ -879,9 +897,7 @@
         compressionNote = compression.reason === 'compacting' ? ''
           : compression.reason === 'compacted' ? details?.compaction?.state === 'completed' ? '' : (zh ? '发送下一条消息后更新用量。' : 'Usage will update after your next message.')
           : compression.reason === 'remote-model' ? remoteNote(zh, compression.computer, !!details?.compaction)
-          : (compression.reason === 'no-payload'
-            ? (zh ? 'Bili 没有收到这一轮的内容，暂时无法自动压缩。' : 'Bili did not receive this turn, so automatic compression is unavailable.')
-            : (zh ? 'Bili 暂时无法自动压缩这个对话。' : 'Bili cannot compress this chat automatically right now.')) + manual;
+          : unavailableNote(zh, compression.reason, manual);
       }
       const usageNote = !known(used) && !['compacting', 'compacted'].includes(compression?.reason) ? historyNote || (compression?.state === 'unavailable'
         ? (zh ? '暂时没有用量数据。' : 'No usage data yet.') : '') : '';

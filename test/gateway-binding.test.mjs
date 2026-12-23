@@ -107,9 +107,12 @@ for (const format of ['anthropic', 'openai', 'responses', 'google']) {
       const tag = '<acp tokens="3" type="text" time="2026-12-22 21:06:18">m00099</acp>';
       const { model, messages } = textConversation(6);
       messages[2].content = `${tag}\nUSER_QUOTE ${messages[2].content}`;
-      messages[3].content = `${tag}\n${tag}\nECHOED ${messages[3].content}`;
+      messages[3].content = `${tag}\n${tag}\n<acp ref="m00099" />\n\nECHOED ${messages[3].content}`;
       messages[5].content = `INLINE ${tag} ${messages[5].content}`;
       messages[7].content = tag;
+      // Forms that models invent. A different element is part of the reply.
+      messages[9].content = `<acp ref="m00099"></acp>CLOSED ${messages[9].content}`;
+      messages[11].content = `<acp-retrieved ref="m00099" />KEPT ${messages[11].content}`;
       const declarations = piMcpTools.map(({ name, parameters }) => ({ name, parametersJsonSchema: parameters }));
       const request = {
         anthropic: { model, max_tokens: 8192, messages, tools: piMcpTools.map(({ name, parameters }) => ({ name, input_schema: parameters })) },
@@ -133,6 +136,8 @@ for (const format of ['anthropic', 'openai', 'responses', 'google']) {
       assert(users.every(text => /^<acp /.test(text)));
       assert(replies.filter(text => !text.includes('m00099')).every(text => !text.includes('<acp')));
       assert(replies.some(text => text.startsWith('ECHOED Answer 1')), 'a copied tag is dropped');
+      assert(replies.some(text => text.startsWith('CLOSED Answer')), 'an invented tag is dropped');
+      assert(replies.some(text => text.startsWith('<acp-retrieved ref="m00099" />KEPT')), 'another element stays');
       assert(replies.some(text => text.startsWith(`INLINE ${tag}`)), 'a tag quoted inside a reply stays');
       assert(users.some(text => text.includes(`${tag}\nUSER_QUOTE`)), 'user text stays');
       // Every reply before the last user message still has its ref, once and in order.

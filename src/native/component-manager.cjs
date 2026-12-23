@@ -239,6 +239,9 @@ class ComponentManager {
         if(!fs.lstatSync(this.stateRoot(descriptor),{throwIfNoEntry:false})?.isDirectory())fail('STATE_MISSING');
         actor=this.spawn(component,descriptor);await actor.ready;
         if(descriptor!==selected.current)this.save({...selected,current:descriptor,previous:undefined,
+          // Following this release again would start from the older checkpoint
+          // and drop the newer one from the versions that can be restored.
+          declined:this.declinedWith(...this.releaseInfo(selected.current)),
           history:[selected.current,...saved.filter(item=>item.id!==descriptor.id)],lastRollback:'COMPONENT_LOAD_FAILED'});
         this.setActor(actor,component);return;
       } catch {
@@ -289,6 +292,9 @@ class ComponentManager {
   // activates them again.
   declinedWith(...infos) {
     return [...new Set([...(this.selection.declined??[]),...infos.map(releaseKey)])].slice(-16);
+  }
+  releaseInfo(descriptor) {
+    try {return [inspect(path.join(this.base,'packages',descriptor.id),descriptor.id,false).info];} catch {return [];}
   }
   savedVersions() {
     const {previous, history}=this.selection;
@@ -445,6 +451,10 @@ class ComponentManager {
         return result;
       }
       catch(error) {
+        // The engine answered: it could not serve this one call and is still
+        // running. Every request is read before it is prepared, so only an
+        // error while preparing a readable request points to the engine.
+        if(error.message==='ENGINE_CALL_FAILED'&&method!=='prepare')throw error;
         if(this.selection.previous)await this.restorePrevious('ENGINE_RUNTIME_FAILED');
         else if(this.actor.dead)await this.restore();
         throw error;
