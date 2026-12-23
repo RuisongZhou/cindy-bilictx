@@ -1472,6 +1472,8 @@ async function handle(msg, payload){
     if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
     stats.engineVersion=runtime.component?.version;
     stats.lastRollback=runtime.component?.lastRollback??null;
+    // Switch after this request, so it never waits for the new engine.
+    void queue.then(() => followBundled(runtime.component));
     const chatGateway=openAIChatBinding(request);
     const google = Array.isArray(request.contents);
     const format=google?'google':Array.isArray(request.input)?'responses':chatGateway?'openai':'anthropic';
@@ -1652,6 +1654,15 @@ async function maintenanceRpc(method,params={}){
   const reply=await cindy.node.request({method,params,timeoutMs:60000,maxTotalMs:180000});
   if(!reply.ok)throw Error('COMPONENT_WORKER_UNAVAILABLE');return reply.result;
 }
+// A plugin update brings a newer engine or adapter. Follow it without asking,
+// through the same verified switch as the button. The worker withholds
+// autoUpdate for a release that failed here or that the user left.
+let followedFrom;
+function followBundled(component) {
+  if (!component?.autoUpdate || maintenance.active || followedFrom === component.componentId) return;
+  followedFrom = component.componentId;
+  return maintain({ type: 'update-component', reqId: crypto.randomUUID(), id: 'v' + component.bundledVersion, automatic: true });
+}
 async function maintain(data){
   if(maintenanceResults.has(data.reqId)){
     channel.postMessage({from:'brain',reqId:data.reqId,...maintenanceResults.get(data.reqId)});return;
@@ -1670,12 +1681,14 @@ async function maintain(data){
       })().finally(() => { maintenanceStatusRequest=undefined; });
       await maintenanceStatusRequest;
       publishMaintenance(data.reqId);
+      void followBundled(maintenance.component);
     } catch {
       channel.postMessage({from:'brain',reqId:data.reqId,type:'maintenance-state',ok:false,
         maintenance:{...maintenance,error:'COMPONENT_WORKER_UNAVAILABLE'}});
     }
     return;
   }
+  let failed=false;
   maintenance={...maintenance,active:true,phase:'opening',error:null};publishMaintenance();
   try{
     // Existing payload processing drains first. New payloads bypass immediately
@@ -1706,11 +1719,14 @@ async function maintain(data){
       }
       if(data.type==='update-component'){
         const result=await maintenanceRpc('component/activate-bundled',{tag:data.id});
-        if(result.state!=='activated'&&result.state!=='current')throw Error(result.error);
+        failed=result.state!=='activated'&&result.state!=='current';
+        // Nobody asked for an automatic switch. The old engine keeps working
+        // and the button stays available, so log the failure only.
+        if(failed&&!data.automatic)throw Error(result.error);
         views.clear();
         clearContext();
         runtimeGeneration=undefined;
-        maintenance.phase='updated';
+        maintenance.phase=failed?'idle':'updated';
       }
       if(data.type==='rollback-component'){
         views.clear();
@@ -1735,7 +1751,7 @@ async function maintain(data){
     maintenance.phase='failed';maintenance.error='COMPONENT_WORKER_UNAVAILABLE';maintenance.component=null;maintenance.versions=[];
   }finally{
     maintenance.active=false;
-    recordEvent({ state: maintenance.error ? 'maintenance-failed' : data.type });
+    recordEvent({ state: maintenance.error || failed ? 'maintenance-failed' : data.type });
     const result={ok:!maintenance.error,type:'maintenance-state',maintenance:{...maintenance}};
     maintenanceResults.set(data.reqId,result);
     if(maintenanceResults.size>64)maintenanceResults.delete(maintenanceResults.keys().next().value);

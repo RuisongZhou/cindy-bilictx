@@ -57,6 +57,16 @@ async function fixture(targetTag='v0.1.218') {
     return {directory,bundled,current,entry:path.join(directory,'runtime/worker.cjs'),env:{PATH:process.env.PATH,HOME:directory,XDG_CONFIG_HOME:path.join(directory,'config'),BILLION_CANDY_TEST_ROOT:path.join(directory,'owners')}};
   } catch(error) {fs.rmSync(directory,{recursive:true,force:true});throw error;}
 }
+function releaseOf(directory) {
+  const {version, adapterVersion} = JSON.parse(fs.readFileSync(path.join(directory, 'component.json'), 'utf8'));
+  return version + '+' + (adapterVersion ?? 0);
+}
+function decline(ownerRoot, release) {
+  for (const name of ['selection.json', 'selection-recovery.json']) {
+    const file = path.join(ownerRoot, 'components', name);
+    atomic(file, {...read(file), declined:[release]});
+  }
+}
 function request() {
   const raw=textConversation(35);
   raw.tools=[{name:'cindy_mcp_call_tool',input_schema:{type:'object',properties:{server:{type:'string'},tool:{type:'string'},args:{type:'object'}}}},{name:'cindy_mcp_list_tools',input_schema:{type:'object'}}];
@@ -248,7 +258,7 @@ test('component failures: reject invalid identities before loading; real thread 
   } finally {await manager?.close();fs.rmSync(f.directory,{recursive:true,force:true});}
 });
 
-test('plugin updates preserve local Bili and fresh installs use the included engine',async()=>{
+test('a declined release stays off across plugin updates and fresh installs use the included engine',async()=>{
   const f=await fixture();
   const ownerKey=randomUUID();
   const env=f.env;
@@ -274,7 +284,7 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     assert.equal(first.result.component.version,original.result.component.version);
     assert.equal(first.result.component.componentId,original.result.component.componentId);
     assert.equal(first.result.component.generation,original.result.component.generation);
-    assert.equal(first.result.component.bundled,false);
+    assert.equal(first.result.component.bundled,true,'repacking the same adapter is still the included release');
     const sameVersion=await worker.request('component/activate-bundled',{tag:'v0.1.216'});
     assert.equal(sameVersion.result.state,'current');
     const cachedPath=path.join(env.BILLION_CANDY_TEST_ROOT,ownerKey,'components/packages');
@@ -295,7 +305,7 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     const checkpointPath=path.join(ownerRoot,'components/states',checkpoint.state);
     fs.mkdirSync(checkpointPath,{recursive:true});
     // Even a duplicate build must survive while it backs a checkpoint.
-    atomic(selectionPath,{...read(selectionPath),previous:checkpoint});
+    atomic(selectionPath,{...read(selectionPath),previous:checkpoint,declined:[releaseOf(f.current)]});
     const duplicateManifest=JSON.stringify({...manifest,cacheFixture:'unreferenced'});
     const duplicateId=digest(duplicateManifest);
     fs.cpSync(f.bundled,path.join(cachedPath,duplicateId),{recursive:true});
@@ -545,6 +555,7 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
     assert.equal(legacy.diagnostics,false);
     assert.equal((await hostFor().emit(payloadEvent('task',raw)))[0].action,'transform');
     await worker.stop();
+    decline(path.join(f.env.BILLION_CANDY_TEST_ROOT, ownerKey), releaseOf(revised));
 
     fs.cpSync(revised, f.bundled, {recursive:true});
     const code = fs.readFileSync(runner,'utf8');
@@ -630,4 +641,106 @@ test('an older adapter leaves the harness summary request untouched', async () =
     await worker.stop();
     fs.rmSync(f.directory,{recursive:true,force:true});
   }
+});
+
+async function followFixture(t) {
+  const f = await fixture();
+  const ownerKey = randomUUID();
+  const kv = {_nativeOwnerKey:ownerKey};
+  const selectionFile = path.join(f.env.BILLION_CANDY_TEST_ROOT, ownerKey, 'components/selection.json');
+  let worker;
+  t.after(async () => { await worker?.stop(); fs.rmSync(f.directory, {recursive:true, force:true}); });
+  const start = async () => {
+    await worker?.stop();
+    worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+    const host = createHost({worker, kv, resolveSession:id => ({kind:'task', id})});
+    const status = async () => (await worker.request('component/status', {})).result;
+    return {
+      host, worker, status,
+      send: async body => (await host.emit(payloadEvent('task', body, {deadlineMs:10000})))[0],
+      prepared: () => host.nodeReplies.filter(entry => entry.method === 'bridge/prepare').at(-1).reply.result,
+      // The switch runs behind the request that noticed it.
+      settled: async () => {
+        for (let i = 0; i < 500; i++) {
+          await delay(10);
+          const last = host.posts.at(-1);
+          if (last?.type === 'maintenance-state' && !last.maintenance.active) return last.maintenance;
+        }
+        throw Error('No automatic switch');
+      },
+      idle: async () => { await delay(400); assert(!host.nodeCalls.some(call => call.method === 'component/activate-bundled')); },
+    };
+  };
+  const update = () => fs.cpSync(f.current, f.bundled, {recursive:true});
+  return {...f, selectionFile, start, update};
+}
+
+test('a plugin update switches to its engine after the current request and keeps folds', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  const first = app.prepared(), [range] = first.ranges;
+  await app.host.emit({type:'tool-call', tool:'compress', callId:randomUUID(), args:{session_context:{session_id:'task'},
+    content:JSON.stringify([{startId:range.startRef, endId:range.endRef, summary:'FOLLOWED_FOLD: the synthetic fixture was verified.'}])}});
+  raw.messages.push({role:'user', content:'Continue.'});
+  assert.match(JSON.stringify((await app.send(raw)).request), /FOLLOWED_FOLD/);
+  await app.idle();
+
+  f.update();
+  app = await f.start();
+  assert.match(JSON.stringify((await app.send(raw)).request), /FOLLOWED_FOLD/, 'the request that notices the update is still served');
+  const maintenance = await app.settled();
+  assert.equal(maintenance.error, null);
+  assert.equal(maintenance.phase, 'updated');
+  const {version, bundled, bundledUpdate, autoUpdate, previousVersion} = maintenance.component;
+  assert.deepEqual({version, bundled, bundledUpdate, autoUpdate, previousVersion},
+    {version:'0.1.218', bundled:true, bundledUpdate:false, autoUpdate:false, previousVersion:'0.1.216'});
+  assert.match(JSON.stringify((await app.send(raw)).request), /FOLLOWED_FOLD/);
+  assert.equal(app.prepared().nativeSessionId, first.nativeSessionId);
+
+  // Going back is the user's decision, on this start and the next.
+  const old = maintenance.versions.find(item => item.version === '0.1.216');
+  assert.equal((await app.host.fromSettings({type:'rollback-component', reqId:'back', id:old.id})).at(-1).ok, true);
+  assert.equal((await app.send(raw)).action, 'transform');
+  assert.deepEqual([(await app.status()).version, (await app.status()).bundledUpdate, (await app.status()).autoUpdate], ['0.1.216', true, false]);
+  // Earlier plugin versions saved a manual rollback without naming the release.
+  const {declined, ...legacy} = read(f.selectionFile);
+  assert.deepEqual(declined, [releaseOf(f.current)]);
+  atomic(f.selectionFile, legacy);
+  app = await f.start();
+  await app.send(raw);
+  await app.idle();
+  assert.equal((await app.status()).version, '0.1.216');
+
+  const again = (await app.host.fromSettings({type:'update-component', reqId:'again', id:'v0.1.218'})).at(-1);
+  assert.equal(again.maintenance.component.version, '0.1.218');
+  assert.deepEqual(read(f.selectionFile).declined, []);
+});
+
+test('an engine that fails its check leaves the old one working and is not retried by itself', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  f.update();
+  editComponent(f.bundled, code => 'throw Error("broken engine");\n' + code);
+  app = await f.start();
+  const [opened] = await app.host.fromSettings({type:'maintenance-status', reqId:'open-settings'});
+  assert.equal(opened.maintenance.component.autoUpdate, true);
+  const maintenance = await app.settled();
+  assert.equal(maintenance.error, null, 'nobody asked for this switch');
+  assert.equal(maintenance.component.version, '0.1.216');
+  assert.equal(maintenance.component.bundledUpdate, true, 'the button stays available');
+  assert.equal(maintenance.component.autoUpdate, false);
+  assert.equal((await app.send(raw)).action, 'transform');
+  app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  await app.idle();
+  // The next plugin update brings another release and gets its own attempt.
+  f.update();
+  editComponent(f.bundled, code => code.replace(/adapterVersion: (\d+), /, (_, n) => `adapterVersion: ${Number(n) + 1}, `), manifest => { manifest.adapterVersion++; });
+  app = await f.start();
+  await app.send(raw);
+  assert.equal((await app.settled()).component.version, '0.1.218');
 });

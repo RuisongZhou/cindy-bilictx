@@ -57,6 +57,10 @@ function newer(offered, current) {
   return sameRelease(offered,current)&&(offered.adapterVersion??0)>(current.adapterVersion??0);
 }
 
+// Repacking the same adapter can change its bytes. A release is the upstream
+// version plus the adapter version.
+const releaseKey=info=>info.version+'+'+(info.adapterVersion??0);
+
 class Engine {
   constructor(runner, component, stateRoot, config, probe=false, timeout=5000, diagnostics=false) {
     this.waiting=new Map(); this.next=0; this.timeout=timeout;
@@ -167,6 +171,10 @@ class ComponentManager {
       if(!component)fail('BUNDLED_ENGINE_UNAVAILABLE');
       selection={schemaVersion:1,current:this.descriptor(component,'legacy'),...(exists&&{lastRollback:'SELECTION_CORRUPT'})};
     } else fail('SELECTION_INVALID');
+    // Selections written before 0.3.10 do not name the release the user left.
+    if(!selection.declined&&selection.lastRollback==='MANUAL_ROLLBACK'&&selection.previous) {
+      try {selection.declined=[releaseKey(this.component(selection.previous,false).info)];} catch {}
+    }
     this.selection=selection;
     await this.restore({strict});
     if(!isDeepStrictEqual(this.selection,saved))this.save(this.selection);
@@ -270,10 +278,17 @@ class ComponentManager {
   status() {
     const {info}=this.activeComponent;
     return {version:this.selection.current.version,componentId:this.selection.current.id,generation:this.selection.current.state,runtimeId:this.epoch,
-      bundled:this.selection.current.id===this.default?.id,bundledVersion:this.default?.info.version??null,
-      adapterVersion:info.adapterVersion??0, bundledUpdate:Boolean(this.default&&newer(this.default.info,info)),
+      bundled:isDeepStrictEqual(info,this.default?.info),bundledVersion:this.default?.info.version??null,
+      adapterVersion:info.adapterVersion??0, bundledUpdate:this.bundledUpdate(),
+      autoUpdate:this.bundledUpdate()&&!this.selection.declined?.includes(releaseKey(this.default.info)),
       diagnostics:Boolean(this.diagnosticsComponent()),
       previousVersion:this.selection.previous?.version??null,lastRollback:this.selection.lastRollback??null};
+  }
+  bundledUpdate() {return Boolean(this.default&&newer(this.default.info,this.activeComponent.info));}
+  // Releases that failed here or that the user left. Only an explicit request
+  // activates them again.
+  declinedWith(...infos) {
+    return [...new Set([...(this.selection.declined??[]),...infos.map(releaseKey)])].slice(-16);
   }
   savedVersions() {
     const {previous, history}=this.selection;
@@ -339,10 +354,11 @@ class ComponentManager {
     return this.serial(async()=>{
       let staged, nextActor, uncommittedState, oldStopped=false;
       const before=this.selection, oldActor=this.actor;
+      let offered;
       try {
         this.progress('validating');
         if(!/^[a-f0-9]{64}$/.test(manifestSha256??''))fail('MANIFEST_INTEGRITY');
-        const offered=preferLocal?(this.cachedBundledRelease()??this.default):inspect(directory,manifestSha256);
+        offered=preferLocal?(this.cachedBundledRelease()??this.default):inspect(directory,manifestSha256);
         if(offered.id===before.current.id||(preferLocal&&isDeepStrictEqual(offered.info,this.activeComponent.info))) {
           this.pruneReleaseDuplicates();
           return {state:'current',...this.status()};
@@ -377,7 +393,8 @@ class ComponentManager {
         this.save({...before,pending:next});
         this.progress('activating');nextActor=this.spawn(candidate,next);await nextActor.ready;
         this.save({...before,current:next,previous:before.current,history:this.savedVersions()
-          .filter(item=>item.id!==next.id&&item.id!==before.current.id),lastRollback:undefined});
+          .filter(item=>item.id!==next.id&&item.id!==before.current.id),lastRollback:undefined,
+          declined:before.declined?.filter(key=>key!==releaseKey(candidate.info))});
         uncommittedState=undefined;
         this.setActor(nextActor,candidate);nextActor=undefined;
         this.pruneReleaseDuplicates();
@@ -386,6 +403,8 @@ class ComponentManager {
         await nextActor?.stop();
         if(this.selection.pending)this.save({...before,lastRollback:'ACTIVATION_FAILED'});
         if(oldStopped||oldActor.dead)await this.restore();
+        if(offered&&newer(offered.info,this.activeComponent.info))
+          this.save({...this.selection,declined:this.declinedWith(offered.info)});
         this.progress('failed');
         return {state:'rejected',error:error.code??'COMPONENT_ACTIVATION_FAILED',...this.status()};
       } finally {
@@ -409,7 +428,8 @@ class ComponentManager {
     try {await this.actor.call('flush');} catch {}
     await this.actor.stop();
     const history=this.savedVersions().filter(item=>item.id!==previous.id&&item.id!==before.current.id);
-    this.save({...before,current:previous,previous:reason==='MANUAL_ROLLBACK'?before.current:undefined,history,lastRollback:reason});
+    const declined=this.declinedWith(this.activeComponent.info,...(this.default?[this.default.info]:[]));
+    this.save({...before,current:previous,previous:reason==='MANUAL_ROLLBACK'?before.current:undefined,history,lastRollback:reason,declined});
     await this.restore();
     if(this.selection.current.id!==previous.id)fail('COMPONENT_LOAD_FAILED');
     this.progress('completed');

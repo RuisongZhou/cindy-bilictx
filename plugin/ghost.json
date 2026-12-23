@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "修正上下文窗口：小窗和 Bili 压缩改用 Cindy 中当前模型的真实窗口，切换模型或调整窗口后自动更新。此前一律按 200K 计算，大窗口模型的占比会偏高。Cindy 未提供窗口时只显示 Token 数，不再显示占比。\n修复较长的旧消息可能在发送给模型前被截掉中间部分的问题。Cindy 里保存的聊天记录不受影响。\n检查更新遇到 GitHub 次数限制时，会说明原因和可重试的时间。\n更新后请在「版本」页启用内置组件，窗口和截断的修复才会完整生效。",
+  "releaseNotes": "更新插件后自动启用新的内置组件，不用再到「版本」页手动点击。当前请求结束后才切换，已有的压缩结果会保留。\n新组件启动失败时继续使用旧组件。你手动恢复旧版后，插件不会自动切回同一版本，等内置组件再次更新时才会切换。\n修正「版本」页的标记：内置组件重新打包后，不再误显示为「本地」。",
   "mcpApps": {
     "ui": {
       "resources": [
