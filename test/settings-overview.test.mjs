@@ -6,7 +6,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 
 const script = fs.readFileSync(new URL('../plugin/settings.js', import.meta.url), 'utf8');
 
-async function openSettings(locale, overview, usage, session) {
+async function openSettings(locale, overview, usage, session, dashboard) {
   const nodes = new Map();
   const element = id => ({
     id, style: {}, dataset: {}, children: [], attrs: {}, value: '',
@@ -34,7 +34,7 @@ async function openSettings(locale, overview, usage, session) {
         ? {ok:true,result:{total:1,unfilteredTotal:1,pageSize:20,sessions:[session]}}
         : type === 'native-session-detail' ? {ok:true,result:session}
         : type === 'measured-overview' ? {ok:!!usage,usage} : type === 'native-overview' ? {ok:!!overview, overview}
-        : {ok:true, stats:{stages:{}}, sessions:[], protocols:[], events:[]};
+        : {ok:true, stats:{stages:{}}, sessions:[], protocols:[], events:[], ...dashboard};
       queueMicrotask(() => this.onmessage({data:{from:'brain',reqId,...reply}}));
     }
   }
@@ -74,6 +74,8 @@ test('measured totals remain distinct from the native sample and preserve zero v
   assert.equal(measured[0].children[1].textContent,'37.5%');
   assert.match(measured[1].children[1].textContent,/0.20/);
   assert.equal(measured[4].children[1].textContent,'0');
+  const large=await openSettings('en',{},{chats:1,turns:1,cacheTurns:1,outputTurns:1,pricedTurns:1,costUsd:171.0093});
+  assert.equal(large('#measured-metrics').children[1].children[1].textContent,'≈ $171.01');
   const ledger=find('#global-metrics').children;
   const labels=[...measured,...ledger].map(tile=>tile.children[0].textContent);
   assert.equal(new Set(labels).size,labels.length);
@@ -126,3 +128,12 @@ for (const locale of ['zh-CN','en']) {
       assert(names.includes(label),label);
   });
 }
+
+test('setup steps replace the zeros only until Bili has seen a chat',async()=>{
+  const open=(stats,sessions=[])=>openSettings('zh-CN',{},undefined,undefined,{stats,sessions});
+  const panes=find=>['#welcome','#results-card','#usage-card','#diagnostics'].map(id=>find(id).hidden);
+  assert.deepEqual(panes(await open({received:0,stages:{}})),[false,true,true,true]);
+  assert.deepEqual(panes(await open({received:3,stages:{}})),[true,false,false,false]);
+  // Unreadable history is a problem to report, not a first use.
+  assert.deepEqual(panes(await open({received:0,stages:{},historyAvailable:false})),[true,false,false,false]);
+});

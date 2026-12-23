@@ -62,7 +62,7 @@ body {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(4, auto);
   gap: 3px;
   padding: 3px;
   border-radius: 10px;
@@ -132,6 +132,16 @@ body {
   padding: 6px 11px;
 }
 
+/* Longer languages need the room more than a second label for the icon. */
+@media (max-width: 560px) {
+  .btn-refresh { padding: 9px; }
+  .btn-refresh > span { display: none; }
+}
+
+@media (max-width: 400px) {
+  .tab-icon { display: none; }
+}
+
 .btn-icon {
   width: 13.5px;
   height: 13.5px;
@@ -160,7 +170,6 @@ body {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  flex-wrap: wrap;
   gap: 8px 12px;
 }
 
@@ -193,6 +202,7 @@ body {
   background: color-mix(in srgb, var(--bc-accent) 10%, transparent);
   border: 1px solid color-mix(in srgb, var(--bc-accent) 22%, transparent);
   white-space: nowrap;
+  flex: none;
 }
 
 .version-pill::before {
@@ -358,6 +368,71 @@ body {
 .meter-fill[data-tone="success"] { background: var(--bc-success); }
 .meter-fill[data-tone="warning"] { background: var(--bc-warning); }
 .meter-fill[data-tone="danger"] { background: var(--bc-danger); }
+
+/* First use */
+.welcome {
+  background: linear-gradient(135deg,
+    color-mix(in srgb, var(--bc-accent) 7%, var(--bc-card-bg)),
+    var(--bc-card-bg) 70%);
+  border-color: color-mix(in srgb, var(--bc-accent) 22%, var(--bc-border));
+}
+
+.welcome-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.steps {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.steps li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  column-gap: 10px;
+  align-items: center;
+}
+
+.steps li::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bc-accent);
+  background: color-mix(in srgb, var(--bc-accent) 13%, transparent);
+}
+
+.steps strong { font-size: 13px; font-weight: 600; }
+
+.steps span {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--bc-muted);
+}
+
+/* Diagnostics stay available without competing with the results */
+.diagnostics { padding-block: 11px; }
+.diagnostics[open] .chevron { transform: rotate(-135deg); }
+.diagnostics > .notice { margin-top: 10px; }
+
+.summary-note {
+  font-size: 11.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
 
 /* Current run metric grid */
 .metric-grid {
@@ -666,8 +741,8 @@ body {
 }
 
 /* Fold / block / sample lists inside session detail */
-.fold-title {
-  margin-top: 12px;
+h3.fold-title {
+  margin-top: 14px;
 }
 
 .request-usage {

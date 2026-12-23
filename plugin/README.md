@@ -1,10 +1,8 @@
 # billion-context
 
-Native `billion-context` (Bili) context compression for authorized Cindy companion main chats and individually enabled tasks. The active conversation model writes summaries to fold earlier context while preserving the original Cindy chat history.
+The longer a chat gets, the more is sent to the model each time. As a chat grows, billion-context (Bili) has the current model summarize the earlier part so less is sent again. Your original Cindy chat history is always kept.
 
-The overview counts saved replies in local companion main chats with Bili history, including turns before setup. Cache hits are weighted by input. USD estimates come from Cindy. Adapter 6 records verified new single-request turns in the Bili ledger. If you retained an older adapter, activate the bundled component under Versions. The two totals overlap.
-
-Adapter 7 tracks net token savings from verified post-fold receipts. Covered tokens accrue per request. Replay costs and a one-time summary charge are deducted. Dollar payback uses Bili’s cached-content credit and Cindy’s tiered reference prices at settlement. Missing rates leave the USD balance unavailable. Earlier requests without receipts are excluded.
+It works in companion main chats and individually enabled tasks, using native compression from upstream `billion-context`.
 
 ## Getting Started
 
@@ -14,7 +12,7 @@ Adapter 7 tracks net token savings from verified post-fold receipts. Covered tok
 
 The history permission in the installation prompt allows the plugin to read usage saved by Cindy. The control group includes write access. This plugin uses `get_session_runtime` and `get_session_context_window` to read usage and capacity for the bound companion chat. It calls the `compact` action of `control_session` only after you click and confirm **Compact context**. A companion’s Main Chat Plugins setting controls whether Bili can receive model requests for compression.
 
-On the local desktop, open the context indicator under the main chat's input box to see the estimate source, compression status, Bili processing time, compressed tokens and the three most recent folds. The plugin prefers a Bili snapshot, then the host count (`source: cindy`), then a full input estimate or a single recorded request. Built-in and external ACP engines can report occupancy through Cindy even when compression is unavailable. The ring and percentage appear only when a window limit is known. A dash indicates unavailable occupancy.
+On the local desktop, open the context indicator under the main chat's input box to see used and remaining space, Bili status, compressed tokens and the three most recent automatic compressions. Hover over the usage card for exact figures and Bili processing time. Above 90%, the popover suggests compacting if the engine supports it. The plugin prefers a Bili snapshot, then the host count (`source: cindy`), then a full input estimate or a single recorded request. Built-in and external ACP engines can report occupancy through Cindy even when compression is unavailable. The ring and percentage appear only when a window limit is known. Otherwise only the token count is shown. Without a reliable estimate, the popover says that usage will update after your next message.
 
 ### Compact the context manually
 
@@ -62,9 +60,15 @@ To use Bili on an eligible local Codex subscription session that sends increment
 - **Original history preserved**: Folding applies only to the context view sent to the model; original messages stay intact in Cindy's chat history and local Bili state.
 - **Isolated state & safe fallback**: Local state under `~/.local/share/billion-candy/` is isolated by account, main-chat or task session, protocol, and verified history lineage. Revoking authorization restores the original request path.
 
+## How savings are counted
+
+The overview counts saved replies in local companion main chats with Bili history, including turns before setup. Cache hits are weighted by input. USD estimates come from Cindy. Adapter 6 records verified new single-request turns in the Bili ledger. If you retained an older adapter, activate the bundled component under Versions. The two totals overlap.
+
+Adapter 7 tracks net token savings from verified post-fold receipts. Covered tokens accrue per request. Replay costs and a one-time summary charge are deducted. Dollar payback uses Bili’s cached-content credit and Cindy’s tiered reference prices at settlement. Missing rates leave the USD balance unavailable. Earlier requests without receipts are excluded.
+
 ## Requirements & Bili Components
 
-- Plugin settings are split into **Overview**, **Sessions**, **Logs**, and **Versions**. Search Bili sessions by name or ID and filter by live or history. Expand a session to see its context occupancy, compression blocks, recent folds, and available usage. Global usage, cache hit rate, and payback use native-ledger samples attributable to individual requests. Cindy turn totals are available in the companion chat's Token usage popover. From 0.3.3 on, restarts and in-place upgrades retain counters, reported usage, the 128 most recent session summaries and the last 100 events. Older in-memory logs cannot be recovered. Expired message references and pending summaries are never restored.
+- Plugin settings are split into **Overview**, **Sessions**, **Logs**, and **Versions**. **Overview** starts with savings and companion usage, and keeps request counters under **Activity details**. On first use it shows how to turn the plugin on. Search Bili sessions by name or ID and filter by live or history. Expand a session to see its context occupancy, compression blocks, recent folds, and available usage. Global usage, cache hit rate, and payback use native-ledger samples attributable to individual requests. Cindy turn totals are available in the companion chat's Token usage popover. From 0.3.3 on, restarts and in-place upgrades retain counters, reported usage, the 128 most recent session summaries and the last 100 events. Older in-memory logs cannot be recovered. Expired message references and pending summaries are never restored.
 - Requires **Cindy 0.1.165** or later. Cindy-managed ACP routing and independent delegation grants require the [Cindy 0.1.172 release](https://github.com/makecindy/cindy/releases/tag/v0.1.172) containing [#16583](https://github.com/makecindy/cindy/pull/16583), or a later release.
 - Installing a new plugin package keeps your active Bili build, adapter, and state. On first use with no local engine, the plugin verifies and caches the bundled component before starting it. Recovery tries the saved engine and its checkpoints first.
 - Plugin-managed local components can provide statistics directly. For older adapters on the same upstream build, the bundled reader can read the active component's session data. A separately installed Bili CLI uses its own state.

@@ -37,8 +37,8 @@ test('an open usage popover clears measurements when its app call loses access',
 });
 
 for (const [locale,theme,inputLabel,savedLabel,unavailable] of [
-  ['zh-CN','light','输入估算','Cindy 单次请求估算',/Bili 压缩不可用/],
-  ['en','dark','Input estimate','Cindy single-request estimate',/Bili compression is unavailable/],
+  ['zh-CN','light','输入估算','上次请求估算',/无法自动压缩/],
+  ['en','dark','Input estimate','Last request estimate',/automatic compression is unavailable/],
 ]) {
   test('context popover updates source, window and compression status, '+locale+' '+theme, async()=>{
     const html=fs.readFileSync(new URL('../plugin/ui/usage.html',import.meta.url),'utf8');
@@ -67,28 +67,32 @@ for (const [locale,theme,inputLabel,savedLabel,unavailable] of [
       assert.equal(document.documentElement.style.colorScheme,theme);
       assert.equal(nodes.get('source-pill').textContent,inputLabel);
       assert.equal(nodes.get('percent').textContent,'≈21%');
-      assert.equal(nodes.get('used').textContent,'≈ 42,000 tok');
-      assert.equal(nodes.get('compressed-row').hidden,true);
+      assert.equal(nodes.get('capacity-fraction').textContent,'≈42K / 200K tok');
+      assert.equal(nodes.get('remaining-value').textContent,'158K');
+      assert.match(nodes.get('capacity').title,/42,000 \/ 200,000/);
+      assert.equal(nodes.get('recent').hidden,true);
       details = {context:{used:98232,source:'last-request'},compression:{state:'unavailable',reason:'no-payload'}};
       await refresh();
       assert.equal(nodes.get('source-pill').textContent,savedLabel);
-      assert.equal(nodes.get('used').textContent,'≈ 98,232 tok');
-      assert.equal(nodes.get('capacity').hidden,true);
-      assert.equal(nodes.get('percent').textContent,'—');
-      assert.equal(nodes.get('limit-row').hidden,true);
+      // A count without a known limit never becomes a share or a ring.
+      assert.equal(nodes.get('percent').textContent,'≈98.2K tok');
+      assert.match(nodes.get('capacity').title,/98,232/);
+      assert.equal(nodes.get('ring').hidden,true);
+      assert.equal(nodes.get('remaining').hidden,true);
       assert.match(nodes.get('context-note').textContent,unavailable);
       details.context={source:'cindy',used:350000};
       await refresh();
-      assert.equal(nodes.get('source-pill').textContent,locale==='en'?'Cindy host':'Cindy 宿主');
-      assert.equal(nodes.get('used').textContent,'350,000 tok');
-      assert.equal(nodes.get('capacity').hidden,true);
-      assert.equal(nodes.get('limit-row').hidden,true);
+      assert.equal(nodes.get('source-pill').textContent,locale==='en'?'From Cindy':'Cindy 统计');
+      assert.equal(nodes.get('percent').textContent,'350K tok');
+      assert.equal(nodes.get('ring').hidden,true);
+      assert.equal(nodes.get('remaining').hidden,true);
       assert.match(nodes.get('context-note').textContent,unavailable);
       details.context={...details.context,limit:500000,percent:70};
       await refresh();
       assert.equal(nodes.get('percent').textContent,'70%');
       assert.equal(nodes.get('capacity-fraction').textContent,'350K / 500K tok');
-      assert.equal(nodes.get('limit-row').hidden,false);
+      assert.equal(nodes.get('ring').hidden,false);
+      assert.equal(nodes.get('remaining').hidden,false);
       details.compression={state:'unavailable',reason:'remote-model',computer:'Studio Mac'};
       await refresh();
       assert.match(nodes.get('context-note').textContent,/Studio Mac/);
@@ -103,7 +107,20 @@ for (const [locale,theme,inputLabel,savedLabel,unavailable] of [
       await refresh();
       assert.equal(nodes.get('source-pill').hidden,true);
       assert.equal(nodes.get('capacity').hidden,true);
-      assert.equal(nodes.get('used').textContent,'—');
+      assert.equal(nodes.get('percent').textContent,'—');
+      // Suggest compacting only when the window is nearly full and it is possible.
+      details={context:{used:186000,limit:200000,percent:93,source:'bili'},compression:{state:'available'},compaction:{state:'idle'}};
+      await refresh();
+      assert.equal(nodes.get('compact-button').className,'is-primary');
+      assert.match(nodes.get('compact-status').textContent,/快满|almost full/);
+      details.compaction={state:'idle',busy:true};
+      await refresh();
+      assert.equal(nodes.get('compact-button').className,'');
+      assert.doesNotMatch(nodes.get('compact-status').textContent,/快满|almost full/);
+      details={compression:{state:'unavailable',reason:'compacted'},compaction:{state:'completed',before:25000,after:16100}};
+      await refresh();
+      assert.match(nodes.get('compact-status').textContent,/25K → 16.1K tok.*(下一条消息|next message)/);
+      assert.equal(nodes.get('context-note').hidden,true);
     } finally { await instance?.onteardown(); }
   });
 }

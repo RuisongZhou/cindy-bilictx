@@ -46,13 +46,16 @@
     <p id="dashboard-error" class="notice" data-tone="error" role="status" hidden></p>
 
     <section id="overview" class="pane" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
-      <section class="card" aria-labelledby="measured-title">
-        <h3 id="measured-title" class="card-title" data-label="measuredTitle"></h3>
-        <p class="info-hint" data-label="measuredScope"></p>
-        <dl id="measured-metrics" class="global-metrics"></dl>
-        <p id="measured-status" class="footnote" role="status"></p>
+      <section id="welcome" class="card welcome" aria-labelledby="welcome-title" hidden>
+        <h3 id="welcome-title" class="welcome-title" data-label="welcomeTitle"></h3>
+        <p class="info-hint" data-label="welcomeLead"></p>
+        <ol class="steps">
+          <li><strong data-label="stepEnable"></strong><span data-label="stepEnableHint"></span></li>
+          <li><strong data-label="stepChat"></strong><span data-label="stepChatHint"></span></li>
+          <li><strong data-label="stepCheck"></strong><span data-label="stepCheckHint"></span></li>
+        </ol>
       </section>
-      <section class="card" aria-labelledby="global-title">
+      <section id="results-card" class="card" aria-labelledby="global-title">
         <div class="card-head">
           <div>
             <h3 id="global-title" class="card-title" data-label="globalTitle"></h3>
@@ -65,27 +68,33 @@
         <p class="footnote" data-label="billingNote"></p>
       </section>
 
-      <section class="card" aria-labelledby="activity-title">
-        <div class="section-heading">
-          <h3 id="activity-title" class="card-title" data-label="activityTitle"></h3>
-        </div>
-        <p class="info-hint" data-label="runtimeScope"></p>
+      <section id="usage-card" class="card" aria-labelledby="measured-title">
+        <h3 id="measured-title" class="card-title" data-label="measuredTitle"></h3>
+        <p class="info-hint" data-label="measuredScope"></p>
+        <dl id="measured-metrics" class="global-metrics"></dl>
+        <p id="measured-status" class="footnote" role="status"></p>
+      </section>
+      <details id="diagnostics" class="card diagnostics">
+        <summary class="versions-summary">
+          <span class="versions-summary-left">
+            <span data-label="activityTitle"></span>
+            <span id="activity-summary" class="summary-note"></span>
+          </span>
+          <span class="chevron" aria-hidden="true"></span>
+        </summary>
         <p id="history-warning" class="notice" data-tone="warning" role="status" hidden></p>
         <dl id="overview-metrics" class="metric-grid metric-grid-run">
           <div class="stat-cell"><dt data-label="received"></dt><dd data-count="received">—</dd></div>
-          <div class="stat-cell is-accent"><dt data-label="transforms"></dt><dd data-count="transforms">—</dd></div>
+          <div class="stat-cell"><dt data-label="transforms"></dt><dd data-count="transforms">—</dd></div>
           <div class="stat-cell" data-error-cell><dt data-label="errors"></dt><dd data-count="errors">—</dd></div>
         </dl>
-
         <p class="footnote" id="compression-stages"></p>
         <p class="info-hint" id="latest-reason"></p>
-      </section>
-
-      <section class="card" aria-labelledby="protocol-title">
-        <h3 id="protocol-title" class="card-title" data-label="byProtocol"></h3>
+        <h3 id="protocol-title" class="card-title fold-title" data-label="byProtocol"></h3>
         <ul id="protocol-list" class="protocol-list"></ul>
         <p id="protocol-empty" class="empty-hint" data-label="protocolEmpty" hidden></p>
-      </section>
+        <p class="footnote" data-label="runtimeScope"></p>
+      </details>
     </section>
 
     <section id="sessions" class="pane" role="tabpanel" aria-labelledby="tab-sessions" tabindex="0" hidden>

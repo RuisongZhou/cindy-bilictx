@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "修复新版 Claude Code 中 Bili 长时间不生效的问题：0.3.6 要等模型自行加载 Cindy 工具后才能开始压缩，现在从第一轮起即可使用。伙伴主对话的模型由另一台电脑提供时，直接说明是哪台电脑、Bili 为何不可用，并提示改用「压缩上下文」。从另一台电脑调用 status 时，可查看本机最近使用的伙伴的上下文和压缩状态。修复 Pi 使用 ChatGPT 模型时 Bili 一直不生效的问题。修复对话有排队消息时 Codex 提交的摘要被拒绝的问题。模型不再因为找不到状态查询工具而放弃压缩，也不再看到自己的历史回复带有 <acp> 标签，避免照抄到新回复中。没有内容可压缩时，不再计为一次成功压缩。兼容 Cindy 按需展开工具的新方式。Claude Code 压缩后不再显示偏小的用量，下一轮再更新。",
+  "releaseNotes": "伙伴主对话的「上下文」小窗和插件设置页改版：已用和剩余空间一眼可见，状态改用易懂的说法，快满时建议压缩。首次使用会显示开启步骤，设置页先显示节省情况，排查信息收进「运行详情」。\n新增「压缩上下文」：确认后由当前引擎执行自带的压缩，聊天记录会保留。插件会使用已有的「任务控制」权限，仅在你确认后压缩当前伙伴主对话。\n模型由另一台电脑提供时，会说明是哪台电脑、为何无法自动压缩。从另一台电脑调用 status，可查看本机最近使用的伙伴。\n修复新版 Claude Code 长时间不压缩、Pi 使用 ChatGPT 模型时不压缩、对话有排队消息时 Codex 摘要被拒绝，以及 Windows 上引擎无法启动的问题。\n模型不再因找不到状态工具而放弃压缩，回复中也不易再出现 <acp> 标签。没有内容可压缩时，不再计为成功。\n要在引擎压缩时沿用已有的 Bili 压缩结果，请在「版本」页启用内置组件。",
   "mcpApps": {
     "ui": {
       "resources": [
