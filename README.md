@@ -28,7 +28,7 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 
 ### 上下文用量与压缩能力
 
-0.3.5 起，伙伴主对话中的状态栏、小窗和 `status` 共用一套读数。优先采用 Bili 窗口快照，缺少快照时读取 Cindy 的 `context_tokens`，再尝试完整请求输入估算或单次请求估算。内置引擎和外置 ACP 均可使用宿主读数，包括自行管理模型的 Antigravity。引擎必须向 Cindy 上报有效数据。没有可信窗口上限时仅显示 Token 数。0.3.9 起，Bili 按 Cindy 上报的当前模型窗口计算占比和压缩提醒，`compress.jsonc` 中的 `modelContextLimit` 优先。Cindy 未提供窗口时，Bili 按 200K 安排压缩提醒，但不显示占比。回合累计与最大请求输入量不能替代当前上下文用量。
+0.3.5 起，伙伴主对话中的状态栏、小窗和 `status` 共用一套读数。优先采用 Bili 窗口快照，缺少快照时读取 Cindy 的 `context_tokens`，再尝试完整请求输入估算或单次请求估算。内置引擎和外置 ACP 均可使用宿主读数，包括自行管理模型的 Antigravity。引擎必须向 Cindy 上报有效数据。0.3.12 起，回合完成后仍为 0 的宿主读数视为引擎刚启动、尚未统计，按缺少读数处理。没有可信窗口上限时仅显示 Token 数。0.3.9 起，Bili 按 Cindy 上报的当前模型窗口计算占比和压缩提醒，`compress.jsonc` 中的 `modelContextLimit` 优先。Cindy 未提供窗口时，Bili 按 200K 安排压缩提醒，但不显示占比。回合累计与最大请求输入量不能替代当前上下文用量。
 
 `control` 权限组包含任务修改能力。本插件对当前伙伴主聊调用 `get_session_runtime` 和 `get_session_context_window` 读取状态，仅在用户点击并确认「压缩上下文」后调用 `control_session` 的 `compact` 动作。Bili 压缩仍须单独授权并收到可改写的模型请求。
 
@@ -40,7 +40,7 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 - **沿用折叠**：适配器 8 会对历史一致的压缩请求沿用已有折叠。旧适配器、历史不一致或没有折叠时原样放行，Codex 的原生压缩请求也始终原样放行。压缩请求不更新历史指纹，压缩失败后原有折叠仍然有效。
 - **压缩之后**：历史已改写，Bili 新建会话并重新开始折叠。
 - **结果判断**：Claude Code 的 `/compact` 只返回已受理，插件等回合结束后再读一次用量，用量下降才显示「已压缩」。此时的读数不含系统提示和工具声明，0.3.7 起不再显示为压缩后的用量。
-- **远程查看**：入口位于插件状态栏，通过 Device Link 查看时不显示，可在对话中发送 `/new`。
+- **远程查看**：Cindy 在远程会话中不显示插件按钮，因此无法从另一台电脑点开小窗。请在执行端操作，或在对话中发送 `/new`。
 
 ### 消息标签
 
@@ -70,7 +70,7 @@ Bili 的提示要求在切换模型后先调用 `acp_status`，而 Cindy 只提�
 
 ### 从另一台电脑查看伙伴
 
-以 Mac mini 执行、MacBook Pro 通过 Device Link 查看同一伙伴为例，压缩取决于执行端的安装、授权和模型请求钩子。Cindy 0.1.174 和 0.1.177 在远程会话中不挂载插件状态栏，查看端看不到这两个入口。请在执行端查看 Bili 窗口和用量。也可让伙伴调用 billion-context 的 `status`，查看 `currentContext` 中当前对话的窗口估算。完整 Responses 请求原样放行时，插件可用本次输入估算占用，不累加多次请求。
+以 Mac mini 执行、MacBook Pro 通过 Device Link 查看同一伙伴为例，压缩取决于执行端的安装、授权和模型请求钩子。Cindy 0.1.207-beta 起，查看端安装 0.3.12 或更新版本后，伙伴主对话的状态栏会以文字显示上下文用量（[#25035](https://github.com/makecindy/cindy/pull/25035)），执行端不必安装插件。读数由查看端通过 `get_session_runtime`、`get_session_context_window` 和最近 8 条问答取得，不含 Bili 窗口快照。状态栏可见时每 5 秒检查一次运行状态，有变化或满 1 分钟才读取问答。普通任务、话题和群聊不显示。Cindy 尚未允许在远程会话中点开小窗（[#24646](https://github.com/makecindy/cindy/issues/24646)），Bili 详情和手动压缩仍需在执行端操作。更早版本的 Cindy 不显示远程状态。也可让伙伴调用 billion-context 的 `status`，查看 `currentContext` 中当前对话的窗口估算。完整 Responses 请求原样放行时，插件可用本次输入估算占用，不累加多次请求。
 
 ### 如何理解统计
 

@@ -72,13 +72,16 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
   if (contextStatus) {
     host.contributions = new Map();
     host.usageContributions = new Map();
+    host.remoteContributions = [];
     cindy.ping = async () => ({
       ok: true, id: instanceId,
       nativeUiConsumers: ['bili-context', 'bili-usage'].map(id => ({ id, sessionId: 'canonical' })),
     });
     cindy.request = async () => ({ context: { locale: 'zh-CN' } });
     cindy.ui = {
-      async updateContribution(id, build, { sessionId }) {
+      async updateContribution(id, build, target) {
+        const { sessionId } = target;
+        if (id === 'bili-context-remote') return void host.remoteContributions.push({ target, ...build() });
         const output = id === 'bili-usage' ? host.usageContributions : host.contributions;
         output.set(sessionId, build());
       },

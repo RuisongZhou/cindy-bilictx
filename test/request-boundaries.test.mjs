@@ -587,12 +587,11 @@ test('host counters can stand alone and cannot borrow another route or sessionâ€
   runtime.session_id='wrong';
   assert.equal((await status()).currentContext,undefined);
   runtime.session_id=sessionId;
-  for(const used of [-1,1.5,Infinity,null,'350000',undefined]){
+  // Zero after a finished turn means the engine restarted and has not counted yet.
+  for(const used of [-1,1.5,Infinity,null,'350000',undefined,0]){
     runtime.context_tokens=used;
     assert.equal((await status()).currentContext,undefined);
   }
-  runtime.context_tokens=0;
-  assert.equal((await status()).currentContext.used,0);
 });
 
 test('host usage updates the mounted indicator, clears on queue and does not replay an aborted turn',async()=>{

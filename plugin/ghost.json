@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "修正误报：对话闲置超过 1 分钟，或刚更新插件、重启 Cindy 后，「上下文」小窗不再提示「暂时无法自动压缩」。\n真的无法自动压缩时会写明原因，例如请求内容太大、处理超时。\nBili 遇到无法识别的单个请求时，不再因此退回旧组件。\n模型偶尔会在回复开头写出 <acp ref=… /> 这类内部标签。插件现在会从发给模型的历史中去掉它，减少再次出现。已经显示的回复不会改变。",
+  "releaseNotes": "在一台电脑上查看另一台电脑的伙伴主对话时，输入框下方会显示它的上下文用量，例如「上下文 74% · 372.4K / 500K」。没有实时读数时，按最近一次请求估算并标注「≈」。\n需要查看用的电脑安装本插件，且 Cindy 为 0.1.207-beta 或更新版本。运行伙伴的电脑不装本插件也能显示。\n这里只能查看读数。点开小窗、查看 Bili 压缩详情和手动压缩，仍需在运行伙伴的电脑上操作。\n修正：引擎刚启动、Cindy 尚未统计用量时，「上下文」不再显示 0%，改用最近一次请求估算。\n更新时 Cindy 可能会请你确认新增的状态栏内容。",
   "mcpApps": {
     "ui": {
       "resources": [
@@ -66,6 +66,14 @@
           "view": "context-window",
           "arguments": { "view": "context" },
           "presentation": "popover",
+          "visible": false
+        },
+        {
+          "id": "bili-context-remote",
+          "position": "statusbar",
+          "kind": "status",
+          "title": "Context window",
+          "remoteSessions": true,
           "visible": false
         }
       ]
