@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { randomUUID } from 'node:crypto';
-import { createHost, root } from './harness.mjs';
+import { createHost, payloadEvent, root } from './harness.mjs';
 
 const device = 'other-computer', sessionId = 'remote-chat', key = `${device}::${sessionId}`;
 const offer = (...control) => async () => ({ ok:true, hostTools:[
@@ -19,7 +19,8 @@ const consumer = (subscriptionId = '1', extra = {}) => ({ id:'bili-context-remot
 const buttons = (subscriptionId = '1') => ['bili-usage', 'bili-context', 'bili-context-remote'].map(id => consumer(subscriptionId, { id }));
 const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(setImmediate); };
 
-function fixture(t, { role = 'canonical', contextTokens = 372433, locale, control, harness = 'claude-code', worker } = {}) {
+function fixture(t, { role = 'canonical', contextTokens = 372433, locale, control, harness = 'claude-code', worker,
+  resolveSession = () => { throw Error('local only'); } } = {}) {
   t.mock.timers.enable({ apis:['setTimeout'] });
   const state = { now:Date.now(), calls:[], sessions:[{ id:key, companion:{ id:'fixture-bot', role } }] };
   const at = ms => new Date(state.now + ms).toISOString();
@@ -32,7 +33,7 @@ function fixture(t, { role = 'canonical', contextTokens = 372433, locale, contro
     { id:'u', clientId:'u', sessionId:key, role:'user', createdAt:at(-9000), content:'SECRET' },
   ];
   const host = createHost({ contextStatus:true, now:() => state.now, worker, capabilities:control ? offer('control_session') : capabilities,
-    resolveSession:() => { throw Error('local only'); },
+    resolveSession,
     chatHistory:async (server, name, args) => {
       assert.equal(server, 'cindy_helper');
       state.calls.push({ name, args });
@@ -400,6 +401,184 @@ test('a refused remote compaction says why', async t => {
     chat.intercept = name => name === 'get_session_runtime' ? refused('REMOTE_DEVICE_OFFLINE') : undefined;
     assert.deepEqual((await chat.call('compact_context')).compaction.reason, 'offline');
   });
+});
+
+const contextTitle = chat => chat.entry('bili-context').title;
+const compactionOf = async chat => (await chat.call('read_turn_usage', { view:'context' })).compaction;
+// Adds an answered message, stamped by the computer that runs the companion.
+function answered(chat, stamp, contextTokens) {
+  const [reply, user] = chat.messages;
+  chat.messages = [{ ...reply, id:'a2', clientId:'a2', createdAt:stamp(0), agentMeta:{ ...reply.agentMeta, replyToClientId:'u2' } },
+    { ...user, id:'u2', clientId:'u2', createdAt:stamp(-1000) }, reply, user];
+  chat.runtime = { ...chat.runtime, phase:'completed', active:false, started_at:stamp(-1000), last_activity_at:stamp(0), context_tokens:contextTokens };
+}
+// Claude Code accepts the request and compacts in a turn of its own.
+async function startCompacting(chat) {
+  const pending = chat.call('compact_context');
+  await settle();
+  chat.runtime = { ...chat.runtime, phase:'running', active:true, started_at:chat.at(0) };
+  await chat.advance(1000);
+  assert.equal((await pending).compaction.state, 'running');
+}
+
+for (const [name, skew] of [['behind', -600000], ['ahead', 600000]]) test('the reading returns after the next message when the other clock is ' + name, async t => {
+  const chat = fixture(t, { harness:'codex', control:() => compacted({ tokensBefore:372433, estimatedTokensAfter:21000 }) });
+  const stamp = ms => new Date(chat.now + skew + ms).toISOString();
+  chat.messages = chat.messages.map((message, i) => ({ ...message, createdAt:stamp(i ? -9000 : -5000) }));
+  chat.runtime = { ...chat.runtime, started_at:stamp(-9000), last_activity_at:stamp(-5000) };
+  await chat.watch(...buttons());
+  assert.equal((await chat.call('compact_context')).compaction.state, 'completed');
+  // The engine counts only the summary until its next turn.
+  chat.runtime = { ...chat.runtime, context_tokens:9000 };
+  for (let i = 0; i < 14; i++) await chat.advance(5000);
+  assert.equal(contextTitle(chat), '上下文 —');
+  answered(chat, stamp, 50000);
+  await chat.advance(5000);
+  assert.equal(contextTitle(chat), '上下文 10%');
+});
+
+test('a request on this computer does not reveal the low count after a remote compaction', async t => {
+  const chat = fixture(t, { harness:'codex', worker:{ async request() { return { result:{} }; } },
+    resolveSession:id => { assert.equal(id, 'local-chat'); return { kind:'bot', id:'local-bot' }; },
+    control:() => compacted({ tokensBefore:372433, estimatedTokensAfter:21000 }) });
+  await chat.watch(...buttons());
+  await chat.call('compact_context');
+  chat.runtime = { ...chat.runtime, context_tokens:9000 };
+  await chat.host.emit(payloadEvent('local-chat', { model:'fixture', max_tokens:400, messages:[{ role:'user', content:'x' }], tools:[] }, { deadlineMs:600000 }));
+  assert(chat.host.nodeCalls.some(call => call.method === 'runtime/open'));
+  await chat.advance(60000);
+  assert.equal(contextTitle(chat), '上下文 —');
+  assert.equal((await chat.call('read_turn_usage', { view:'context' })).context, undefined);
+});
+
+test('a message sent during a remote compaction does not extend it', async t => {
+  const chat = fixture(t, { control:() => compacted() });
+  await chat.watch(...buttons());
+  await startCompacting(chat);
+  await chat.advance(4000);
+  // The two sources Cindy uses for the start time can differ slightly.
+  chat.runtime = { ...chat.runtime, started_at:new Date(Date.parse(chat.runtime.started_at) + 40).toISOString() };
+  for (let i = 0; i < 6; i++) await chat.advance(2000);
+  assert.equal((await compactionOf(chat)).state, 'running');
+  // The waiting message starts between two reads, so the chat never looks idle.
+  answered(chat, chat.at, 21000);
+  const [reply, ...earlier] = chat.messages;
+  chat.messages = earlier;
+  chat.runtime = { ...chat.runtime, phase:'running', active:true };
+  await chat.advance(2000);
+  const compaction = await compactionOf(chat);
+  assert.deepEqual([compaction.state, contextTitle(chat)], ['completed', '上下文 —']);
+  chat.messages = [{ ...reply, createdAt:chat.at(0) }, ...earlier];
+  chat.runtime = { ...chat.runtime, phase:'completed', active:false, last_activity_at:chat.at(0), context_tokens:60000 };
+  await chat.advance(5000);
+  assert.equal(contextTitle(chat), '上下文 12%');
+  assert.equal(chat.sent().length, 1);
+});
+
+test('a late reply to a compaction does not hide a message answered since', async t => {
+  const finished = Promise.withResolvers();
+  const chat = fixture(t, { harness:'codex', control:() => finished.promise });
+  await chat.watch(...buttons());
+  await startCompacting(chat);
+  await chat.advance(5000);
+  answered(chat, chat.at, 60000);
+  for (let i = 0; i < 3; i++) await chat.advance(5000);
+  finished.resolve(compacted({ tokensBefore:372433, estimatedTokensAfter:21000 }));
+  await settle();
+  assert.equal(contextTitle(chat), '上下文 —');
+  await chat.advance(5000);
+  assert.equal(contextTitle(chat), '上下文 12%');
+});
+
+for (const [name, reply] of [['the reply is lost', () => refused('REMOTE_RESULT_UNKNOWN')], ['no reply ever comes', () => new Promise(() => {})]])
+test('losing the other computer during a compaction ends the wait when ' + name, async t => {
+  const chat = fixture(t, { control:reply });
+  await chat.watch(...buttons());
+  await startCompacting(chat);
+  chat.intercept = () => refused('REMOTE_DEVICE_OFFLINE');
+  await chat.advance(40000);
+  assert.equal(contextTitle(chat), '上下文 · 压缩中…');
+  for (let i = 0; i < 6; i++) await chat.advance(5000);
+  assert.equal(contextTitle(chat), '上下文 —');
+  chat.intercept = undefined;
+  assert.equal((await compactionOf(chat)).state, 'unconfirmed');
+  assert.equal(chat.sent().length, 1);
+});
+
+test('a short interruption does not hide the result of a remote compaction', async t => {
+  const finished = Promise.withResolvers();
+  const chat = fixture(t, { harness:'codex', control:() => finished.promise });
+  await chat.watch(...buttons());
+  await startCompacting(chat);
+  for (let round = 0; round < 3; round++) {
+    chat.intercept = () => refused('REMOTE_UNAVAILABLE');
+    for (let i = 0; i < 8; i++) await chat.advance(5000);
+    chat.intercept = undefined;
+    await chat.advance(5000);
+  }
+  assert.equal(contextTitle(chat), '上下文 · 压缩中…');
+  finished.resolve(compacted({ tokensBefore:372433, estimatedTokensAfter:21000 }));
+  await settle();
+  const { state, before, after } = await compactionOf(chat);
+  assert.deepEqual([state, before, after], ['completed', 372433, 21000]);
+});
+
+test('a page of session totals that cannot be read leaves the current reading alone', async t => {
+  const chat = fixture(t, { control:() => compacted() });
+  await chat.watch(...buttons());
+  let pages = 0;
+  chat.intercept = (name, args) => {
+    if (name !== 'get_chat_history' || args.limit !== 50) return;
+    pages++;
+    return args.cursor ? { isError:true } : { structuredContent:{ ok:true, messages:chat.messages, hasMore:true, nextCursor:'next' } };
+  };
+  const failed = await chat.call('read_turn_usage', { view:'history' });
+  assert.deepEqual([failed.historyStatus, failed.history, failed.context.percent, pages], ['unavailable', undefined, 74, 2]);
+  assert.equal(contextTitle(chat), '上下文 74%');
+  const details = await chat.call('read_turn_usage', { view:'context' });
+  assert.deepEqual([details.historyStatus, details.context.percent, details.compaction.state], [undefined, 74, 'idle']);
+  // Each retry starts at the first page, so the popover's refresh waits a little.
+  await chat.advance(4000);
+  await chat.call('read_turn_usage', { view:'history' });
+  assert.equal(pages, 2);
+  chat.intercept = undefined;
+  await chat.advance(12000);
+  const recovered = await chat.call('read_turn_usage', { view:'history' });
+  assert.deepEqual([recovered.historyStatus, recovered.history.turns], [undefined, 1]);
+});
+
+test('one failed read keeps the reading and the compact button', async t => {
+  for (const tool of ['get_session_runtime', 'get_session_context_window', 'get_task_digest']) await t.test(tool, async t => {
+    const chat = fixture(t, { control:() => compacted() });
+    await chat.watch(...buttons());
+    await chat.advance(5000);
+    // The status bar reads the runtime first. Only the second one is lost.
+    let calls = 0, lost = 0;
+    chat.intercept = name => name === tool && (tool !== 'get_session_runtime' || ++calls === 2) && ++lost === 1 ? { isError:true } : undefined;
+    const reads = chat.count('get_chat_history');
+    chat.now += 60000;
+    await chat.advance(5000);
+    assert.equal(lost, 1);
+    assert.equal(contextTitle(chat), '上下文 74%');
+    assert.equal((await compactionOf(chat)).state, 'idle');
+    // It asks again at once instead of waiting a minute.
+    await chat.advance(5000);
+    assert.equal(chat.count('get_chat_history'), reads + 2);
+    assert.equal(contextTitle(chat), '上下文 74%');
+  });
+});
+
+test('a reading the other computer never provides is not requested forever', async t => {
+  const chat = fixture(t);
+  chat.intercept = name => name === 'get_session_context_window' ? refused('REMOTE_UNSUPPORTED') : undefined;
+  await chat.watch(...buttons());
+  assert.equal(contextTitle(chat), '上下文 372.4K tok');
+  for (let i = 0; i < 6; i++) await chat.advance(5000);
+  const reads = chat.count('get_chat_history');
+  assert(reads <= 5, `${reads} reads`);
+  for (let i = 0; i < 6; i++) await chat.advance(5000);
+  assert.equal(chat.count('get_chat_history'), reads);
+  assert.equal(contextTitle(chat), '上下文 372.4K tok');
 });
 
 for (const locale of ['zh-CN', 'en']) test('the popover page points to the other computer for Bili, ' + locale, async () => {

@@ -163,8 +163,10 @@ async function readChatUsagePage(sessionId, args) {
   return page;
 }
 
+const isDenied = error => ['PERMISSION_DENIED', 'HISTORY_SCOPE_DENIED'].includes(error?.code);
+
 function historyFailure(state, error) {
-  state.historyStatus = ['PERMISSION_DENIED', 'HISTORY_SCOPE_DENIED'].includes(error?.code) ? 'denied' : 'unavailable';
+  state.historyStatus = isDenied(error) ? 'denied' : 'unavailable';
   state.historyExpires = undefined;
   state.current = undefined;
   state.hostContext = undefined;
@@ -240,14 +242,15 @@ function reportedWindow(capacity, model) {
   if (capacity?.available === true && Number.isSafeInteger(limit) && limit > 0 && sameModel(model, capacity.model)) return limit;
 }
 
-async function readHost(caps, sessionId, group, name) {
+async function readHost(caps, sessionId, group, name, missed) {
   if (!offersTool(caps, group, name)) return;
   try {
     const reply = await cindy.host.call('cindy_helper', name, { session_id: sessionId });
-    if (reply.isError) return;
-    const value = reply.structuredContent ?? JSON.parse(reply.content?.find(part => part.type === 'text')?.text ?? 'null');
+    const value = reply.isError ? undefined
+      : reply.structuredContent ?? JSON.parse(reply.content?.find(part => part.type === 'text')?.text ?? 'null');
     if (value?.ok && value.session_id === sessionId) return value;
   } catch { /* Older hosts may support only a subset of the probes. */ }
+  missed?.();
 }
 
 // Bili folds relative to the model's window. The user can switch models or
@@ -285,7 +288,8 @@ async function readHostState(sessionId) {
   if (!cindy.host?.capabilities) return;
   const caps = await cindy.host.capabilities();
   if (!caps?.ok) return;
-  const probe = (group, name) => readHost(caps, sessionId, group, name);
+  let missed = false;
+  const probe = (group, name) => readHost(caps, sessionId, group, name, () => { missed = true; });
   const [digest, runtime, capacity] = await Promise.all([
     probe('history', 'get_task_digest'),
     probe('control', 'get_session_runtime'),
@@ -295,7 +299,7 @@ async function readHostState(sessionId) {
     Date.parse(runtime?.last_route_change?.at) || 0);
   // Messages and route choices waiting behind a running turn do not affect it.
   const waiting = runtime?.active !== true && (digest?.queued_count > 0 || !!runtime?.pending);
-  const state = { switchedAt, queued: waiting || digest?.phase === 'provisioning',
+  const state = { missed, switchedAt, queued: waiting || digest?.phase === 'provisioning',
     supplier: modelSupplier(runtime, switchedAt), active: runtime?.active === true, compactable: !!runtime && offersTool(caps, 'control', 'control_session') };
   const used = runtime?.context_tokens;
   const route = runtime?.effective;
@@ -343,6 +347,11 @@ function updateHostContext(state, host, live, user, reply, active, unseen) {
   state.missedTurn = unseen;
 }
 
+// A lost reply from another computer says nothing about the chat. Keep the last
+// complete reading and ask again, a few times in case the answer never comes.
+const rereads = 3;
+const needsReread = state => state?.missedReads > 0 && state.missedReads <= rereads;
+
 async function refreshCindyUsage(sessionId, { force = false } = {}) {
   if (!cindy.host?.call) return;
   const state = cindyUsage(sessionId);
@@ -360,6 +369,12 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
       readHostState(sessionId).catch(() => undefined),
     ]);
     if (state.read !== read || state.revision !== revision || state !== cindyUsageBySession.get(sessionId)) return state;
+    if (isRemoteChat(sessionId)) {
+      const missed = !preparation || preparation.missed;
+      state.missedReads = missed ? (state.missedReads ?? 0) + 1 : 0;
+      if (state.complete && !state.historyStatus && needsReread(state)) return state;
+      state.complete ||= !missed;
+    }
     state.historyStatus = undefined;
     state.compactable = preparation?.compactable === true;
     state.busy = preparation?.active === true;
@@ -371,6 +386,7 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
       state.snapshot = snapshot;
       state.history = undefined;
       state.historyExpires = undefined;
+      state.historyFailedAt = undefined;
     }
     const context = contextBySession.get(sessionId);
     const userAt = Date.parse(user?.createdAt);
@@ -506,6 +522,8 @@ async function readCindyHistory(sessionId, state) {
   // change earlier pages without touching the newest assistant reply.
   if (state.historyKey === snapshot && Date.now() < state.historyExpires) return state.history;
   if (state.historyRead) return state.historyRead;
+  // The popover asks every few seconds, and a retry starts at the first page.
+  if (isRemoteChat(sessionId) && Date.now() - state.historyFailedAt < 15000) return state.history;
   const revision = state.revision;
   state.historyRead = (async () => {
     const current = () => state.revision === revision && state.snapshot === snapshot && !state.historyStatus;
@@ -516,10 +534,13 @@ async function readCindyHistory(sessionId, state) {
     // starts a new read.
     state.historyExpires = Date.now() + (isRemoteChat(sessionId) ? 600000 : 30000);
     state.history = history;
+    state.historyFailedAt = undefined;
     publishContext(sessionId);
     return history;
   })().catch(error => {
-    if (state.revision === revision || error?.code === 'PERMISSION_DENIED') historyFailure(state, error);
+    if (error?.code === 'PERMISSION_DENIED' || (state.revision === revision && isDenied(error))) historyFailure(state, error);
+    // An earlier page that cannot be read does not affect the current reading.
+    else if (state.revision === revision) state.historyFailedAt = Date.now();
     publishContext(sessionId);
     return state.history;
   }).finally(() => { state.historyRead = undefined; });
@@ -982,8 +1003,9 @@ function handleTurn(msg) {
   return Promise.all([save,settle]);
 }
 
+// Called when the engine on this computer changes. It never handles remote chats.
 function clearContext() {
-  contextBySession.clear();
+  for (const id of [...contextBySession.keys()]) if (!isRemoteChat(id)) contextBySession.delete(id);
   statusConsumers?.forEach(publishContext);
 }
 
@@ -1044,7 +1066,7 @@ async function watchRemoteChat(key, chat) {
     chat.readAt = Date.now();
     const recorded = await refreshCindyUsage(key, { force: true });
     if (!current()) return;
-    chat.settled = !changed && recorded?.historyStatus !== 'unavailable';
+    chat.settled = !changed && recorded?.historyStatus !== 'unavailable' && !needsReread(recorded);
     // Later reads publish their own result.
     if (!chat.shown) {
       chat.shown = true;
@@ -1383,17 +1405,52 @@ async function callControl(name, args) {
     code: value?.errorCode ?? reply.errorCode };
 }
 
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// When the user last wrote, by the clock of the computer that runs the chat.
+async function lastUserAt(sessionId) {
+  const { messages } = await readChatUsagePage(sessionId, { roles: ['user'], limit: 1 });
+  return Date.parse(messages.find(message => message.role === 'user' && message.sessionId === sessionId)?.createdAt) || 0;
+}
+
+// A computer that goes to sleep never answers, and Cindy waits 11 minutes for
+// the result of a compaction. Give up after a minute without any reply.
+const lostContact = (sessionId, entry) => isRemoteChat(sessionId) && Date.now() - entry.seenAt > 60000;
+
+async function contactLoss(sessionId, entry, waiting) {
+  while (waiting()) {
+    await pause(5000);
+    if (!waiting()) return;
+    const { ok } = await callControl('get_session_runtime', { session_id: sessionId }).catch(() => ({}));
+    if (ok) entry.seenAt = Date.now();
+    else if (lostContact(sessionId, entry)) return { lost: true };
+  }
+}
+
 // Claude Code accepts /compact as a turn and returns before it ends. Its start
 // time comes from the computer that runs it, so compare it with the previous
 // one and not with the clock here.
 async function compactionEnd(sessionId, entry, previousStart) {
   const time = value => Date.parse(value) || 0;
-  let started = false, idle = 0;
+  let started = false, start = 0, idle = 0, checks = 0;
   while (compactions.get(sessionId) === entry && Date.now() - entry.at < 11 * 60000) {
-    await new Promise(resolve => setTimeout(resolve, 2000));
+    await pause(2000);
     const { ok, value } = await callControl('get_session_runtime', { session_id: sessionId }).catch(() => ({}));
-    if (!ok) continue;
-    started ||= value.active || time(value.started_at) > time(previousStart);
+    if (!ok) {
+      if (lostContact(sessionId, entry)) return;
+      continue;
+    }
+    entry.seenAt = Date.now();
+    const at = time(value.started_at);
+    // A message sent meanwhile gets its own turn as soon as this one ends, so
+    // the chat may never look idle. Cindy saves that message when its turn
+    // begins. The start time alone can also shift within a turn.
+    if (start && at !== start) {
+      if (entry.userAt !== undefined && await lastUserAt(sessionId).catch(() => 0) > entry.userAt) return value;
+      if (++checks === 3) { start = at; checks = 0; }
+    }
+    if (at > time(previousStart)) start ||= at;
+    started ||= value.active || start > 0;
     if (value.active) idle = 0;
     else if (started) return value;
     else if (++idle >= 5) return;
@@ -1407,7 +1464,13 @@ function finishCompaction(sessionId, entry, state, details) {
     views.delete(sessionId);
     receiptCandidates.delete(sessionId);
     const { window, estimatedWindow, ...context } = contextBySession.get(sessionId) ?? {};
-    rememberContext(sessionId, { ...context, compactedAt: entry.finishedAt, compressionReason: 'compacted' });
+    const chat = remoteChats.get(sessionId);
+    // A message sent during the compaction may already have an answer.
+    if (chat) chat.settled = false;
+    // The next message ends this state. On another computer it carries that
+    // computer's time, so measure from the last message before the compaction.
+    const compactedAt = isRemoteChat(sessionId) && entry.userAt ? entry.userAt : entry.finishedAt;
+    rememberContext(sessionId, { ...context, compactedAt, compressionReason: 'compacted' });
   }
   // The activity log covers this computer only.
   if (!isRemoteChat(sessionId)) recordEvent({ state: 'compaction-' + state, sessionId });
@@ -1425,7 +1488,8 @@ async function runCompaction(sessionId, entry) {
   let runtime;
   try {
     if (!offersTool(await cindy.host.capabilities(), 'control', 'control_session')) return finish('failed', { reason: 'unsupported' });
-    runtime = await callControl('get_session_runtime', { session_id: sessionId });
+    [runtime, entry.userAt] = await Promise.all([
+      callControl('get_session_runtime', { session_id: sessionId }), lastUserAt(sessionId).catch(() => undefined)]);
   } catch { /* Nothing was sent. */ }
   if (!runtime?.ok) return finish('failed', { reason: compactionFailures[runtime?.code] ?? 'unavailable' });
   if (runtime.value.active) {
@@ -1434,10 +1498,14 @@ async function runCompaction(sessionId, entry) {
   }
   // An offer or queued summary refers to the history about to be replaced.
   views.delete(sessionId);
-  let result;
-  try {
-    result = await callControl('control_session', { session_id: sessionId, action: 'compact' });
-  } catch { /* The reply was lost. */ }
+  entry.seenAt = Date.now();
+  let waiting = true;
+  // Without a result, the reply was lost.
+  const request = callControl('control_session', { session_id: sessionId, action: 'compact' })
+    .catch(() => undefined).finally(() => { waiting = false; });
+  const result = await (isRemoteChat(sessionId)
+    ? Promise.race([request, contactLoss(sessionId, entry, () => waiting)]) : request);
+  if (result?.lost) return finish('unconfirmed');
   const previousStart = runtime.value.started_at;
   // Another computer can lose the connection after it has started, and only a
   // named error proves that it did not. Never send again.
@@ -1585,7 +1653,8 @@ async function handle(msg, payload){
       if (recorded !== cindyUsageBySession.get(sessionId)) return empty();
       const context = contextBySession.get(sessionId);
       const details = { turn: turnDetails(context, recorded), context: contextDetails(context, recorded),
-        history: showHistory(usageHistory(sessionId, recorded)), historyStatus: recorded?.historyStatus,
+        history: showHistory(usageHistory(sessionId, recorded)),
+        historyStatus: recorded?.historyStatus ?? (msg.args?.view === 'history' && recorded?.historyFailedAt ? 'unavailable' : undefined),
         compression: msg.args?.view === 'context' ? compressionDetails(sessionId) : undefined,
         compaction: msg.args?.view === 'context' ? compactionState(sessionId) : undefined };
       return show(details);

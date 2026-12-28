@@ -110,14 +110,14 @@ for (const prompt of prompts) test('a summary request reuses folds without Bili 
   assert.doesNotMatch(JSON.stringify(after.verdict.request),/KEPT_FOLD/);
 });
 
-function fixture({harness='codex', control=()=>({}), resolveSession=()=>bot, tools=['get_session_runtime','control_session'], ...options}={}) {
+function fixture({harness='codex', control=()=>({}), resolveSession=()=>bot, tools=['get_session_runtime','control_session'], messages=[], ...options}={}) {
   const calls = [];
   const runtime = {ok:true,session_id:sessionId,phase:'completed',active:false,context_tokens:150000,
     effective:{harness,model:'fixture'},started_at:new Date(Date.now()-5000).toISOString()};
   const host = createHost({resolveSession,
     capabilities:async()=>({ok:true,hostTools:[{group:'control',server:'cindy_helper',available:true,tools}]}),
     chatHistory:async(server,name,args)=>{
-      if (name==='get_chat_history') return {structuredContent:{ok:true,messages:[]}};
+      if (name==='get_chat_history') return {structuredContent:{ok:true,messages}};
       if (name==='get_session_runtime') return {structuredContent:{...runtime}};
       assert.equal(server,'cindy_helper');
       assert.equal(name,'control_session');
@@ -215,6 +215,25 @@ for (const [name,after,phase,expected] of [
   assert.equal(result.state,expected);
   assert.equal(result.after,undefined,'the first reading leaves out the system prompt and tools');
   assert.equal(f.calls.length,1);
+});
+
+test('a message waiting behind a Claude Code compaction does not extend it', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const at = ms => new Date(Date.now()+ms).toISOString();
+  const messages = [{id:'u',clientId:'u',sessionId,role:'user',createdAt:at(-5000)}];
+  const {runtime,state,compact} = fixture({harness:'claude-code',messages});
+  const pending = compact();
+  await tick();
+  Object.assign(runtime,{active:true,phase:'running',started_at:at(0)});
+  t.mock.timers.tick(1000);
+  assert.equal((await pending).state,'running');
+  t.mock.timers.tick(1000);
+  await tick();
+  messages.unshift({id:'u2',clientId:'u2',sessionId,role:'user',createdAt:at(3000)});
+  Object.assign(runtime,{started_at:at(3000),context_tokens:21000});
+  t.mock.timers.tick(2000);
+  await tick();
+  assert.equal((await state()).state,'completed');
 });
 
 test('a lost host reply stays unconfirmed', async t => {
