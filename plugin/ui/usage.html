@@ -729,6 +729,12 @@
       : `The model runs on ${name}, so Bili cannot compress this chat automatically.` + (compactable ? ' Use “Compact context” when you need it.' : '');
   }
 
+  // Bili's readings stay on the computer that runs the companion.
+  function elsewhereNote(zh, computer) {
+    return zh ? `这个伙伴在${computer ? `「${computer}」` : '另一台电脑'}上运行。Bili 的状态和压缩记录请到那台电脑上查看。`
+      : `This companion runs on ${computer || 'another computer'}. Check Bili’s status and past compressions there.`;
+  }
+
   // Name what stopped Bili from handling the last request.
   function unavailableNote(zh, reason, manual) {
     // Large images reach this limit as well, even in a short chat.
@@ -754,10 +760,14 @@
     find('compact').hidden = !details?.compaction && !requesting;
     const reasons = zh ? {
       busy: '对话正在进行，结束后就能压缩。', unsupported: '当前引擎不支持手动压缩。', unavailable: '当前无法压缩此对话。',
-      rejected: '这次没有压缩成功，可以稍后再试。',
+      rejected: '这次没有压缩成功，可以稍后再试。', offline: '暂时连不上那台电脑，这次没有压缩。请稍后再试。',
+      outdated: '那台电脑上的 Cindy 版本太旧，更新后才能在这里压缩。', denied: '那台电脑没有允许远程控制，无法在这里压缩。',
     } : {
       busy: 'This chat is still running. You can compact it when the turn ends.', unsupported: 'This engine does not support manual compaction.',
       unavailable: 'This chat cannot be compacted right now.', rejected: 'Compacting did not finish. You can try again later.',
+      offline: 'That computer could not be reached, so nothing was compacted. Try again later.',
+      outdated: 'Update Cindy on that computer to compact this chat from here.',
+      denied: 'That computer does not allow remote control, so you cannot compact this chat from here.',
     };
     const change = known(before) && known(after) ? `${format(before)} → ${format(after)} tok` : '';
     const next = details?.compression?.reason === 'compacted' ? (zh ? '发送下一条消息后更新用量。' : ' Usage will update after your next message.') : '';
@@ -893,15 +903,18 @@
       const manual = details?.compaction ? (zh ? '需要时可手动「压缩上下文」。' : ' Use “Compact context” when you need it.') : '';
       if (compression?.state === 'available') compressionNote = zh ? 'Bili 已就绪，对话变长后会自动压缩较早的内容。' : 'Bili is ready and will compress earlier messages as the chat grows.';
       if (compression?.state === 'waiting') compressionNote = zh ? '发送下一条消息后，这里会更新用量和 Bili 状态。' : 'Usage and Bili status will update after your next message.';
+      const afterCompacting = compression?.reason !== 'compacted' || details?.compaction?.state === 'completed' ? ''
+        : (zh ? '发送下一条消息后更新用量。' : 'Usage will update after your next message.');
+      if (compression?.state === 'remote') compressionNote = [afterCompacting, elsewhereNote(zh, compression.computer)].filter(Boolean).join(zh ? '' : ' ');
       if (compression?.state === 'unavailable') {
         compressionNote = compression.reason === 'compacting' ? ''
-          : compression.reason === 'compacted' ? details?.compaction?.state === 'completed' ? '' : (zh ? '发送下一条消息后更新用量。' : 'Usage will update after your next message.')
+          : compression.reason === 'compacted' ? afterCompacting
           : compression.reason === 'remote-model' ? remoteNote(zh, compression.computer, !!details?.compaction)
           : unavailableNote(zh, compression.reason, manual);
       }
-      const usageNote = !known(used) && !['compacting', 'compacted'].includes(compression?.reason) ? historyNote || (compression?.state === 'unavailable'
+      const usageNote = !known(used) && !['compacting', 'compacted'].includes(compression?.reason) ? historyNote || (['unavailable', 'remote'].includes(compression?.state)
         ? (zh ? '暂时没有用量数据。' : 'No usage data yet.') : '') : '';
-      const noteText = failed ? unavailable : loading ? waiting : [usageNote, compressionNote].filter(Boolean).join(' ');
+      const noteText = failed ? unavailable : loading ? waiting : [usageNote, compressionNote].filter(Boolean).join(zh ? '' : ' ');
       noteEl.textContent = noteText;
       noteEl.dataset.state = failed ? 'error' : loading ? 'loading' : compression?.state === 'available' ? 'success'
         : compression?.state === 'unavailable' && compression.reason !== 'compacted' ? 'warning' : '';

@@ -81,7 +81,7 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
     cindy.ui = {
       async updateContribution(id, build, target) {
         const { sessionId } = target;
-        if (id === 'bili-context-remote') return void host.remoteContributions.push({ target, ...build() });
+        if (target.deviceId) return void host.remoteContributions.push({ id, target, ...build() });
         const output = id === 'bili-usage' ? host.usageContributions : host.contributions;
         output.set(sessionId, build());
       },

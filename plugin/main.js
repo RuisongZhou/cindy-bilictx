@@ -42,6 +42,10 @@ const receiptCandidates = new Map();
 const latestPayloads = new Map();
 // Native compactions requested from the context popover. Display state only.
 const compactions = new Map();
+// Companions on another computer that are on screen here. Cindy's tools accept
+// their chats as device::session, and no local chat ID contains that separator.
+const remoteChats = new Map();
+const isRemoteChat = id => id.includes('::');
 const isCompacting = sessionId => compactions.get(sessionId)?.state === 'running';
 const listeningSince = Date.now();
 const recentSessions = new Map();
@@ -116,8 +120,12 @@ function contextDetails(context, recorded) {
 }
 
 function compressionDetails(sessionId) {
-  if (isCompacting(sessionId)) return { state: 'unavailable', reason: 'compacting' };
   const context = contextBySession.get(sessionId);
+  // Bili works on the computer that runs the companion. Nothing here can tell
+  // whether it is ready there.
+  if (isRemoteChat(sessionId)) return { state: 'remote', computer: remoteChats.get(sessionId)?.companion?.computer,
+    reason: isCompacting(sessionId) ? 'compacting' : context?.compactedAt ? 'compacted' : undefined };
+  if (isCompacting(sessionId)) return { state: 'unavailable', reason: 'compacting' };
   const recorded = cindyUsageBySession.get(sessionId);
   // Another computer sends these requests, so no body will arrive here. A
   // later request on this computer proves the route can be compressed again.
@@ -207,13 +215,14 @@ function cindyUsage(sessionId) {
   return state;
 }
 
+const computerName = value => typeof value === 'string' && value.trim().slice(0, 64) || undefined;
+
 // Cindy names the computer whose account runs the model for this chat.
 function modelSupplier(runtime, since) {
   const source = runtime?.route_source;
   const device = source?.provider_device_id ?? runtime?.effective?.provider_device_id;
   if ((runtime?.pending && !runtime.active) || (source ? !['device', 'share'].includes(source.kind) : !device || device === 'local')) return;
-  const name = typeof source?.provider_device_name === 'string' ? source.provider_device_name.trim().slice(0, 64) : '';
-  return { since, name: name || undefined };
+  return { since, name: computerName(source?.provider_device_name) };
 }
 
 // A request carries the model name sent upstream, which can lack the source
@@ -503,7 +512,9 @@ async function readCindyHistory(sessionId, state) {
     const history = await collectHistory(sessionId, current);
     if (!history || !current()) return;
     state.historyKey = snapshot;
-    state.historyExpires = Date.now() + 30000;
+    // Every page of a remote chat crosses the network. A new reply still
+    // starts a new read.
+    state.historyExpires = Date.now() + (isRemoteChat(sessionId) ? 600000 : 30000);
     state.history = history;
     publishContext(sessionId);
     return history;
@@ -586,37 +597,45 @@ function contextTitle(context) {
   return `${statusLocale === 'zh-CN' ? '上下文' : 'Context'} ${percent}`;
 }
 
+function contextEntry(sessionId) {
+  const recorded = cindyUsageBySession.get(sessionId);
+  const context = contextDetails(contextBySession.get(sessionId), recorded);
+  if (isRemoteChat(sessionId) ? recorded?.historyStatus === 'denied'
+    : !context?.source && !companionStatusSessions.has(sessionId)) return { visible: false };
+  const chinese = statusLocale === 'zh-CN';
+  if (isCompacting(sessionId)) return { title: chinese ? '上下文 · 压缩中…' : 'Context · Compacting…', visible: true };
+  const { reason } = compressionDetails(sessionId);
+  const unavailable = reason === 'no-payload' ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable')
+    : reason === 'remote-model' ? (chinese ? ' · Bili 不可用' : ' · Bili unavailable') : '';
+  return { title: contextTitle(context) + unavailable, visible: true };
+}
+
+function usageEntry(sessionId) {
+  const recorded = cindyUsageBySession.get(sessionId);
+  if (recorded?.preparing || (isRemoteChat(sessionId) && recorded?.historyStatus === 'denied')) return { visible: false };
+  const usage = turnDetails(contextBySession.get(sessionId), recorded);
+  const history = showHistory(usageHistory(sessionId, recorded));
+  if (!usage && !history && !recorded?.latest && !recorded?.historyStatus) return { visible: false };
+  const chinese = statusLocale === 'zh-CN';
+  let title = chinese ? 'Token 用量' : 'Token usage';
+  if (isCount(usage?.total)) title = compactTokens.format(usage.total) + ' tok';
+  else if (isCount(usage?.estimatedInput)) {
+    title = (chinese ? '请求输入估算 ≈' : 'Estimated request input ≈') + compactTokens.format(usage.estimatedInput) + ' tok';
+  }
+  if (isCount(usage?.hitPct)) {
+    title += (chinese ? ' · 缓存命中率 ' : ' · Cache hit rate ') + hitRate.format(usage.hitPct) + '%';
+  } else if (!usage && isCount(history?.hitPct)) {
+    title = (chinese ? '会话累计 · 缓存命中率 ' : 'Session total · Cache hit rate ') + hitRate.format(history.hitPct) + '%';
+  }
+  return { title, visible: true };
+}
+
 function publishContext(sessionId) {
+  const chat = remoteChats.get(sessionId);
+  if (chat?.shown) publishRemoteChat(sessionId, chat);
   if (!statusConsumers?.has(sessionId)) return;
-  void cindy.ui.updateContribution(contextStatusId, () => {
-    const context = contextDetails(contextBySession.get(sessionId), cindyUsageBySession.get(sessionId));
-    if (!context?.source && !companionStatusSessions.has(sessionId)) return { visible: false };
-    const chinese = statusLocale === 'zh-CN';
-    if (isCompacting(sessionId)) return { title: chinese ? '上下文 · 压缩中…' : 'Context · Compacting…', visible: true };
-    const { reason } = compressionDetails(sessionId);
-    const unavailable = reason === 'no-payload' ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable')
-      : reason === 'remote-model' ? (chinese ? ' · Bili 不可用' : ' · Bili unavailable') : '';
-    return { title: contextTitle(context) + unavailable, visible: true };
-  }, { sessionId }).catch(() => {});
-  void cindy.ui.updateContribution(usageStatusId, () => {
-    const recorded = cindyUsageBySession.get(sessionId);
-    if (recorded?.preparing) return { visible: false };
-    const usage = turnDetails(contextBySession.get(sessionId), recorded);
-    const history = showHistory(usageHistory(sessionId, recorded));
-    if (!usage && !history && !recorded?.latest && !recorded?.historyStatus) return { visible: false };
-    const chinese = statusLocale === 'zh-CN';
-    let title = chinese ? 'Token 用量' : 'Token usage';
-    if (isCount(usage?.total)) title = compactTokens.format(usage.total) + ' tok';
-    else if (isCount(usage?.estimatedInput)) {
-      title = (chinese ? '请求输入估算 ≈' : 'Estimated request input ≈') + compactTokens.format(usage.estimatedInput) + ' tok';
-    }
-    if (isCount(usage?.hitPct)) {
-      title += (chinese ? ' · 缓存命中率 ' : ' · Cache hit rate ') + hitRate.format(usage.hitPct) + '%';
-    } else if (!usage && isCount(history?.hitPct)) {
-      title = (chinese ? '会话累计 · 缓存命中率 ' : 'Session total · Cache hit rate ') + hitRate.format(history.hitPct) + '%';
-    }
-    return { title, visible: true };
-  }, { sessionId }).catch(() => {});
+  void cindy.ui.updateContribution(contextStatusId, () => contextEntry(sessionId), { sessionId }).catch(() => {});
+  void cindy.ui.updateContribution(usageStatusId, () => usageEntry(sessionId), { sessionId }).catch(() => {});
 }
 
 function rememberContext(sessionId, context) {
@@ -893,7 +912,9 @@ function handleTurn(msg) {
     views.clear();
     activeTurns.clear();
     receiptCandidates.clear();
-    for (const id of new Set([...contextBySession.keys(), ...cindyUsageBySession.keys()])) clearTurnMetrics(id, Date.now());
+    for (const id of new Set([...contextBySession.keys(), ...cindyUsageBySession.keys()])) {
+      if (!isRemoteChat(id)) clearTurnMetrics(id, Date.now());
+    }
   }
   const { sessionId, usage, model } = msg.data ?? {};
   if (!sessionId) return;
@@ -966,25 +987,27 @@ function clearContext() {
   statusConsumers?.forEach(publishContext);
 }
 
-// Cindy shows only plain status text for a chat on another computer, and Bili's
-// own window stays with the computer that runs the companion. These readings
-// come from Cindy, under the same device::session ID its tools accept.
-const remoteChats = new Map();
-
-function publishRemoteContext(key, chat) {
-  void cindy.ui.updateContribution(remoteContextId, () => {
-    const recorded = cindyUsageBySession.get(key);
-    if (recorded?.historyStatus === 'denied') return { visible: false };
-    const context = contextDetails(contextBySession.get(key), recorded);
-    // There is no popover here, so the counts belong in the text.
-    const counts = isCount(context?.percent)
-      ? ` · ${compactTokens.format(context.used)} / ${compactTokens.format(context.limit)}` : '';
-    return { title: contextTitle(context) + counts, visible: true };
-  }, chat.consumer).catch(() => {});
+// Bili's own window stays with the computer that runs the companion. Readings
+// of a remote chat come from Cindy's tools.
+function publishRemoteChat(key, chat) {
+  const entries = {
+    [contextStatusId]: () => contextEntry(key),
+    [usageStatusId]: () => usageEntry(key),
+    // Cindy before 0.1.212 shows plain text here instead of the two buttons.
+    // Without a popover, the counts belong in the text.
+    [remoteContextId]: () => {
+      if (chat.consumers.has(contextStatusId)) return { visible: false };
+      const { percent, used, limit } = contextDetails(contextBySession.get(key), cindyUsageBySession.get(key)) ?? {};
+      const entry = contextEntry(key);
+      return entry.visible && isCount(percent) ? { ...entry,
+        title: `${entry.title} · ${compactTokens.format(used)} / ${compactTokens.format(limit)}` } : entry;
+    },
+  };
+  for (const [id, consumer] of chat.consumers) void cindy.ui.updateContribution(id, entries[id], consumer).catch(() => {});
 }
 
 // Local chats show these entries only for a companion's main chat.
-async function isRemoteCompanion(key, device) {
+async function remoteCompanion(key, device) {
   const cursors = new Set();
   let cursor;
   do {
@@ -993,7 +1016,8 @@ async function isRemoteCompanion(key, device) {
     const group = page?.groups?.find(item => item.deviceId === device);
     if (result.isError || !group?.ok || !Array.isArray(group.sessions)) throw Error('Remote session directory unavailable');
     const session = group.sessions.find(item => item.id === key);
-    if (session) return session.companion?.role === 'canonical';
+    if (session) return session.companion?.role === 'canonical' &&
+      { computer: computerName(group.deviceName) };
     cursor = group.hasMore ? group.nextCursor : undefined;
     if (cursors.has(cursor)) return false;
     cursors.add(cursor);
@@ -1008,7 +1032,7 @@ async function watchRemoteChat(key, chat) {
   const current = () => remoteChats.get(key) === chat;
   let delay = 5000;
   try {
-    chat.companion ??= await isRemoteCompanion(key, chat.consumer.deviceId);
+    chat.companion ??= await remoteCompanion(key, chat.device);
     if (!current() || !chat.companion) return;
     const runtime = await readHost(await cindy.host.capabilities(), key, 'control', 'get_session_runtime');
     if (!current()) return;
@@ -1021,8 +1045,11 @@ async function watchRemoteChat(key, chat) {
     const recorded = await refreshCindyUsage(key, { force: true });
     if (!current()) return;
     chat.settled = !changed && recorded?.historyStatus !== 'unavailable';
-    chat.shown = true;
-    publishRemoteContext(key, chat);
+    // Later reads publish their own result.
+    if (!chat.shown) {
+      chat.shown = true;
+      publishContext(key);
+    }
   } catch {
     delay = 15000;
   } finally {
@@ -1031,21 +1058,32 @@ async function watchRemoteChat(key, chat) {
 }
 
 function syncRemoteChats(consumers) {
-  const wanted = new Map(consumers.filter(item => item.id === remoteContextId && item.sessionId && item.deviceId && item.subscriptionId)
-    .map(item => [`${item.deviceId}::${item.sessionId}`, item]));
+  const wanted = new Map();
+  for (const item of consumers) {
+    if (![contextStatusId, usageStatusId, remoteContextId].includes(item.id) ||
+        !item.sessionId || !item.deviceId || !item.subscriptionId) continue;
+    const key = `${item.deviceId}::${item.sessionId}`;
+    if (!wanted.has(key)) wanted.set(key, { device: item.deviceId, consumers: new Map() });
+    wanted.get(key).consumers.set(item.id, item);
+  }
   for (const [key, chat] of remoteChats) {
+    const next = wanted.get(key)?.consumers;
     // A new subscription follows a reconnect. Cindy rejects readings that
     // started before it, so begin again without the earlier ones.
-    if (wanted.get(key)?.subscriptionId === chat.consumer.subscriptionId) continue;
+    if (next && [...next].every(([id, item]) => (chat.consumers.get(id) ?? item).subscriptionId === item.subscriptionId)) {
+      chat.consumers = next;
+      if (chat.shown) publishRemoteChat(key, chat);
+      continue;
+    }
     clearTimeout(chat.timer);
     remoteChats.delete(key);
-    contextBySession.delete(key);
+    // Until the next message, the engine's counter is too low after compacting.
+    if (!contextBySession.get(key)?.compactedAt) contextBySession.delete(key);
     cindyUsageBySession.delete(key);
   }
   if (!cindy.host?.call || !cindy.host.capabilities) return;
-  for (const [key, consumer] of wanted) {
+  for (const [key, chat] of wanted) {
     if (remoteChats.has(key)) continue;
-    const chat = { consumer };
     remoteChats.set(key, chat);
     void watchRemoteChat(key, chat);
   }
@@ -1054,7 +1092,7 @@ function syncRemoteChats(consumers) {
 function syncStatusConsumers(consumers = []) {
   syncRemoteChats(consumers);
   statusConsumers = new Set(consumers.filter(item =>
-    [contextStatusId, usageStatusId].includes(item.id) && item.sessionId)
+    [contextStatusId, usageStatusId].includes(item.id) && item.sessionId && !item.deviceId)
     .map(item => item.sessionId));
   for (const sessionId of companionStatusSessions) {
     if (!statusConsumers.has(sessionId)) stopCompanionStatus(sessionId);
@@ -1068,7 +1106,7 @@ function syncStatusConsumers(consumers = []) {
 function setStatusLocale(context) {
   statusLocale = (context?.uiLocale ?? context?.locale) === 'zh-CN' ? 'zh-CN' : 'en';
   statusConsumers?.forEach(publishContext);
-  remoteChats.forEach((chat, key) => { if (chat.shown) publishRemoteContext(key, chat); });
+  remoteChats.forEach((_, key) => publishContext(key));
 }
 
 let maintenance={active:false,phase:'idle',component:null,versions:[],migration:null,error:null};
@@ -1345,14 +1383,17 @@ async function callControl(name, args) {
     code: value?.errorCode ?? reply.errorCode };
 }
 
-// Claude Code accepts /compact as a turn and returns before it ends.
-async function compactionEnd(sessionId, entry) {
+// Claude Code accepts /compact as a turn and returns before it ends. Its start
+// time comes from the computer that runs it, so compare it with the previous
+// one and not with the clock here.
+async function compactionEnd(sessionId, entry, previousStart) {
+  const time = value => Date.parse(value) || 0;
   let started = false, idle = 0;
   while (compactions.get(sessionId) === entry && Date.now() - entry.at < 11 * 60000) {
     await new Promise(resolve => setTimeout(resolve, 2000));
     const { ok, value } = await callControl('get_session_runtime', { session_id: sessionId }).catch(() => ({}));
     if (!ok) continue;
-    started ||= value.active || Date.parse(value.started_at) >= entry.at;
+    started ||= value.active || time(value.started_at) > time(previousStart);
     if (value.active) idle = 0;
     else if (started) return value;
     else if (++idle >= 5) return;
@@ -1368,9 +1409,16 @@ function finishCompaction(sessionId, entry, state, details) {
     const { window, estimatedWindow, ...context } = contextBySession.get(sessionId) ?? {};
     rememberContext(sessionId, { ...context, compactedAt: entry.finishedAt, compressionReason: 'compacted' });
   }
-  recordEvent({ state: 'compaction-' + state, sessionId });
+  // The activity log covers this computer only.
+  if (!isRemoteChat(sessionId)) recordEvent({ state: 'compaction-' + state, sessionId });
   publishContext(sessionId);
 }
+
+const compactionFailures = {
+  UNSUPPORTED_CAPABILITY: 'unsupported', SESSION_RUNNING: 'busy',
+  REMOTE_UNSUPPORTED: 'outdated', REMOTE_DEVICE_OFFLINE: 'offline', REMOTE_UNAVAILABLE: 'offline',
+  REMOTE_DISABLED: 'denied', REMOTE_ACCESS_REVOKED: 'denied',
+};
 
 async function runCompaction(sessionId, entry) {
   const finish = (state, details) => finishCompaction(sessionId, entry, state, details);
@@ -1379,7 +1427,7 @@ async function runCompaction(sessionId, entry) {
     if (!offersTool(await cindy.host.capabilities(), 'control', 'control_session')) return finish('failed', { reason: 'unsupported' });
     runtime = await callControl('get_session_runtime', { session_id: sessionId });
   } catch { /* Nothing was sent. */ }
-  if (!runtime?.ok) return finish('failed', { reason: 'unavailable' });
+  if (!runtime?.ok) return finish('failed', { reason: compactionFailures[runtime?.code] ?? 'unavailable' });
   if (runtime.value.active) {
     cindyUsage(sessionId).busy = true;
     return finish('failed', { reason: 'busy' });
@@ -1389,18 +1437,20 @@ async function runCompaction(sessionId, entry) {
   let result;
   try {
     result = await callControl('control_session', { session_id: sessionId, action: 'compact' });
-  } catch {
-    // The host may have started before the reply was lost. Never send again.
-    await compactionEnd(sessionId, entry);
+  } catch { /* The reply was lost. */ }
+  const previousStart = runtime.value.started_at;
+  // Another computer can lose the connection after it has started, and only a
+  // named error proves that it did not. Never send again.
+  if (!result || result.code === 'REMOTE_RESULT_UNKNOWN' || (isRemoteChat(sessionId) && !result.ok && !result.code)) {
+    await compactionEnd(sessionId, entry, previousStart);
     return finish('unconfirmed');
   }
-  if (!result.ok) return finish('failed', { reason: result.code === 'UNSUPPORTED_CAPABILITY' ? 'unsupported'
-    : result.code === 'SESSION_RUNNING' ? 'busy' : 'rejected' });
+  if (!result.ok) return finish('failed', { reason: compactionFailures[result.code] ?? 'rejected' });
   const { noop, tokensBefore, estimatedTokensAfter } = result.value.result ?? {};
   if (noop) return finish('noop');
   const counts = { before: tokensBefore > 0 ? tokensBefore : undefined, after: isCount(estimatedTokensAfter) ? estimatedTokensAfter : undefined };
   if (!['claude-code', 'cc'].includes(runtime.value.effective?.harness)) return finish('completed', counts);
-  const end = await compactionEnd(sessionId, entry);
+  const end = await compactionEnd(sessionId, entry, previousStart);
   if (!end) return finish('unconfirmed');
   if (end.phase === 'error') return finish('failed', { reason: 'rejected' });
   // The end of that turn alone does not prove the summary was applied.
@@ -1419,13 +1469,23 @@ function compactionState(sessionId) {
   return { state, reason, before, after, busy: recorded?.busy === true };
 }
 
-async function compactContext(msg) {
-  const sessionId = msg.args?.session_context?.session_id;
-  const target = sessionId ? await cindy.targets.resolve({ session: sessionId }).catch(() => undefined) : undefined;
-  const reply = compaction => answer(msg, { content: [{ type: 'text', text: JSON.stringify({ compaction }) }] });
-  if (target?.kind !== 'bot' || !target.id || !cindy.host?.call || !cindy.host.capabilities) {
-    return reply({ state: 'failed', reason: 'unavailable' });
+// Cindy names the chat bound to the popover, and its device when the companion
+// runs on another computer. Only a companion's main chat qualifies.
+async function boundCompanion(msg) {
+  const { session_id: sessionId, device_id: device } = msg.args?.session_context ?? {};
+  if (!sessionId) return;
+  if (device) {
+    const key = `${device}::${sessionId}`;
+    return (remoteChats.get(key)?.companion ?? await remoteCompanion(key, device)) ? key : undefined;
   }
+  const target = await cindy.targets.resolve({ session: sessionId });
+  return target?.kind === 'bot' && target.id ? sessionId : undefined;
+}
+
+async function compactContext(msg) {
+  const sessionId = cindy.host?.call && cindy.host.capabilities ? await boundCompanion(msg).catch(() => undefined) : undefined;
+  const reply = compaction => answer(msg, { content: [{ type: 'text', text: JSON.stringify({ compaction }) }] });
+  if (!sessionId) return reply({ state: 'failed', reason: 'unavailable' });
   if (!isCompacting(sessionId)) {
     const entry = { state: 'running', at: Date.now() };
     compactions.delete(sessionId);
@@ -1466,7 +1526,7 @@ async function companionStatus(sessionId) {
 
 // The last few companion chats on this computer, without chat text or IDs.
 async function recentCompanions() {
-  const seen = new Set([...companionStatusSessions, ...contextBySession.keys()].filter(id => !remoteChats.has(id)));
+  const seen = new Set([...companionStatusSessions, ...contextBySession.keys()].filter(id => !isRemoteChat(id)));
   const sessions = [...recentSessions.values()].filter(session => session.kind === 'bot').reverse();
   for (const session of sessions) seen.delete(session.id);
   const candidates = [...sessions, ...[...seen].reverse().map(id => ({ id }))].slice(0, 12);
@@ -1503,18 +1563,22 @@ async function handle(msg, payload){
       return answer(msg,status);
     }
     if (msg.tool === 'read_turn_usage') {
-      // Cindy supplies this session context for the bound App view.
-      const sessionId = msg.args?.session_context?.session_id;
-      const empty = () => answer(msg, {content:[{type:'text',text:'{}'}]});
-      if (!sessionId) return empty();
-      const target = await cindy.targets.resolve({session:sessionId}).catch(() => undefined);
-      if (target?.kind !== 'bot' || !target.id) {
-        forgetCompanion(sessionId);
+      const { session_id: chatId, device_id: device } = msg.args?.session_context ?? {};
+      const show = details => answer(msg, { content: [{ type: 'text', text: JSON.stringify(details) }] });
+      const empty = () => show({});
+      let sessionId;
+      try { sessionId = await boundCompanion(msg); } catch {
+        if (device) return show({ historyStatus: 'unavailable' });
+      }
+      if (!sessionId) {
+        if (chatId && !device) forgetCompanion(chatId);
         return empty();
       }
-      const recorded = await refreshCindyUsage(sessionId);
+      // The status bar already keeps a remote chat current. Reading it again
+      // for the popover would only add traffic.
+      const recorded = remoteChats.get(sessionId)?.shown ? cindyUsageBySession.get(sessionId) : await refreshCindyUsage(sessionId);
       if (msg.args?.view === 'history') await readCindyHistory(sessionId, recorded);
-      if (!usageHistory(sessionId, recorded) && msg.args?.view !== 'context' &&
+      if (!device && !usageHistory(sessionId, recorded) && msg.args?.view !== 'context' &&
           !recorded?.latest && recorded?.historyStatus !== 'denied') {
         await updateUsageHistory(sessionId).catch(() => {});
       }
@@ -1524,7 +1588,7 @@ async function handle(msg, payload){
         history: showHistory(usageHistory(sessionId, recorded)), historyStatus: recorded?.historyStatus,
         compression: msg.args?.view === 'context' ? compressionDetails(sessionId) : undefined,
         compaction: msg.args?.view === 'context' ? compactionState(sessionId) : undefined };
-      return answer(msg, { content: [{ type: 'text', text: JSON.stringify(details) }] });
+      return show(details);
     }
     const sessionId = msg.args?.session_context?.session_id;
     const view = views.get(sessionId);
