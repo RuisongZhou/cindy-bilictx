@@ -52,7 +52,15 @@ When you view a companion's main chat on another computer, the status bar works 
 
 To use Bili on an eligible local Codex subscription session that sends incremental requests, turn off **Codex server compaction** in Cindy's Personalization settings. When Codex next starts or resumes, it selects native local summarization and sends full history over HTTP. The setting applies across local Codex sessions. Bili still requires authorization for the main chat or the companion's delegated tasks.
 
-> Only the native `compress` tool is bound (`decompress`, `search_context`, and `acp_status` are not exposed). Refer to your Cindy chat history whenever you need the full original messages.
+### Finding folded details
+
+When a summary lacks an exact detail, the model can use `search_context` to search folded summaries and original text, then `decompress` to read the original text of a block. You can also ask for it, for example "look up the exact error from earlier".
+
+- Both tools only reach the current conversation, under the same grant as automatic compression.
+- Each call returns up to 10,000 characters of original text. Longer blocks are read in pages. Restored text takes up context.
+- After Cindy compacts the chat, an earlier message is edited, or you switch to a model with a different API format, only content folded afterwards can be searched. Use your Cindy chat history for anything older.
+
+`acp_status` is not exposed. Use `status` to check compression.
 
 ## Configuration & Privacy
 
