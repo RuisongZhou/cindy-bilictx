@@ -133,7 +133,7 @@ class EngineRouter {
   }
   confirm(sessionId,target,{id,token}) {
     return this.guard(sessionId,target,async engine=>{
-      const result=await engine.call('confirm',{requestId:id,token});
+      const result=await engine.call('confirm',{requestId:id,token,scopes:this.scopes(sessionId,target)});
       if(result.state==='committed') {
         this.offers.set(sessionId,{binding:result.binding,requestId:id,epoch:this.epoch(sessionId,target)});
         if(this.offers.size>128)this.offers.delete(this.offers.keys().next().value);

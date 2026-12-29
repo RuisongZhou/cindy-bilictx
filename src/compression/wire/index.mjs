@@ -16,8 +16,13 @@ export function detect(request) {
   return chat ? 'openai' : 'anthropic';
 }
 
-// Moving a cache marker does not change the conversation.
-const withoutMarkers = (key, value) => key === 'cache_control' ? undefined : value;
+// Cache hints belong to the wire block. A field with the same name inside
+// a tool's input or output is application data and must affect the digest.
+function withoutMarker(value) {
+  if (!value || !Object.hasOwn(value, 'cache_control')) return value;
+  const { cache_control, ...rest } = value;
+  return rest;
+}
 const partFields = new Set(['content', 'parts', 'tool_calls', 'reasoning_content', 'reasoning', 'reasoning_details', 'function_call', 'refusal', 'audio', 'cache_control']);
 function shell(item) {
   const rest = {};
@@ -34,7 +39,7 @@ export function decode(request, { format = detect(request), sdk = false, prints 
   if (prints) for (const entry of decoded.units) {
     if (entry.item !== owner) { owner = entry.item; outline = entry.part === -1 ? '' : shell(decoded.items[owner]); }
     const raw = typeof entry.raw === 'string' ? [{ type: 'text', text: entry.raw }] : entry.raw;
-    entry.print = digest(JSON.stringify([entry.item, entry.part, outline, raw], withoutMarkers));
+    entry.print = digest(JSON.stringify([entry.item, entry.part, outline, withoutMarker(raw)]));
   }
   return { format, sdk, request, ...decoded };
 }

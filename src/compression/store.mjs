@@ -121,13 +121,33 @@ export function openStore({ DatabaseSync, file, lineage, check = false, onStep =
     if (details?.revision !== record.revision) {
       const blocks = readBlocks(record.binding);
       const known = sql('SELECT print, tokens FROM messages WHERE binding = ? ORDER BY seq').all(record.binding).map(entry => ({ ...entry }));
-      const covered = new Set(blocks.flatMap(block => fromRanges(block.covered)));
-      const { count } = sql('SELECT count(*) AS count FROM originals WHERE binding = ?').get(record.binding);
-      const active = blocks.filter(block => block.active).flatMap(block => fromRanges(block.covered));
-      if (known.length !== record.units || count !== covered.size || new Set(active).size !== active.length || blocks.some(block => !block.summary)) {
+      const damaged = () => {
         markDamaged(record.binding);
         throw fault('integrity');
+      };
+      if (known.length !== record.units || blocks.length + 1 !== record.nextBlock) damaged();
+      // Bound the intervals before expansion. Live blocks must partition the
+      // originals exactly, including after a tier merge. Check content before
+      // reusing a fold, not only when the user tries to restore it.
+      const covered = new Set();
+      for (const block of blocks) {
+        if (!block.summary || !Array.isArray(block.covered) || !block.covered.length) damaged();
+        let previous = 0, length = 0;
+        for (const range of block.covered) {
+          if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isSafeInteger) ||
+              range[0] <= previous || range[0] > range[1] || range[1] > known.length) damaged();
+          previous = range[1];
+          length += range[1] - range[0] + 1;
+        }
+        if (length !== block.messages) damaged();
+        if (block.active) for (const seq of fromRanges(block.covered)) {
+          if (covered.has(seq)) damaged();
+          covered.add(seq);
+        }
       }
+      const originals = sql('SELECT seq, text, raw, digest FROM originals WHERE binding = ?').all(record.binding);
+      if (originals.length !== covered.size || originals.some(entry => !covered.has(entry.seq) ||
+          digest(entry.text + (entry.raw ?? '')) !== entry.digest)) damaged();
       details = { revision: record.revision, blocks, known };
     }
     remember(record.binding, details);
@@ -154,8 +174,8 @@ export function openStore({ DatabaseSync, file, lineage, check = false, onStep =
     submission: (binding, key) => guard(() => sql('SELECT status, created FROM commits WHERE binding = ? AND key = ?').get(binding, key)),
     confirmation(key) {
       return guard(() => {
-        const session = sql('SELECT binding, revision FROM sessions WHERE confirmed = ?').get(key);
-        const commit = sql('SELECT binding, revision, status, created FROM commits WHERE confirmation = ?').get(key);
+        const session = sql("SELECT scope, binding, revision FROM sessions WHERE confirmed = ? AND state = 'live'").get(key);
+        const commit = sql("SELECT scope, binding, c.revision, c.status, c.created FROM commits c JOIN sessions USING(binding) WHERE confirmation = ? AND state = 'live'").get(key);
         return commit ?? (session && { ...session, status: undefined, created: 0 });
       });
     },

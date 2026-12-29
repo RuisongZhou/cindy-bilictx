@@ -363,6 +363,63 @@ test('measured usage settles once and only for its own request', () => {
   host.close();
 });
 
+test('H06b a tool input named cache_control is part of the history', () => {
+  const host = openEngine({ settings: { turnAligned: true } });
+  try {
+    const request = chat(loginChat);
+    request.messages[1].content[1].input.cache_control = { value: 1 };
+    const first = host.send(request, { format });
+    const edited = chat(more);
+    edited.messages[1].content[1].input.cache_control = { value: 2 };
+    const changed = host.send(edited, { format, pending: host.offer(first, [entry('m2', 'm8', loginSummary)]) });
+    assert.equal(outcomeOf(changed).rejected[0].reason, 'stale-view');
+    assert.equal(changed.blocks, 0);
+    assert.equal(count(changed.request, 'ERR_A_4711'), 1);
+  } finally { host.close(); }
+});
+
+test('C05c a different conversation cannot consume or replay a confirmation', () => {
+  const host = openEngine();
+  try {
+    const draft = host.prepare(chat(loginChat), { format });
+    const other = () => host.engine.confirm({ requestId: draft.usageRequestId, token: draft.confirm, scopes: ['other'] });
+    assert.throws(other, { code: 'stale' });
+    assert.equal(host.confirm(draft).state, 'committed');
+    assert.throws(other, { code: 'stale' });
+    assert.equal(host.confirm(draft).repeated, true);
+  } finally { host.close(); }
+});
+
+test('C06c a restarted engine detects corruption before rendering old folds', t => {
+  for (const change of ["UPDATE originals SET text = 'different' WHERE seq = 3",
+    "UPDATE blocks SET covered = '[[2,999999999]]'", 'UPDATE blocks SET active = 0']) {
+    const file = temporary(t), host = openEngine({ file });
+    const first = host.send(chat(loginChat), { format });
+    assert.equal(host.send(chat(more), { format, pending: host.offer(first, [entry('m2', 'm8', loginSummary)]) }).blocks, 1);
+    host.close();
+    const db = new DatabaseSync(file);
+    db.exec(change);
+    db.close();
+    const next = openEngine({ file });
+    try { assert.throws(() => next.prepare(chat(later), { format }), { code: 'integrity' }); }
+    finally { next.close(); }
+  }
+});
+
+test('F05b an extra reminder can erase the entire benefit of a fold', () => {
+  const steps = [user('Start'), say('k'.repeat(4000)), user('Next'), say('s'.repeat(6000)), user('Then'), ...tailSteps];
+  const block = { id: 1, tier: 1, covered: [[2, 2]], children: [], topic: '', summary: '' };
+  const summary = 'x'.repeat(3980 - carrierText(block).length);
+  const { host, second, outcome } = submit([entry('m2', 'm2', summary)], {
+    steps, next: [...steps, say('ok'), user('again')], settings: { minCompressRangeChars: 1000, postComPressTail: true },
+  });
+  try {
+    assert.equal(outcome.rejected[0].reason, 'no-benefit');
+    assert.equal(second.blocks, 0);
+    assert.equal(count(second.request, 'k'.repeat(4000)), 1);
+  } finally { host.close(); }
+});
+
 for (const protocol of formats) test('a fold survives restarts and growth, ' + protocol, t => {
   const file = temporary(t), offset = protocol === 'openai' ? 1 : 0, ref = seq => 'm0000' + (seq + offset);
   let host = openEngine({ file, settings: { turnAligned: true } });

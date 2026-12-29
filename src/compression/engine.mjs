@@ -57,7 +57,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     let tags = 0;
     for (const [index, text] of texts) tags += Math.ceil((text.length - units[index].text.length) / 4);
     const tokens = frameTokens(decoded) + (note ? countTokens(note) : 0) + sizeOf(units, hidden) + tags + list.reduce((sum, { text }) => sum + countTokens(text), 0);
-    return { ...view, hidden, tokens };
+    return { ...view, hidden, tokens: tokens + (view.tailed ? countTokens(tail) : 0) };
   }
 
   // Writing a summary and caching the rest again is paid for once per fold.
@@ -125,26 +125,40 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       blocks = session.blocks;
       plain = compose(decoded, history, blocks, policy, { guide });
     }
-    const created = outcome?.created ?? [];
-    let cadence = session?.cadence ?? freshCadence();
-    if (created.length) cadence = afterFold(cadence, { tokens: created.reduce((sum, block) => sum + (block.tier === 1 ? block.originalTokens : 0), 0),
-      distilled: created.some(block => block.tier > 1) });
+    // Compare the same input (including historical tool arguments) with and
+    // without the proposed change. Include the actual reminder and any tags.
+    const before = outcome?.created.length ? compose(decoded, history, session.blocks, policy, { guide, verified: true }) : undefined;
+    function planView(blocks, plain, outcome) {
+      const created = outcome?.created ?? [];
+      let cadence = session?.route === route ? session.cadence : freshCadence();
+      if (created.length) cadence = afterFold(cadence, { tokens: created.reduce((sum, block) => sum + (block.tier === 1 ? block.originalTokens : 0), 0),
+        distilled: created.some(block => block.tier > 1) });
 
-    const view = createView(history, blocks, policy);
-    const ranges = { 1: messageRanges(view, policy.minChars), 2: policy.tiers ? blockRanges(view, 1) : [], 3: policy.tiers ? blockRanges(view, 2) : [] };
-    const standingTokens = tier => view.active.reduce((sum, block) => block.tier === tier ? sum + block.summaryTokens : sum, 0);
-    const size = measure(session, route, plain.tokens);
-    const decision = decide(policy, cadence, { ...size, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
-      counts: { 2: view.active.filter(block => block.tier === 1).length, 3: view.active.filter(block => block.tier === 2).length } } });
-    const asking = decision.tier !== null && policy.injectNudge;
-    const tail = notice([outcome && outcomeText(outcome), outcome && policy.remainder && !asking && created.length ? remainderText(ranges[1], history.units) : '',
-      asking ? reminder({ decision, ranges: ranges[decision.tier], units: history.units, policy }) : '']);
-    const sent = tail ? compose(decoded, history, blocks, policy, { guide, tail, verified: true }) : plain;
-    const nudged = asking && sent.tailed;
-    cadence = advance(cadence, { tokens: size.tokens, decision, shown: nudged });
-
+      const view = createView(history, blocks, policy);
+      const ranges = { 1: messageRanges(view, policy.minChars), 2: policy.tiers ? blockRanges(view, 1) : [], 3: policy.tiers ? blockRanges(view, 2) : [] };
+      const standingTokens = tier => view.active.reduce((sum, block) => block.tier === tier ? sum + block.summaryTokens : sum, 0);
+      const size = measure(session, route, plain.tokens);
+      const decision = decide(policy, cadence, { ...size, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
+        counts: { 2: view.active.filter(block => block.tier === 1).length, 3: view.active.filter(block => block.tier === 2).length } } });
+      const asking = decision.tier !== null && policy.injectNudge;
+      const tail = notice([outcome && outcomeText(outcome), outcome && policy.remainder && !asking && created.length ? remainderText(ranges[1], history.units) : '',
+        asking ? reminder({ decision, ranges: ranges[decision.tier], units: history.units, policy }) : '']);
+      const sent = tail ? compose(decoded, history, blocks, policy, { guide, tail, verified: true }) : plain;
+      const nudged = asking && sent.tailed;
+      cadence = advance(cadence, { tokens: size.tokens, decision, shown: nudged });
+      return { created, ranges, size, decision, asking, sent, nudged, cadence };
+    }
+    let plan = planView(blocks, plain, outcome);
+    if (before && plan.sent.tokens >= before.tokens) {
+      // Reject the entire submission and base the next offer on the old view.
+      outcome = { status: 'refused', created: [], rejected: [{ reason: 'no-benefit' }] };
+      blocks = session.blocks;
+      plain = compose(decoded, history, blocks, policy, { guide });
+      plan = planView(blocks, plain, outcome);
+    }
+    const { created, ranges, size, decision, asking, sent, nudged, cadence } = plan;
     const active = activeBlocks(blocks);
-    const context = { engine: engineKind, windowTokens: size.tokens, windowLimit: policy.windowKnown ? policy.window : undefined,
+    const context = { engine: engineKind, windowTokens: size.tokens + sent.tokens - plain.tokens, windowLimit: policy.windowKnown ? policy.window : undefined,
       compressedTokens: active.reduce((sum, block) => sum + block.originalTokens, 0), foldCount: blocks.length, measured: size.source === 'usage',
       recentFolds: blocks.slice(-3).reverse().map(block => ({ at: block.at, originalTokens: block.originalTokens, summaryTokens: block.summaryTokens })) };
     const token = randomUUID(), at = now(), known = history.units.map(({ print, tokens }) => ({ print, tokens }));
@@ -158,7 +172,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       consumed: created.flatMap(block => block.children), messages: history.units.slice(session?.units ?? 0),
       originals: history.units.filter(entry => covered.has(entry.seq)).map(entry => ({ seq: entry.seq, text: entry.text,
         raw: entry.kind === 'reasoning' ? JSON.stringify(entry.raw) : undefined })),
-      submission: outcome?.key && created.length ? { key: outcome.key, status: outcome.status, saved: outcome.saved } : undefined,
+      submission: outcome?.key && created.length ? { key: outcome.key, status: outcome.status, saved: before.tokens - sent.tokens } : undefined,
       session: {
         binding, scope, generation, revision: (session?.revision ?? 0) + 1, units: history.units.length, digest: digests.at(-1),
         nextBlock: (session?.nextBlock ?? 1) + created.length, confirmed: digest(requestId + token), format: decoded.format, policy: policy.version, route, cadence,
@@ -176,18 +190,18 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       view: { epoch, revision: (session?.revision ?? 0) + 1, units: history.units.length, accepts: !policy.requireNudge || nudged }, confirm: token, usageRequestId: requestId };
   }
 
-  // Cindy has accepted the request built from this draft. Repeating the call
-  // returns the first result, also after a restart.
-  function confirm({ requestId, token }) {
+  // This confirms our local rewrite, not delivery to the model provider.
+  function confirm({ requestId, token, scopes }) {
     const key = digest(requestId + token), draft = drafts.get(requestId);
     if (draft) {
-      if (draft.session.confirmed !== key) throw fault('stale');
+      if (draft.session.confirmed !== key || (scopes && !scopes.includes(draft.scope))) throw fault('stale');
       drafts.delete(requestId);
       if (draft.expires <= now()) return { state: 'expired' };
       store.publish(draft);
       return { state: 'committed', binding: draft.binding, revision: draft.session.revision, status: draft.status, blocksCreated: draft.created.length };
     }
     const saved = store.confirmation(key);
+    if (saved && scopes && !scopes.includes(saved.scope)) throw fault('stale');
     return saved ? { state: 'committed', repeated: true, binding: saved.binding, revision: saved.revision, status: saved.status, blocksCreated: saved.created } : { state: 'unknown' };
   }
 

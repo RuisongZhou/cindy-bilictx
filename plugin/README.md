@@ -27,7 +27,9 @@ From 0.4.0, a single session can use the local engine that comes with the plugin
 | What is folded | Upstream rules | A tool call folds together with its result and reasoning. Recent messages, your latest request, system and project instructions, and images always stay |
 | Several levels | Yes | Yes. Summaries are merged step by step, and the original text can still be found |
 | Close to the window limit | Can cut old messages if configured | Reminds the model more firmly and never cuts content |
-| Extra setting | | `turnAligned` keeps the user message that opens each turn, and no summary spans two turns |
+| Extra setting | | `turnAligned` keeps turn-opening user messages of up to 8,000 estimated tokens and prevents summaries from spanning those messages |
+
+While the local view is valid, `status.localRewrite` reports the character counts before and after the plugin rewrite and the number of active blocks for this chat. These figures do not establish provider delivery or billing. When subagents share the chat ID, a different history can invalidate a pending summary.
 
 The two engines do not share compressed content. After a switch, the new engine starts again from the full chat, so the first message can send more. When you return to Bili, its earlier folds apply again if that part of the chat has not changed.
 

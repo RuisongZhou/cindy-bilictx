@@ -8,7 +8,7 @@ const strings = {
     refresh: '刷新',
     activityTitle: '运行详情',
     runtimeScope: '以上为累计数据，更新或重启后保留。',
-    stages: (i,r,n,s,a) => `有内容可压缩 ${r} 次 · 提醒模型 ${n} 次 · 收到摘要 ${s} 份 · 压缩生效 ${a} 次${i !== '0' ? ` · 不完整请求 ${i} 次` : ''}`,
+    stages: (i,r,n,s,a) => `有内容可压缩 ${r} 次 · 提醒模型 ${n} 次 · 收到摘要 ${s} 份 · 已提交折叠 ${a} 次${i !== '0' ? ` · 不完整请求 ${i} 次` : ''}`,
     last: '最近一次',
     ledgerFoldCount: n => `自动压缩 ${n} 次`,
     reasons: {
@@ -237,7 +237,7 @@ const strings = {
     sessionTokensSaved: 'Compressed source tokens',
     contextUpper: 'Context upper bound',
     runtimeScope: 'These totals are kept across updates and restarts.',
-    stages: (i,r,n,s,a) => `Had content to compress ${r} · Model reminded ${n} · Summaries received ${s} · Compressions applied ${a}${i !== '0' ? ` · Partial requests ${i}` : ''}`,
+    stages: (i,r,n,s,a) => `Had content to compress ${r} · Model reminded ${n} · Summaries received ${s} · Folds committed ${a}${i !== '0' ? ` · Partial requests ${i}` : ''}`,
     last: 'Latest result',
     ledgerFoldCount: n => `Compressions ${n}`,
     reasons: {

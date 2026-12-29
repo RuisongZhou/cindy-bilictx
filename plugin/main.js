@@ -1012,9 +1012,15 @@ function handleTurn(msg) {
 }
 
 // Called when the engine on this computer changes. It never handles remote chats.
-function clearContext() {
-  for (const id of [...contextBySession.keys()]) if (!isRemoteChat(id)) contextBySession.delete(id);
+function clearContext(biliOnly = false) {
+  for (const id of [...contextBySession.keys()]) if (!isRemoteChat(id) && (!biliOnly || !usesLocal(id))) contextBySession.delete(id);
   statusConsumers?.forEach(publishContext);
+}
+
+function invalidateBili() {
+  for (const [id, view] of views) if (!view.local) views.delete(id);
+  clearContext(true);
+  runtimeGeneration = undefined;
 }
 
 // Bili's own window stays with the computer that runs the companion. Readings
@@ -1634,8 +1640,13 @@ function noteEngine(sessionId, { engine = 'bili', fallback }) {
   if (previous?.engine === 'local' && engine === 'bili' && fallback) recordEvent({ state: 'engine-fallback', sessionId });
 }
 
-// Repeating a confirmation returns its first result, so a lost answer can be
-// asked for once more. Without an answer the fold counts as unknown.
+// A target can disappear or change while a verdict is in flight.
+async function sameTarget({ sessionId, target }) {
+  const current = await cindy.targets.resolve({ session: sessionId }).catch(() => undefined);
+  return current?.kind === target.kind && current.id === target.id;
+}
+
+// Retry once by idempotency key if the first confirmation was lost.
 async function confirmFold(session, id, token) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -1710,6 +1721,9 @@ async function handle(msg, payload){
       const target = sessionId
         ? await cindy.targets.resolve({session:sessionId}).catch(() => undefined) : undefined;
       const status = runtimeStatus();
+      const view = views.get(sessionId);
+      if (view?.local && target?.kind === view.target.kind && target.id === view.target.id && Date.now() - view.created < 60000)
+        status.localRewrite = view.rewrite;
       if (target?.kind === 'bot' && target.id) {
         const { gateway, ...reading } = await companionStatus(sessionId);
         Object.assign(status, reading, gateway && { currentGateway: gateway });
@@ -1754,8 +1768,10 @@ async function handle(msg, payload){
     }
     const sessionId = msg.args?.session_context?.session_id;
     const view = views.get(sessionId);
+    const authorized = !view?.local || await sameTarget({ sessionId, target: view.target });
+    if (!authorized) views.delete(sessionId);
     const age = view && Date.now() - view.created;
-    const fresh = view && (view.local ? age < 60000 : age <= 60000) &&
+    const fresh = authorized && view && views.get(sessionId) === view && age >= 0 && (view.local ? age < 60000 : age <= 60000) &&
       (view.target.kind !== 'bot' || compressionDetails(sessionId).state === 'available');
     if (msg.tool === 'search_context' || msg.tool === 'decompress') {
       const args = retrievalArguments(msg.tool, msg.args);
@@ -1827,7 +1843,7 @@ async function handle(msg, payload){
     // A chat on the local engine does not start Bili, so there is no version.
     if(!local) {
       const generation=runtime.component?.componentId+':'+runtime.component?.generation+':'+runtime.component?.runtimeId;
-      if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
+      if(runtimeGeneration!==generation){invalidateBili();runtimeGeneration=generation;}
       stats.engineVersion=runtime.component?.version;
       stats.lastRollback=runtime.component?.lastRollback??null;
     }
@@ -1878,7 +1894,7 @@ async function handle(msg, payload){
     stats.nudgeOutcome = result.nudgeOutcome;
     stats.growthThreshold = result.growthThreshold;
     stats.received++;stats.format=result.receipt.format;stats.messageCount=result.receipt.messageCount;
-    stats.state=result.state;stats.blocks=result.blocks??0;
+    stats.state=result.confirm?'prepared':result.state;stats.blocks=result.confirm?0:result.blocks??0;
     stats.ranges=(result.ranges??[]).map(({startRef,endRef,count})=>({startRef,endRef,count}));
     if (result.request) {
       if(Date.now()+20>=msg.deadline)throw Error('Deadline');
@@ -1888,26 +1904,37 @@ async function handle(msg, payload){
       stats.transforms++;
     }
     const verdict = result.request
-      ? cindy.send({type:'event-verdict',hookId:msg.hookId,action:'transform',request:result.request})
+      ? cindy.send({type:'event-verdict',hookId:msg.hookId,action:'transform',request:result.request,
+          ...(result.view && format === 'responses' && route?.agentKind === 'codex' && {readbackTool:'decompress'})})
       : allow(msg.hookId);
     submitted = true;
     const settled = Promise.resolve(verdict).then(
       async () => {
-        recordRequest(sessionId, target, request, result, result.state);
         const sent = Date.now();
-        // Cindy took this request. Only now may its fold become permanent,
-        // and only then can the model build on it.
-        const confirmed = !result.confirm || await confirmFold(session, id, result.confirm);
-        if (latestPayloads.get(sessionId) !== payload) return;
+        // Delivery to the hook does not prove adoption or provider usage.
+        // Never publish a draft if the send returned after the hook deadline.
+        const valid = !result.confirm || (sent < msg.deadline && await sameTarget(session));
+        if (!valid) void rpc('bridge/cancel', { id }).catch(() => {});
+        const confirmed = !result.confirm || (valid && await confirmFold(session, id, result.confirm));
         if (!confirmed) {
+          stats.state = 'unconfirmed';
+          stats.lastApplied = false;
           noteStage('unconfirmed');
+          recordRequest(sessionId, target, request, undefined, 'unconfirmed');
+          if (latestPayloads.get(sessionId) !== payload) return;
           return target.kind === 'bot' ? rememberBypass(sessionId, payload, route, 'unconfirmed') : rememberContext(sessionId);
         }
+        stats.state = result.state;
+        stats.blocks = result.blocks ?? 0;
+        recordRequest(sessionId, target, request, result, result.state);
+        if (latestPayloads.get(sessionId) !== payload) return;
         if (compaction) return target.kind === 'bot' ? rememberBypass(sessionId, payload, route, reason) : rememberContext(sessionId);
         if (result.request && result.nativeSessionId) {
           for (const [key,view] of views) if (Date.now()-view.created >= 60000) views.delete(key);
           views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:sent,route,
-            binding:result.nativeSessionId,count:history.length,local:result.view});
+            binding:result.nativeSessionId,count:history.length,local:result.view,
+            rewrite: result.view && { format, blocks: result.blocks, inputChars: serialized.length,
+              outputChars: JSON.stringify(result.request).length, source: 'plugin-verdict' }});
         }
         if (result.request && result.usageRequestId && cindy.host?.call) {
           const candidate = {sessionId,target,model:request.model,requestId:result.usageRequestId,at:started,
@@ -2113,15 +2140,11 @@ async function maintain(data){
         // Nobody asked for an automatic switch. The old engine keeps working
         // and the button stays available, so log the failure only.
         if(failed&&!data.automatic)throw Error(result.error);
-        views.clear();
-        clearContext();
-        runtimeGeneration=undefined;
+        invalidateBili();
         maintenance.phase=failed?'idle':'updated';
       }
       if(data.type==='rollback-component'){
-        views.clear();
-        clearContext();
-        runtimeGeneration=undefined;
+        invalidateBili();
         await maintenanceRpc('component/rollback',{id:data.id});
       }
       if(data.type==='remove-component'){

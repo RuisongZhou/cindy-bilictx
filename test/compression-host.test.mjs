@@ -443,3 +443,56 @@ test('switching one chat leaves the offers of another in place', async t => {
   assert.equal((await two.select('local')).ok, true);
   assert.equal((await one.send(grow(loginChat))).reply.blocks, 1);
 });
+
+test('C08b first Bili request after restart does not invalidate a different local view', async t => {
+  const state = fixture(t); await state.start();
+  const one = state.chat('anthropic', 'local-one'), two = state.chat('anthropic', 'bili-two');
+  await local(one);
+  await state.start();
+  await one.send(loginChat);
+  assert.equal((await one.submit([loginEntry()])).status, 'pending');
+  await two.send(loginChat);
+  const folded = await one.send(grow(loginChat));
+  assert.equal(folded.reply.blocks, 1);
+  const { localRewrite } = await one.status();
+  assert.equal(localRewrite.source, 'plugin-verdict');
+  assert.equal(localRewrite.outputChars, JSON.stringify(folded.sent).length);
+  assert(localRewrite.outputChars < localRewrite.inputChars);
+  assert.equal((await two.status()).localRewrite, undefined);
+});
+
+test('C03b a late send cannot publish a local draft or count a successful fold', async t => {
+  let late = false;
+  const state = fixture(t, { onSend: message => { if (late && message.action === 'transform') state.clock += 11000; } });
+  await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat); await chat.submit([loginEntry()]);
+  late = true;
+  assert.equal((await chat.send(grow(loginChat))).action, 'transform');
+  late = false;
+  const status = await chat.status();
+  assert.deepEqual([status.state, status.blocks, status.stages.applied, status.localRewrite], ['unconfirmed', 0, 0, undefined]);
+  assert.equal((await chat.send(grow(loginChat, 2))).reply.blocks, 0);
+});
+
+test('C07b losing the session target invalidates pending writes and readback', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  const resolve = state.target;
+  state.target = () => undefined;
+  assert.equal((await chat.submit([loginEntry()])).status, 'unavailable');
+  state.target = resolve;
+  assert.equal((await chat.call('search_context', { query: 'ERR_A_4711' })).status, 'unavailable');
+});
+
+test('W03b Codex transforms advertise the registered local readback tool', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat('responses'); await local(chat);
+  const event = payloadEvent(chat.id, toRequest('responses', loginChat));
+  event.data.route.agentKind = 'codex';
+  const [verdict] = await state.host.emit(event);
+  assert.equal(verdict.action, 'transform');
+  assert.equal(verdict.readbackTool, 'decompress');
+  assert.equal((await chat.call('search_context', { query: 'before' })).status, 'ok');
+});
