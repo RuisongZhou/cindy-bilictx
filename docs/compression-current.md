@@ -58,7 +58,7 @@
 | 处理请求 | [local-runner.mjs](../src/native/local-runner.mjs)、[engine.mjs](../src/compression/engine.mjs) 的 `prepare` | 在独立 Worker 线程中运行。返回值只含新增和改动的项，其余用原请求的下标区间表示，由 `main.js` 的 `applyPatch` 还原。单行超过 1 MB 时原样放行。 |
 | 确认 | [main.js](../plugin/main.js) 的 `confirmFold`、`bridge/confirm` | 裁决送出后才提交快照，提交成功后才发布视图和计入折叠次数。回执丢失时重问一次，由数据库返回第一次的结果。仍无结果则撤销视图，记为 `unconfirmed`。 |
 | 提交摘要 | [submission.mjs](../src/compression/submission.mjs)、[fold.mjs](../src/compression/fold.mjs) | 一个视图只接受一批。有效期是 `[0,60000)` 毫秒，Bili 路径在工具入口仍接受恰好 60,000 毫秒。 |
-| Codex 增量 | [main.js](../plugin/main.js) 的 `deferCodexBatch` | 工具授权仍按 60 秒检查。已接收的摘要遇到同路由增量可以在内存等候完整回放，最长从原视图起算 15 分钟。 |
+| Codex 增量 | [main.js](../plugin/main.js) 的 `observeCodexDelta` | 工具授权仍按 60 秒检查。已接收的摘要遇到同路由增量可以在内存等候完整回放，最长从原视图起算 15 分钟。 |
 | Codex 服务器压缩 | [codex.mjs](../src/compression/codex.mjs)、[retrieve.mjs](../src/compression/retrieve.mjs) | 按保留的用户消息核对来源，只读检索至多 3 代旧块。旧块不参与新历史的改写和计费统计。 |
 | 存储 | [store.mjs](../src/compression/store.mjs) | 每个账号一份 `local/v1/state.sqlite`，用 Node 内置的 `node:sqlite`。只存被折叠部分的原文。同一范围第 5 个及更早的历史代次，连续 7 天未使用时清理。 |
 | 出错 | [engine-router.cjs](../src/native/engine-router.cjs) 的 `guard` | 当次原样放行。存储、完整性、启动错误立即恢复 Bili，单次处理错误连续 3 次后恢复。损坏的目录改名为 `damaged-*`，再次选择时重新建库。 |

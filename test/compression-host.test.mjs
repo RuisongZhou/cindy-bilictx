@@ -21,7 +21,13 @@ function fixture(t, { config = tuning, target = id => ({ kind: 'task', id }), wr
   const setConfig = value => { fs.mkdirSync(path.join(directory, 'config/billion-candy'), { recursive: true }); fs.writeFileSync(path.join(directory, 'config/billion-candy/compress.jsonc'), JSON.stringify(value)); };
   setConfig(config);
   const kv = { _nativeOwnerKey: randomUUID() }, state = { directory, setConfig, target, clock: 0, account: path.join(directory, 'data', kv._nativeOwnerKey) };
-  t.after(async () => { await state.worker?.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
+  // Migration runs two copies. Both can still flush logs and state while the
+  // fixture is being torn down, so stop every writer before removing its home.
+  state.extraWorkers = [];
+  t.after(async () => {
+    await Promise.all([state.worker, ...state.extraWorkers].map(worker => worker?.stop()));
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
   state.start = async () => {
     await state.worker?.stop();
     state.worker = startWorker(env, { timeoutMs: 15000 });
@@ -391,14 +397,12 @@ test('a companion sees local readings, settled usage and its choice in status', 
 
 test('an account keeps its local folds when it moves to the marketplace copy', async t => {
   const state = fixture(t), hostRoot = path.join(state.directory, 'desktop/owners', 'a'.repeat(20), 'cindy-brain/_ns');
-  const workers = [];
-  t.after(() => Promise.all(workers.map(worker => worker.stop())));
   const env = { PATH: process.env.PATH, HOME: state.directory, XDG_CONFIG_HOME: path.join(state.directory, 'config'), BILLION_CANDY_TEST_ROOT: path.join(state.directory, 'data') };
   const install = (channel, kv) => {
     const node = path.join(hostRoot, channel, 'billion-candy/node');
     fs.cpSync(path.join(root, 'plugin/node'), node, { recursive: true });
     const worker = startWorker(env, { entry: path.join(node, 'worker.cjs'), timeoutMs: 15000 });
-    workers.push(worker);
+    state.extraWorkers.push(worker);
     state.host = createHost({ worker, kv, instanceId: channel === 'local' ? '_ns__local__billion-candy' : '_root__billion-candy', resolveSession: id => ({ kind: 'task', id }) });
     return { host: state.host, worker };
   };
@@ -825,6 +829,63 @@ test('C21 extra user turns retained from a delta do not prove the hidden tool hi
   assert.equal(page.retainedUserTextOnly, true);
   assert.match(page.text, /RC_ROW_71/);
   assert.doesNotMatch(page.text, /ERR_A_4711|ERR_B_9235/);
+});
+
+test('C22 a foreign Codex delta revokes tool access, including a read already in flight', async t => {
+  const reading = Promise.withResolvers(), release = Promise.withResolvers();
+  const { chat, before } = await foldedCodex(t, { wrap: worker => ({ ...worker, async request(method, params) {
+    const response = await worker.request(method, params);
+    if (method === 'bridge/retrieve') { reading.resolve(); await release.promise; }
+    return response;
+  } }) });
+  const pending = chat.call('decompress', { blockId: 'b1' });
+  await reading.promise;
+  try {
+    assert.equal((await chat.send({ ...delta, prompt_cache_key: 'other' }, codexRoute)).action, 'allow');
+  } finally { release.resolve(); }
+  assert.equal((await pending).status, 'unavailable');
+  assert.equal((await chat.status()).localRewrite, undefined);
+  assert.equal((await chat.call('search_context', { query: 'ERR_A_4711' })).status, 'unavailable');
+  assert.equal((await chat.submit([loginEntry('responses')])).status, 'unavailable');
+  await chat.send({ ...delta, prompt_cache_key: before.prompt_cache_key }, codexRoute);
+  assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'unavailable');
+  await chat.send(before, codexRoute);
+  assert.match((await chat.call('decompress', { blockId: 'b1' })).text, /RC_ROW_71/);
+});
+
+test('C22 a foreign delta cannot extend the waiting time of a Codex submission', async t => {
+  const start = Date.now(), state = fixture(t, { now: () => start + state.clock });
+  await state.start();
+  const chat = state.chat('responses');
+  await local(chat);
+  const body = toRequest('responses', loginChat, { prompt_cache_key: 'main' });
+  await chat.send(body, codexRoute);
+  assert.equal((await chat.submit([loginEntry('responses')])).status, 'pending');
+  await chat.send({ ...delta, prompt_cache_key: 'sibling' }, codexRoute);
+  state.clock = 61000;
+  const reply = await chat.send(appendCodex(body, [user('continue')]), codexRoute);
+  assert.equal(reply.reply.blocks, 0);
+  assert.equal(saved(state).commits.length, 0);
+});
+
+test('C23 non-user Responses roles never become retained user text after a checkpoint', async t => {
+  const state = fixture(t, { config: {} });
+  await state.start();
+  const chat = state.chat('responses');
+  await local(chat);
+  const body = toRequest('responses', loginChat.with(0, user('RETAINED ' + filler('ledger', 6000))));
+  body.input.splice(1, 0, { type: 'message', role: 'tool', content: 'TOOL_ONLY_739' });
+  await chat.send(body, codexRoute);
+  await chat.submit([entry('m00001', 'm00009', loginSummary)]);
+  const before = appendCodex(body, [user('continue')]);
+  const folded = await chat.send(before, codexRoute);
+  assert.equal(folded.reply.blocks, 1);
+  assert.equal(count(folded.sent, 'TOOL_ONLY_739'), 1);
+  await chat.send(compactCodex(before), codexRoute);
+  const page = await chat.call('decompress', { blockId: 'b1' });
+  assert.equal(page.retainedUserTextOnly, true);
+  assert.match(page.text, /RETAINED/);
+  assert.doesNotMatch(page.text, /TOOL_ONLY_739/);
 });
 
 // C11 to C17: the model answers a notice, and its summary is lost before a

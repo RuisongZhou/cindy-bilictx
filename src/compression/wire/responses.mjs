@@ -4,7 +4,10 @@ const textTypes = new Set(['input_text', 'output_text', 'text']);
 const calls = new Map([['function_call', 'arguments'], ['custom_tool_call', 'input'], ['local_shell_call', 'action'],
   ['shell_call', 'action'], ['apply_patch_call', 'operation']]);
 const isResult = type => typeof type === 'string' && type.endsWith('_output') && calls.has(type.slice(0, -7));
-const isMessage = item => typeof item?.role === 'string' && (item.type === undefined || item.type === 'message');
+// Only actual user messages participate in the retained-user proof after a
+// checkpoint. Leave unknown message roles untouched like other opaque items.
+const roles = new Set(['system', 'developer', 'assistant', 'user']);
+const isMessage = item => roles.has(item?.role) && (item.type === undefined || item.type === 'message');
 // Codex sends its own compaction as an ordinary turn that ends with this prompt.
 const compactPrompt = 'You are performing a CONTEXT CHECKPOINT COMPACTION.';
 

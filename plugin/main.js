@@ -1703,9 +1703,17 @@ const hasWaiting = (view, now) => (view.pending?.deferred && batchAlive(view.pen
 
 // WebSocket deltas cannot be folded. Only a batch already accepted by a
 // still-valid view may wait longer. Neither the view nor the clock is renewed.
-function deferCodexBatch(view, request, route, now) {
-  if (!view?.local || !view.pending || view.format !== 'responses' || view.route?.agentKind !== 'codex' ||
-      route?.agentKind !== 'codex' || typeof request.previous_response_id !== 'string' || !request.previous_response_id.trim() ||
+function observeCodexDelta(sessionId, request, route, now) {
+  const view = views.get(sessionId);
+  if (!view?.local || view.detached || view.format !== 'responses' || view.route?.agentKind !== 'codex') return;
+  // A delta may omit the key, but an explicit mismatch disproves continuity.
+  // Replace the object to revoke in-flight reads too. Already accepted work
+  // keeps only its existing deadline and still needs a matching full replay.
+  if (request.prompt_cache_key !== undefined && request.prompt_cache_key !== view.cacheKey) {
+    views.set(sessionId, { ...view, detached: true });
+    return;
+  }
+  if (!view.pending || route?.agentKind !== 'codex' || typeof request.previous_response_id !== 'string' || !request.previous_response_id.trim() ||
       request.conversation || now < view.created || now - view.created >= viewLife) return;
   const key = JSON.stringify([route.model ?? request.model, route.providerId, route.agentKind, route.agentDeviceId]);
   if (key === view.routeKey) view.pending.deferred = true;
@@ -1760,7 +1768,7 @@ async function handle(msg, payload){
         ? await cindy.targets.resolve({session:sessionId}).catch(() => undefined) : undefined;
       const status = runtimeStatus();
       const view = views.get(sessionId);
-      if (view?.local && target?.kind === view.target.kind && target.id === view.target.id && Date.now() - view.created < 60000)
+      if (view?.local && !view.detached && target?.kind === view.target.kind && target.id === view.target.id && Date.now() - view.created < viewLife)
         status.localRewrite = view.rewrite;
       if (target?.kind === 'bot' && target.id) {
         const { gateway, ...reading } = await companionStatus(sessionId);
@@ -1809,7 +1817,7 @@ async function handle(msg, payload){
     const authorized = !view?.local || await sameTarget({ sessionId, target: view.target });
     if (!authorized) views.delete(sessionId);
     const age = view && Date.now() - view.created;
-    const fresh = authorized && view && views.get(sessionId) === view && age >= 0 && (view.local ? age < 60000 : age <= 60000) &&
+    const fresh = authorized && view && !view.detached && views.get(sessionId) === view && age >= 0 && (view.local ? age < viewLife : age <= viewLife) &&
       (view.target.kind !== 'bot' || compressionDetails(sessionId).state === 'available');
     if (msg.tool === 'search_context' || msg.tool === 'decompress') {
       const args = retrievalArguments(msg.tool, msg.args);
@@ -1819,7 +1827,9 @@ async function handle(msg, payload){
       if (!fresh) return answer(msg, unavailable);
       const { target, format, binding } = view;
       try {
-        return answer(msg, await rpc('bridge/retrieve', { sessionId, target, format, binding, tool: msg.tool, args }));
+        const reply = await rpc('bridge/retrieve', { sessionId, target, format, binding, tool: msg.tool, args });
+        if (view.local && (views.get(sessionId) !== view || Date.now() - view.created >= viewLife)) return answer(msg, unavailable);
+        return answer(msg, reply);
       } catch { return answer(msg, unavailable); }
     }
     if (msg.tool !== 'compress' || !fresh ||
@@ -1995,8 +2005,9 @@ async function handle(msg, payload){
           views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:sent,route,
             binding:result.nativeSessionId,count:history.length,local:result.view,
             ...(result.view && { routeKey,
+              cacheKey: route?.agentKind === 'codex' ? request.prompt_cache_key : undefined,
               overlapUntil: continuous && prior.local?.epoch === result.view.epoch
-                ? (prior.binding === result.nativeSessionId ? prior.overlapUntil : prior.created + 60000) : undefined,
+                ? (!prior.detached && prior.binding === result.nativeSessionId ? prior.overlapUntil : prior.created + viewLife) : undefined,
               waiting: submissions.filter(batch =>
                 batch.view.epoch === result.view.epoch && batch.binding !== result.nativeSessionId) }),
             rewrite: result.view && { format, blocks: result.blocks, inputChars: serialized.length,
@@ -2085,7 +2096,7 @@ cindy.onHostMessage(msg=>{
       return allow(msg.hookId);
     };
     if (request?.previous_response_id || request?.conversation) {
-      deferCodexBatch(views.get(sessionId), request, route, payload.at);
+      observeCodexDelta(sessionId, request, route, payload.at);
       return bypass('incremental');
     }
     if (!Number.isFinite(msg.deadline) || Date.now()+40 >= msg.deadline) {
