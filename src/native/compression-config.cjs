@@ -24,7 +24,7 @@ const validators = new Map([
   ...[
     'requireUsageSampleForPressure', 'requireNudge', 'requireRecommendation',
     'postComPressTail', 'tiers', 'visibilityMarkers', 'messageTimestamps',
-    'streamSummary', 'injectTool', 'injectNudge',
+    'streamSummary', 'injectTool', 'injectNudge', 'turnAligned',
   ].map(key => [key, boolean]),
 ]);
 
@@ -77,4 +77,15 @@ function readCompressionSettings(configDirectory) {
   }
 }
 
-module.exports = { readCompressionSettings };
+// Bili's own reader rejects a file with a key it does not know.
+function nativeSettings({ turnAligned, ...settings }) {
+  return settings;
+}
+
+// An explicit wish the local engine cannot meet keeps the chat on Bili. The
+// other display and streaming switches have no effect on requests in Cindy.
+function localBlocker(settings) {
+  if (settings.messageTimestamps === true) return 'messageTimestamps';
+}
+
+module.exports = { readCompressionSettings, nativeSettings, localBlocker };

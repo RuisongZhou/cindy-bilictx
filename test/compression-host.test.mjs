@@ -1,0 +1,445 @@
+// The local engine through the plugin's real entry points and worker. Only
+// Cindy itself is simulated.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createHost, payloadEvent, root, startWorker } from './harness.mjs';
+import { constraint, entry, filler, formats, itemsOf, loginChat, loginSummary, result, call as toolCall, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
+
+const tuning = { turnAligned: true };
+const biliTuning = { nudgeGrowthTokens: 1000, preserveRecentMessages: 2, preserveRecentTokens: 200, minCompressRangeChars: 1000, messageTimestamps: false };
+const count = (value, text) => JSON.stringify(value).split(text).length - 1;
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function fixture(t, { config = tuning, target = id => ({ kind: 'task', id }), wrap = worker => worker, ...options } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'candy-local-host-'));
+  const env = { PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: path.join(directory, 'config'), BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') };
+  const setConfig = value => { fs.mkdirSync(path.join(directory, 'config/billion-candy'), { recursive: true }); fs.writeFileSync(path.join(directory, 'config/billion-candy/compress.jsonc'), JSON.stringify(value)); };
+  setConfig(config);
+  const kv = { _nativeOwnerKey: randomUUID() }, state = { directory, setConfig, target, clock: 0, account: path.join(directory, 'data', kv._nativeOwnerKey) };
+  t.after(async () => { await state.worker?.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
+  state.start = async () => {
+    await state.worker?.stop();
+    state.worker = startWorker(env, { timeoutMs: 15000 });
+    const worker = { onNotification: listener => state.worker.onNotification(listener), request: (method, params) => state.worker.request(method, params) };
+    state.host = createHost({ worker: wrap(worker, state), kv, now: () => Date.now() + state.clock, resolveSession: id => state.target(id), ...options });
+    return state;
+  };
+  const chat = (format = 'anthropic', id = 'chat-' + format) => {
+    const settings = message => state.host.fromSettings({ reqId: randomUUID(), ...message });
+    return {
+      id, format,
+      async send(steps, { route, deadlineMs = 10000 } = {}) {
+        const request = Array.isArray(steps) ? toRequest(format, steps) : steps, event = payloadEvent(id, request, { deadlineMs: deadlineMs + state.clock });
+        if (route) event.data.route = { ...event.data.route, ...route };
+        const verdicts = await state.host.emit(event);
+        assert.equal(verdicts.filter(item => item.type === 'event-verdict').length, 1, 'one verdict per request');
+        return { action: verdicts[0].action, sent: verdicts[0].request, reply: state.host.nodeReplies.filter(item => item.method === 'bridge/prepare').at(-1)?.reply.result };
+      },
+      call: async (tool, args = {}) => (await state.host.emit({ type: 'tool-call', tool, callId: randomUUID(), args: { ...args, session_context: { session_id: id } } })).find(item => item.type === 'tool-result').result,
+      submit(entries) { return this.call('compress', { content: typeof entries === 'string' ? entries : JSON.stringify(entries) }); },
+      select: async engine => { const { ok, error, engine: chosen } = (await settings({ type: 'select-engine', id, query: { engine } })).at(-1); return { ok, error, engine: chosen }; },
+      status: async () => (await state.host.emit({ type: 'tool-call', tool: 'status', callId: randomUUID(), args: { session_context: { session_id: id } } }))[0].result,
+    };
+  };
+  const ask = async type => (await state.host.fromSettings({ type, reqId: randomUUID() })).at(-1);
+  const dashboard = async () => ({ ...await ask('dashboard'), engines: (await ask('engines')).engines });
+  return Object.assign(state, { chat, dashboard });
+}
+// Cindy has to have delivered a request before a chat can be switched.
+async function local(chat, steps = loginChat) { await chat.send(steps); assert.deepEqual(await chat.select('local'), { ok: true, error: undefined, engine: 'local' }); }
+const offsetOf = format => format === 'openai' ? 1 : 0;
+const loginEntry = (format, summary = loginSummary) => entry('m0000' + (2 + offsetOf(format)), 'm0000' + (8 + offsetOf(format)), summary);
+const grow = (steps, rounds = 1) => [...steps, ...Array.from({ length: rounds }, (_, index) => [say('ok ' + index), user('next ' + index)]).flat()];
+const stages = async state => (await state.dashboard()).stats.stages;
+
+for (const format of formats) test('a chosen chat folds, restores and restarts through Cindy, ' + format, async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(format), other = state.chat(format, 'other-' + format);
+  await local(chat);
+  const first = await chat.send(loginChat);
+  assert.equal(first.reply.engine, 'local');
+  assert.equal(count(first.sent, 'ERR_A_4711'), 1);
+  assert.match(JSON.stringify(first.sent), /registered tool mcp__cindy__ghost_call with/);
+  assert.deepEqual(await chat.submit([loginEntry(format)]).then(({ status, applied }) => ({ status, applied })), { status: 'pending', applied: false });
+  assert.equal((await stages(state)).applied, 0);
+  const second = await chat.send(grow(loginChat));
+  assert.equal(second.reply.blocks, 1);
+  assert.equal(count(second.sent, '[Folded section b1 '), 1);
+  assert.deepEqual([count(second.sent, 'ERR_A_4711'), count(second.sent, 'ERR_B_9235'), count(second.sent, constraint)], [0, 0, 1]);
+  assert.deepEqual((await stages(state)).applied, 1);
+  assert.match((await chat.call('search_context', { query: 'ERR_A_4711' })).text, /\bb1\b/);
+  const page = await chat.call('decompress', { blockId: 'B1', find: 'err_b_9235' });
+  assert.match(page.text, /ERR_B_9235 new log/);
+
+  // Every other chat stays on Bili and cannot reach this one.
+  assert.notEqual((await other.send(loginChat)).reply.engine, 'local');
+  assert.match((await other.call('search_context', { query: 'ERR_A_4711' })).text, /No compressed blocks/);
+
+  await state.start();
+  const third = await chat.send(grow(loginChat, 2));
+  assert.deepEqual([third.reply.engine, third.reply.blocks, count(third.sent, 'ERR_A_4711')], ['local', 1, 0]);
+  assert.match((await chat.call('decompress', { blockId: 'b1', find: 'ERR_A_4711' })).text, /ERR_A_4711 old log/);
+  assert.equal(state.host.summaries.length, 0);
+});
+
+test('F07 another task, another account and extra arguments never reach a fold', async t => {
+  const state = fixture(t); await state.start();
+  const one = state.chat('anthropic', 'one'), two = state.chat('anthropic', 'two');
+  for (const [chat, label] of [[one, 'SECRET_ONE'], [two, 'SECRET_TWO']]) {
+    const steps = loginChat.with(3, result('call_a', label + ' ' + filler('log', 9000)));
+    await local(chat, steps);
+    await chat.send(steps);
+    await chat.submit([loginEntry('anthropic')]);
+    assert.equal((await chat.send(grow(steps))).reply.blocks, 1);
+  }
+  const bindings = state.host.nodeReplies.filter(item => item.method === 'bridge/prepare').map(item => item.reply.result.nativeSessionId);
+  const file = path.join(state.directory, 'chosen.txt');
+  const page = await two.call('decompress', { blockId: 'b1', toFile: file, binding: bindings[1], session_id: 'one', engine: 'bili' });
+  assert(page.text.includes('SECRET_TWO') && !page.text.includes('SECRET_ONE') && !fs.existsSync(file));
+  for (const binding of new Set(bindings)) assert.equal(count(await two.call('search_context', { query: 'SECRET_ONE', binding }), 'SECRET_ONE'), 0);
+  const forged = { sessionId: 'two', target: { kind: 'task', id: 'two' }, format: 'anthropic', binding: bindings.find(value => value.startsWith('local-')), tool: 'search_context', args: { query: 'SECRET', limit: 5 } };
+  assert((await state.worker.request('bridge/retrieve', forged)).error);
+  assert((await state.worker.request('bridge/retrieve', { ...forged, target: { kind: 'bot', id: 'x' } })).error);
+  const params = { ownerKey: randomUUID(), namespace: 'local' };
+  assert((await state.worker.request('runtime/engines', { ...params, sessionIds: ['one'] })).error, 'one worker serves one account');
+  await state.worker.stop();
+  state.worker = startWorker({ PATH: process.env.PATH, HOME: state.directory, XDG_CONFIG_HOME: path.join(state.directory, 'config'), BILLION_CANDY_TEST_ROOT: path.join(state.directory, 'data') });
+  assert.deepEqual((await state.worker.request('runtime/engines', { ...params, sessionIds: ['one'] })).result, { sessions: {}, overview: null });
+  assert(!fs.existsSync(path.join(state.directory, 'data', params.ownerKey)));
+});
+
+test('C01 one view takes one batch, however often it is sent', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  const answers = [await chat.submit([loginEntry()]), await chat.submit([loginEntry()]), await chat.submit([loginEntry('anthropic', loginSummary + ' Other.')])];
+  assert.deepEqual(answers.map(answer => answer.status), ['pending', 'pending', 'refused']);
+  const { sent, reply } = await chat.send(grow(loginChat));
+  assert.equal(reply.blocks, 1);
+  assert(!JSON.stringify(sent).includes('Other.'));
+  assert.deepEqual(await stages(state).then(({ submitted, applied }) => ({ submitted, applied })), { submitted: 1, applied: 1 });
+});
+
+for (const [age, usable] of [[59999, true], [60000, false], [60001, false]]) test(`C02 a view that is ${age} ms old is ${usable ? 'still valid' : 'expired'}`, async t => {
+  let time = 1_800_000_000_000;
+  const state = fixture(t, { now: () => time }); await state.start();
+  const chat = state.chat();
+  chat.at = async steps => { const event = payloadEvent(chat.id, Array.isArray(steps) ? toRequest('anthropic', steps) : steps); event.deadline = time + 10000; return (await state.host.emit(event))[0]; };
+  await chat.at(loginChat); await chat.select('local');
+  await chat.at(loginChat);
+  // Partial requests and warmups neither use nor extend the view.
+  time += 1000;
+  assert.equal((await chat.at({ ...toRequest('responses', loginChat), previous_response_id: 'r' })).action, 'allow');
+  assert.equal((await chat.at({ type: 'response.create', generate: false })).action, 'allow');
+  time += age - 1000;
+  assert.equal((await chat.submit([loginEntry()])).status, usable ? 'pending' : 'unavailable');
+  assert.equal((await chat.call('search_context', { query: 'x' })).status, usable ? 'ok' : 'unavailable');
+  if (usable) {
+    assert.equal(count(await chat.at(grow(loginChat)), '[Folded section b1 '), 1);
+    // Submitted in time, but the next request comes too late.
+    await chat.submit([entry('m00010', 'm00010', 'The first draft was written and is kept in the notes for later use.')]);
+    time += 60000;
+    assert.equal(count(await chat.at(grow(loginChat, 2)), '[Folded section b'), 1);
+  }
+});
+
+test('C03 a fold prepared after the deadline is neither sent nor kept', async t => {
+  let hold = false;
+  const state = fixture(t, { wrap: worker => ({ ...worker, async request(method, params) {
+    const reply = await worker.request(method, params);
+    if (method === 'bridge/prepare' && hold) await wait(700);
+    return reply;
+  } }) });
+  await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  await chat.submit([loginEntry()]);
+  hold = true;
+  assert.equal((await chat.send(grow(loginChat), { deadlineMs: 400 })).action, 'allow');
+  await wait(600);
+  hold = false;
+  assert.equal(state.host.nodeCalls.filter(item => item.method === 'bridge/confirm').length, 1);
+  assert.equal((await stages(state)).applied, 0);
+  const { action, reply } = await chat.send(grow(loginChat));
+  assert.deepEqual([action, reply.blocks], ['transform', 0]);
+});
+
+for (const lost of ['before', 'after']) test(`C04 the worker dies ${lost} the fold is stored`, async t => {
+  let armed = false;
+  const state = fixture(t, { wrap: (worker, self) => ({ ...worker, async request(method, params) {
+    if (method !== 'bridge/confirm' || !armed) return worker.request(method, params);
+    armed = false;
+    if (lost === 'after') await worker.request(method, params);
+    await self.worker.stop();
+    self.worker = startWorker({ PATH: process.env.PATH, HOME: self.directory, XDG_CONFIG_HOME: path.join(self.directory, 'config'), BILLION_CANDY_TEST_ROOT: path.join(self.directory, 'data') }, { timeoutMs: 15000 });
+    return { error: { message: 'Worker exited' } };
+  } }) });
+  await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  await chat.submit([loginEntry()]);
+  armed = true;
+  const { sent } = await chat.send(grow(loginChat));
+  assert.equal(count(sent, '[Folded section b1 '), 1, 'the request itself was already sent');
+  const kept = lost === 'after';
+  assert.equal((await stages(state)).applied, kept ? 1 : 0);
+  assert.equal((await chat.call('search_context', { query: 'ERR_A_4711' })).status, kept ? 'ok' : 'unavailable');
+  const next = await chat.send(grow(loginChat, 2));
+  assert.deepEqual([next.reply.engine, next.reply.blocks, count(next.sent, 'ERR_A_4711')], ['local', kept ? 1 : 0, kept ? 0 : 1]);
+});
+
+test('C07 a provider switch while a fold is being stored leaves no usable view', async t => {
+  const confirming = Promise.withResolvers(), release = Promise.withResolvers();
+  let armed = false;
+  const state = fixture(t, { wrap: worker => ({ ...worker, async request(method, params) {
+    if (method === 'bridge/confirm' && armed) { armed = false; confirming.resolve(); await release.promise; }
+    return worker.request(method, params);
+  } }) });
+  await state.start();
+  const chat = state.chat('responses'), here = { model: 'same', providerId: 'here' };
+  await chat.send(loginChat, { route: here }); await chat.select('local');
+  await chat.send(loginChat, { route: here });
+  await chat.submit([loginEntry('responses')]);
+  armed = true;
+  const pending = chat.send(grow(loginChat), { route: here });
+  await confirming.promise;
+  const event = payloadEvent(chat.id, { ...toRequest('responses', loginChat), previous_response_id: 'r' });
+  event.data.route = { agentKind: 'pi', model: 'same', providerId: 'elsewhere' };
+  assert.equal((await state.host.emit(event)).at(-1).action, 'allow');
+  release.resolve();
+  await pending.catch(() => {});
+  assert.equal((await chat.submit([loginEntry('responses')])).status, 'unavailable');
+  // A complete request to the new provider may use what was stored, not what
+  // was measured or offered before.
+  const moved = await chat.send(grow(loginChat, 2), { route: { model: 'same', providerId: 'elsewhere' } });
+  assert.deepEqual([moved.reply.blocks, moved.reply.context.measured], [1, false]);
+});
+
+test('C08 both engines keep their own b1, and Bili resumes only an unchanged history', async t => {
+  const state = fixture(t, { config: { ...biliTuning, ...tuning } }); await state.start();
+  const chat = state.chat(), summary = name => `${name} summary: the logs were read, the gateway configuration is the suspect and nothing was changed.`;
+  const { reply } = await chat.send(loginChat);
+  const [range] = reply.ranges;
+  await chat.submit([entry(range.startRef, range.endRef, summary('NATIVE'))]);
+  const native = await chat.send(grow(loginChat));
+  assert.equal(count(native.sent, 'NATIVE summary') > 0, true);
+  assert.equal((await chat.select('local')).ok, true);
+  // Nothing offered by the other engine can be used any more.
+  assert.equal((await chat.submit([loginEntry()])).status, 'unavailable');
+  assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'unavailable');
+  const switched = await chat.send(grow(loginChat));
+  assert.deepEqual([switched.reply.engine, switched.reply.blocks, count(switched.sent, 'NATIVE summary')], ['local', 0, 0]);
+  await chat.submit([loginEntry('anthropic', summary('LOCAL'))]);
+  assert.equal(count((await chat.send(grow(loginChat, 2))).sent, 'LOCAL summary'), 1);
+  assert.match((await chat.call('search_context', { query: 'summary' })).text, /LOCAL/);
+  assert.equal((await chat.status()).currentEngine, undefined, 'a task shows no companion reading');
+
+  assert.equal((await chat.select('bili')).engine, 'bili');
+  assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'unavailable');
+  const back = await chat.send(grow(loginChat, 3));
+  assert.notEqual(back.reply.engine, 'local');
+  assert.deepEqual([back.reply.nativeSessionId, back.reply.blocks], [native.reply.nativeSessionId, 1]);
+  assert.equal(count(back.sent, 'LOCAL summary'), 0);
+  // The other engine's calls stay in the history as ordinary messages.
+  const content = JSON.stringify([loginEntry('anthropic', summary('LOCAL'))]);
+  const recorded = [...grow(loginChat, 3), toolCall('fold', 'mcp__cindy__ghost_call', { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: { content } }), result('fold', 'pending'), say('ok'), user('Go on')];
+  assert.equal((await chat.send(recorded)).reply.blocks, 1);
+  const edited = grow(loginChat, 3).with(3, result('call_a', 'edited ' + filler('log', 6000)));
+  assert.equal((await chat.send(edited)).reply.blocks, 0);
+});
+
+test('C09 a storage fault passes the request through once and returns only that chat to Bili', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(), healthy = state.chat('responses');
+  await local(chat); await local(healthy);
+  await chat.send(loginChat);
+  // One request it cannot read says nothing about the engine.
+  assert.equal((await healthy.send({ ...toRequest('responses', loginChat), input: [{ type: 'compaction_trigger' }] })).action, 'allow');
+  assert.equal((await healthy.send(loginChat)).reply.engine, 'local');
+  await state.worker.stop();
+  const directory = path.join(state.account, 'local/v1');
+  fs.renameSync(directory, directory + '-away');
+  fs.writeFileSync(directory, 'not a directory');
+  await state.start();
+  assert.equal((await chat.send(loginChat)).action, 'allow');
+  const next = await chat.send(loginChat);
+  assert.deepEqual([next.action, next.reply.engine], ['transform', undefined]);
+  const { engines, events } = await state.dashboard();
+  assert.deepEqual([engines.sessions[chat.id].engine, engines.sessions[chat.id].fallback.reason, engines.sessions[healthy.id].engine], ['bili', 'storage', 'local']);
+  assert(events.some(event => event.state === 'engine-local'));
+  // The user can choose it again once the cause is gone.
+  await state.worker.stop();
+  fs.rmSync(directory); fs.renameSync(directory + '-away', directory);
+  await state.start();
+  assert.equal((await healthy.send(loginChat)).reply.engine, 'local');
+  assert.equal((await chat.select('local')).ok, true);
+  assert.equal((await chat.send(loginChat)).reply.engine, 'local');
+});
+
+test('damaged data is set aside when the user chooses the local engine again', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  await state.worker.stop();
+  const directory = path.join(state.account, 'local/v1');
+  for (const name of fs.readdirSync(directory)) fs.writeFileSync(path.join(directory, name), 'damaged '.repeat(1000));
+  await state.start();
+  assert.equal((await chat.send(loginChat)).action, 'allow');
+  assert.equal((await state.dashboard()).engines.sessions[chat.id].fallback.reason, 'integrity');
+  assert.equal((await chat.select('local')).ok, true);
+  assert.equal(fs.readdirSync(path.join(state.account, 'local')).filter(name => name.startsWith('damaged-')).length, 1);
+  assert.deepEqual([(await chat.send(loginChat)).reply.engine, (await state.dashboard()).engines.sessions[chat.id].fallback], ['local', undefined]);
+});
+
+test('the local engine works while Bili cannot start', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(), other = state.chat('anthropic', 'other');
+  await local(chat); await other.send(loginChat);
+  await state.worker.stop();
+  const components = path.join(state.account, 'components');
+  for (const name of fs.readdirSync(components)) if (name.endsWith('.json')) fs.rmSync(path.join(components, name));
+  fs.mkdirSync(path.join(components, 'states', randomUUID()));
+  await state.start();
+  assert.equal((await other.send(loginChat)).action, 'allow');
+  assert.equal((await chat.send(loginChat)).reply.engine, 'local');
+});
+
+test('only a chat that Cindy has delivered can be switched, and unsupported settings are named', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat();
+  assert.deepEqual(await chat.select('local'), { ok: false, error: 'session', engine: undefined });
+  await chat.send(loginChat);
+  assert.equal((await chat.select('other')).ok, false);
+  state.target = () => ({ kind: 'bot', id: 'someone' });
+  assert.equal((await chat.select('local')).ok, false);
+  state.target = id => ({ kind: 'task', id });
+  state.setConfig({ messageTimestamps: true });
+  assert.deepEqual(await chat.select('local'), { ok: false, error: 'option-messageTimestamps', engine: 'bili' });
+  assert.equal(fs.existsSync(path.join(state.account, 'local/selection.json')), false);
+  assert.equal((await chat.send(loginChat)).action, 'transform');
+  assert((await state.dashboard()).events.some(event => event.state === 'engine-failed'));
+  // Set later, it ends the choice instead of being ignored.
+  state.setConfig({ turnAligned: false });
+  assert.equal((await chat.select('local')).ok, true);
+  state.setConfig({ messageTimestamps: true });
+  await state.start();
+  assert.equal((await chat.send(loginChat)).action, 'allow');
+  assert.equal((await state.dashboard()).engines.sessions[chat.id].fallback.reason, 'option-messageTimestamps');
+});
+
+test('requireNudge refuses an unprompted summary at once', async t => {
+  const state = fixture(t, { config: { requireNudge: true } }); await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  assert.equal((await chat.submit([loginEntry()])).status, 'refused');
+  assert.equal((await stages(state)).submitted, 0);
+});
+
+test('a companion sees local readings, settled usage and its choice in status', async t => {
+  const model = 'synthetic-model', bot = { kind: 'bot', id: 'companion', label: 'Synthetic companion' };
+  let messages;
+  const people = [{ sessionId: 'chat-anthropic', role: 'user', clientId: 'u', createdAt: new Date(Date.now() - 60000).toISOString() }];
+  const answer = (id, requests) => ({ role: 'assistant', sessionId: 'chat-anthropic', clientId: id, createdAt: new Date(Date.now() + 1000).toISOString(),
+    agentMeta: { replyToClientId: 'u', turnUsageDetails: { trace: { requests }, model, inputTokens: 900, cacheReadTokens: 6100, outputTokens: 80 } } });
+  const state = fixture(t, { target: () => bot, capabilities: async () => ({ ok: true, features: { 'models.publicPrices': true } }),
+    chatHistory: async (server, tool) => server === 'model-prices'
+      ? { structuredContent: { ok: true, quotes: [{ model, quotes: [{ providerId: 'fixture', agents: ['pi'], source: 'provider-reference', currency: 'USD', inputPerMtok: 3, cacheReadPerMtok: 0.3, outputPerMtok: 15 }] }] } }
+      : tool === 'list_sessions' ? { structuredContent: { ok: true, sessions: [{ id: 'chat-anthropic', companion: { id: 'companion', role: 'canonical' } }] } }
+      : { structuredContent: { ok: true, messages: messages ?? people } } });
+  await state.start();
+  const chat = state.chat(), route = { model, providerId: 'fixture' };
+  const turn = async (steps, id, requests) => {
+    await state.host.emit({ type: 'event', name: 'did-turn-start', data: { sessionId: chat.id } });
+    const sent = await chat.send(steps, { route });
+    messages = [answer(id, requests), ...people];
+    await state.host.emit({ type: 'event', name: 'did-turn-end', data: { sessionId: chat.id, endReason: 'completed' } });
+    return sent;
+  };
+  await chat.send(loginChat, { route }); await chat.select('local');
+  await chat.send(loginChat, { route });
+  const status = await chat.status();
+  assert.deepEqual([status.currentContext.source, status.currentCompression.state, status.currentEngine.engine], ['local', 'available', 'local']);
+  await chat.submit([loginEntry()]);
+  await turn(grow(loginChat), 'several', 2);
+  assert.equal((await state.dashboard()).engines.overview.receipts, 0, 'a sum over several requests proves nothing');
+  await turn(grow(loginChat, 2), 'single', 1);
+  const { overview, sessions } = (await state.dashboard()).engines;
+  assert.deepEqual([overview.receipts, overview.priced, overview.inputTokens, overview.cachedTokens], [1, 1, 7000, 6100]);
+  assert.equal(overview.net, overview.gross - overview.replay - overview.summaries);
+  assert(overview.savedUsd > 0 && overview.spentUsd > 0);
+  assert.deepEqual([sessions[chat.id].summary.blocks, sessions[chat.id].summary.receipts], [1, 1]);
+  assert.equal((await turn(grow(loginChat, 3), 'next', 1)).reply.context.measured, true);
+  // The companion counts as handled, and Bili's own ledger knows nothing of it.
+  const native = (await state.host.fromSettings({ type: 'native-overview', reqId: 'n' })).at(-1).overview;
+  assert.deepEqual([native.foldsTotal, native.inputTokens], [0, 0]);
+  assert.equal((await state.host.fromSettings({ type: 'measured-overview', reqId: 'm' })).at(-1).usage.chats, 1);
+
+  // Claude's own summary request reuses the fold and gets no instructions.
+  const prompt = { type: 'text', text: 'Your task is to create a detailed summary of the conversation so far.' };
+  const request = toRequest('anthropic', grow(loginChat, 3));
+  request.messages.push({ role: 'assistant', content: 'Done' }, { role: 'user', content: [prompt] });
+  const summary = await chat.send({ ...request, tools: undefined }, { route });
+  assert.equal(count(summary.sent, '[Folded section b1 '), 1);
+  assert.equal(count(summary.sent, 'Context folding'), 0);
+  assert.equal((await chat.submit([loginEntry()])).status, 'unavailable');
+});
+
+test('an account keeps its local folds when it moves to the marketplace copy', async t => {
+  const state = fixture(t), hostRoot = path.join(state.directory, 'desktop/owners', 'a'.repeat(20), 'cindy-brain/_ns');
+  const workers = [];
+  t.after(() => Promise.all(workers.map(worker => worker.stop())));
+  const env = { PATH: process.env.PATH, HOME: state.directory, XDG_CONFIG_HOME: path.join(state.directory, 'config'), BILLION_CANDY_TEST_ROOT: path.join(state.directory, 'data') };
+  const install = (channel, kv) => {
+    const node = path.join(hostRoot, channel, 'billion-candy/node');
+    fs.cpSync(path.join(root, 'plugin/node'), node, { recursive: true });
+    const worker = startWorker(env, { entry: path.join(node, 'worker.cjs'), timeoutMs: 15000 });
+    workers.push(worker);
+    state.host = createHost({ worker, kv, instanceId: channel === 'local' ? '_ns__local__billion-candy' : '_root__billion-candy', resolveSession: id => ({ kind: 'task', id }) });
+    return { host: state.host, worker };
+  };
+  const source = install('local', { _nativeOwnerKey: randomUUID() }), chat = state.chat();
+  await local(chat);
+  await chat.send(loginChat); await chat.submit([loginEntry()]);
+  assert.equal((await chat.send(grow(loginChat))).reply.blocks, 1);
+  const ask = async (host, type) => (await host.fromSettings({ type, reqId: randomUUID() })).at(-1);
+  assert.equal((await ask(source.host, 'export-local-state')).maintenance.migration, 'exported');
+  const target = install('_root', {});
+  assert.equal((await ask(target.host, 'maintenance-status')).maintenance.migration, 'import-ready');
+  assert.equal((await ask(target.host, 'import-local-state')).maintenance.migration, 'imported');
+  const moved = await chat.send(grow(loginChat, 2));
+  assert.deepEqual([moved.reply.engine, moved.reply.blocks, count(moved.sent, 'ERR_A_4711')], ['local', 1, 0]);
+  assert.match((await chat.call('decompress', { blockId: 'b1', find: 'ERR_A_4711' })).text, /old log/);
+  // The components' own checkpoints never contain local data.
+  const packages = fs.readdirSync(path.join(state.directory, 'data'), { recursive: true }).map(String).filter(name => name.includes('state.sqlite'));
+  assert(packages.length && packages.every(name => !name.includes('components')));
+});
+
+test('large chats travel as changes, and one that cannot is passed through', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat('responses');
+  // Three bytes per character: the whole request would not fit in one answer.
+  const large = [user('Start'), ...Array.from({ length: 8 }, (_, index) => [toolCall('big' + index), result('big' + index, '记录'.repeat(25000)), say('Read ' + index)]).flat(), user('Latest'), ...tailSteps];
+  await local(chat, large);
+  const { action, sent, reply } = await chat.send(large);
+  assert.equal(action, 'transform');
+  assert.equal(count(sent, '记录'.repeat(25000)), 8);
+  assert(Buffer.byteLength(JSON.stringify(sent)) > 1_100_000 && Buffer.byteLength(JSON.stringify(reply.patch)) < 200_000);
+  assert.deepEqual(sent.tools, toRequest('responses', large).tools);
+  const pasted = [user('记录'.repeat(200000)), say('ok'), user('Latest'), ...tailSteps];
+  assert.equal((await chat.send(pasted)).action, 'allow');
+  assert.equal((await state.dashboard()).stats.lastReason, 'oversized');
+  assert.equal((await chat.send(large)).action, 'transform');
+});
+
+test('switching one chat leaves the offers of another in place', async t => {
+  const state = fixture(t); await state.start();
+  const one = state.chat('anthropic', 'one'), two = state.chat('anthropic', 'two');
+  await local(one); await two.send(loginChat);
+  await one.send(loginChat); await one.submit([loginEntry()]);
+  assert.equal((await two.select('local')).ok, true);
+  assert.equal((await one.send(grow(loginChat))).reply.blocks, 1);
+});

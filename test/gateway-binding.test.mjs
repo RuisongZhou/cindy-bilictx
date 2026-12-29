@@ -5,6 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { tmpdir } from 'node:os';
 import { createHost, startWorker, payloadEvent } from './harness.mjs';
+import gateway from '../src/native/gateway.cjs';
 import { compressionTuning, piMcpTools, textConversation } from './fixtures.mjs';
 
 const gatewaySchema = { type: 'object', properties: {
@@ -224,9 +225,9 @@ test('pending compression follows the exact offered prefix and ignores transport
 // A folded view looks the same even if an earlier call was not recognized.
 // Check directly what the native engine receives, then the restored original.
 test('earlier compress calls reach the native engine from every wire shape', () => {
-  const source = fs.readFileSync(new URL('../src/native/worker.cjs', import.meta.url), 'utf8');
-  const code = source.slice(source.indexOf('function ghostTarget('), source.indexOf('// The Gemini SDK accepts a ContentUnion'));
-  const api = vm.runInNewContext(`const namespace='local';${code};({rename,renameResponses,renameChat,prepareGoogleCalls})`);
+  const source = fs.readFileSync(new URL('../src/native/bili-adapter.cjs', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('function rename('), source.indexOf('// The Gemini SDK accepts a ContentUnion'));
+  const api = vm.runInNewContext(`const namespace='local';${code};({rename,renameResponses,renameChat,prepareGoogleCalls})`, { ...gateway });
   const plain = value => JSON.parse(JSON.stringify(value));
   const compress = { content: '[]' }, native = 'mcp__bili__compress';
   for (const cindy of ['ghost_call', 'call_tool']) {

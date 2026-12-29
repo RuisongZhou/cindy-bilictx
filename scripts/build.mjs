@@ -34,6 +34,9 @@ mkdirSync(path.join(plugin, 'node'), { recursive: true });
 await build({ ...common, target:'node22', entryPoints:[path.join(root,'src/native/worker.cjs')],
   outfile:path.join(plugin,'node/worker.cjs'), mainFields:['module','main'],define:{__CANDY_PLUGIN_VERSION__:JSON.stringify(manifest.version)} });
 await build({...common,entryPoints:[path.join(root,'src/native/engine-runner.cjs')],outfile:path.join(plugin,'node/engine-runner.cjs')});
+// The plugin's own engine is a fixed part of this package. It has no Bili
+// version, manifest or update channel.
+await build({...common,entryPoints:[path.join(root,'src/native/local-runner.mjs')],outfile:path.join(plugin,'node/local-engine.cjs')});
 await buildComponent({upstream,out:path.join(plugin,'node/components/bundled'),commit:lock.commit,tag:lock.tag});
 // The former combined engine is generated output, never the rollback source.
 rmSync(path.join(plugin,'node/engine.cjs'),{force:true});

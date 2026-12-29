@@ -1,4 +1,5 @@
-// Native Bili adapter for Cindy-authorized main chats and individually selected tasks.
+// Context folding for Cindy-authorized main chats and individually selected tasks,
+// with native Bili or, where the user chose it, the plugin's own local engine.
 const channel=new BroadcastChannel('billion-candy');
 const stats={requests:0,received:0,transforms:0,blocks:0,errors:0,state:'waiting'};
 // Accumulate diagnostic counters across upgrades of this plugin instance.
@@ -12,7 +13,9 @@ function noteStage(reason) {
 }
 function preparedReason(result, wireName, namespace, compaction) {
   if (compaction) return 'compacting';
-  if (result.state === 'disabled-by-bili') return 'disabled';
+  if (['disabled-by-bili', 'disabled'].includes(result.state)) return 'disabled';
+  if (result.state === 'draft-pending') return 'unconfirmed';
+  if (result.state === 'oversized') return 'oversized';
   if (result.request) {
     if (result.ranges?.length) stages.rangesOffered++;
     if (result.nudgeOutcome === 'injected') stages.nudges++;
@@ -47,6 +50,9 @@ const compactions = new Map();
 const remoteChats = new Map();
 const isRemoteChat = id => id.includes('::');
 const isCompacting = sessionId => compactions.get(sessionId)?.state === 'running';
+// The engine that handled a chat last, as reported by the worker.
+const engineBySession = new Map();
+const usesLocal = sessionId => engineBySession.get(sessionId)?.engine === 'local';
 const listeningSince = Date.now();
 const recentSessions = new Map();
 const recentEvents = [];
@@ -111,7 +117,7 @@ function contextDetails(context, recorded) {
     limit,
     used,
     percent: limit > 0 && isCount(used) ? Math.min(100, Math.round(100 * used / limit)) : undefined,
-    source: window ? 'bili' : isCount(estimated) ? 'request-input' : isCount(used) ? 'last-request' : undefined,
+    source: window ? (window.engine === 'local' ? 'local' : 'bili') : isCount(estimated) ? 'request-input' : isCount(used) ? 'last-request' : undefined,
     processingMs,
     compressed: window?.compressedTokens,
     folds: window?.foldCount,
@@ -627,7 +633,8 @@ function contextEntry(sessionId) {
   if (isCompacting(sessionId)) return { title: chinese ? '上下文 · 压缩中…' : 'Context · Compacting…', visible: true };
   const { reason } = compressionDetails(sessionId);
   const unavailable = reason === 'no-payload' ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable')
-    : reason === 'remote-model' ? (chinese ? ' · Bili 不可用' : ' · Bili unavailable') : '';
+    : reason !== 'remote-model' ? '' : usesLocal(sessionId) ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable')
+    : (chinese ? ' · Bili 不可用' : ' · Bili unavailable');
   return { title: contextTitle(context) + unavailable, visible: true };
 }
 
@@ -815,7 +822,8 @@ function recordRequest(sessionId, target, request, result, state) {
     processingMs: result?.processingMs,
     inputTokens: result?.receipt.inputTokens,
     context: result?.context,
-    nativeSessionId: result?.nativeSessionId,
+    engine: result?.engine,
+    nativeSessionId: result?.engine === 'local' ? undefined : result?.nativeSessionId,
   };
   recentSessions.delete(sessionId);
   recentSessions.set(sessionId, session);
@@ -1589,6 +1597,8 @@ async function companionStatus(sessionId) {
   }
   if (live?.gateway && !expired && !refreshed?.preparing) status.gateway = live.gateway;
   status.currentCompression = compressionDetails(sessionId);
+  const chosen = engineBySession.get(sessionId);
+  if (chosen) status.currentEngine = chosen;
   return status;
 }
 
@@ -1608,6 +1618,68 @@ async function recentCompanions() {
       requests: session.requests, lastRequestAt: session.at ? new Date(session.at).toISOString() : undefined,
       lastResult: session.reason, context: currentContext, compression: currentCompression };
   }));
+}
+
+// The local engine answers with what changed. Everything else is the request
+// that Cindy delivered.
+function applyPatch(request, { list, items, fields }) {
+  return { ...request, ...fields, [list]: items.flatMap(item => Array.isArray(item) ? request[list].slice(...item) : [item.item]) };
+}
+
+function noteEngine(sessionId, { engine = 'bili', fallback }) {
+  const previous = engineBySession.get(sessionId);
+  engineBySession.delete(sessionId);
+  engineBySession.set(sessionId, { engine, ...(fallback && { fallback: fallback.reason }) });
+  if (engineBySession.size > 128) engineBySession.delete(engineBySession.keys().next().value);
+  if (previous?.engine === 'local' && engine === 'bili' && fallback) recordEvent({ state: 'engine-fallback', sessionId });
+}
+
+// Repeating a confirmation returns its first result, so a lost answer can be
+// asked for once more. Without an answer the fold counts as unknown.
+async function confirmFold(session, id, token) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const reply = await rpc('bridge/confirm', { ...session, id, token });
+      if (reply?.state !== 'committed') return false;
+      stats.lastApplied = reply.blocksCreated > 0;
+      if (stats.lastApplied) stages.applied++;
+      return true;
+    } catch {
+      if (attempt) break;
+      try { await rpc('runtime/open', { ...await runtimeParams(await settings()), session }); } catch { break; }
+    }
+  }
+  return false;
+}
+
+// Only the settings page can choose an engine, and only for a chat whose
+// requests Cindy has already delivered. The switch waits for running requests.
+const engineResults = new Map();
+function selectEngine({ reqId, id: sessionId, query }) {
+  if (engineResults.has(reqId)) return engineResults.get(reqId);
+  const run = async () => {
+    await restoreActivity();
+    const engine = query?.engine, known = recentSessions.get(sessionId);
+    if (!known || !['local', 'bili'].includes(engine)) return { ok: false, error: 'session' };
+    if (maintenance.active) return { ok: false, error: 'busy' };
+    const target = await cindy.targets.resolve({ session: sessionId }).catch(() => undefined);
+    if (!target?.id || target.kind !== known.kind || (target.kind === 'task' && target.id !== sessionId)) return { ok: false, error: 'session' };
+    const result = await maintenanceRpc('runtime/select-engine', { ...await runtimeParams(await settings()),
+      sessionId, target: { kind: target.kind, id: target.id }, engine });
+    // Nothing offered, queued or measured by one engine is valid for the other.
+    views.delete(sessionId);
+    receiptCandidates.delete(sessionId);
+    contextBySession.delete(sessionId);
+    engineBySession.set(sessionId, { engine: result.engine });
+    publishContext(sessionId);
+    recordEvent({ state: result.error ? 'engine-failed' : 'engine-' + result.engine, sessionId });
+    return { ok: !result.error, engine: result.engine, error: result.error };
+  };
+  const next = queue.then(run).catch(() => ({ ok: false, error: 'failed' }));
+  queue = next;
+  engineResults.set(reqId, next);
+  if (engineResults.size > 64) engineResults.delete(engineResults.keys().next().value);
+  return next;
 }
 
 // Models may send numbers as strings. Anything outside these fields is dropped.
@@ -1676,12 +1748,14 @@ async function handle(msg, payload){
         history: showHistory(usageHistory(sessionId, recorded)),
         historyStatus: recorded?.historyStatus ?? (msg.args?.view === 'history' && recorded?.historyFailedAt ? 'unavailable' : undefined),
         compression: msg.args?.view === 'context' ? compressionDetails(sessionId) : undefined,
-        compaction: msg.args?.view === 'context' ? compactionState(sessionId) : undefined };
+        compaction: msg.args?.view === 'context' ? compactionState(sessionId) : undefined,
+        engine: usesLocal(sessionId) ? 'local' : undefined };
       return show(details);
     }
     const sessionId = msg.args?.session_context?.session_id;
     const view = views.get(sessionId);
-    const fresh = view && Date.now() - view.created <= 60000 &&
+    const age = view && Date.now() - view.created;
+    const fresh = view && (view.local ? age < 60000 : age <= 60000) &&
       (view.target.kind !== 'bot' || compressionDetails(sessionId).state === 'available');
     if (msg.tool === 'search_context' || msg.tool === 'decompress') {
       const args = retrievalArguments(msg.tool, msg.args);
@@ -1697,10 +1771,19 @@ async function handle(msg, payload){
     if (msg.tool !== 'compress' || !fresh ||
         typeof msg.args?.content !== 'string' || msg.args.content.length > 128000)
       return answer(msg,{status:'unavailable',applied:false,message:'No fresh authorized Bili view for this conversation. Continue normally.'});
+    const queued = () => answer(msg,{status:'pending',applied:false,message:view.local
+      ? 'Queued only. The next request folds these ranges if the earlier conversation is unchanged. Continue normally; do not repeat this call.'
+      : 'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.'});
+    // One view takes one batch. Sending it again changes nothing, and another
+    // batch cannot replace the first.
+    if (view.local && view.pending) return view.pending.content === msg.args.content ? queued()
+      : answer(msg,{status:'refused',applied:false,message:'Another summary for this view is already waiting. Continue normally; the next notice offers what is left.'});
+    if (view.local && !view.local.accepts)
+      return answer(msg,{status:'refused',applied:false,message:'The user only allows folding after a context notice. Continue normally.'});
     stages.submitted++;
     saveActivity();
-    view.pending={content:msg.args.content,binding:view.binding,count:view.count};
-    return answer(msg,{status:'pending',applied:false,message:'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.'});
+    view.pending={content:msg.args.content,binding:view.binding,count:view.count,view:view.local};
+    return queued();
   }
   if (msg.type !== 'event') return;
   if(msg.name!=='will-model-request'||!msg.hookId)return;
@@ -1708,7 +1791,7 @@ async function handle(msg, payload){
   const started = Date.now();
   let submitted = false;
   let bypassReason;
-  let target, timer;
+  let target, timer, preparing;
   // Bound host and worker waits as well as the upload loop. Late replies
   // cannot resume this request after its allow verdict.
   const timeout = new Promise((_, reject) => {
@@ -1737,11 +1820,17 @@ async function handle(msg, payload){
     const cfg=await wait(settings());
     const params=await wait(runtimeParams(cfg));
     if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
-    const runtime=await wait(rpc('runtime/open',params));
-    const generation=runtime.component?.componentId+':'+runtime.component?.generation+':'+runtime.component?.runtimeId;
-    if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
-    stats.engineVersion=runtime.component?.version;
-    stats.lastRollback=runtime.component?.lastRollback??null;
+    const session={sessionId,target:{kind:target.kind,id:target.id}};
+    const runtime=await wait(rpc('runtime/open',{...params,session}));
+    const local=runtime.engine==='local';
+    noteEngine(sessionId,runtime);
+    // A chat on the local engine does not start Bili, so there is no version.
+    if(!local) {
+      const generation=runtime.component?.componentId+':'+runtime.component?.generation+':'+runtime.component?.runtimeId;
+      if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
+      stats.engineVersion=runtime.component?.version;
+      stats.lastRollback=runtime.component?.lastRollback??null;
+    }
     // Switch after this request, so it never waits for the new engine.
     void queue.then(() => followBundled(runtime.component));
     const chatGateway=openAIChatBinding(request);
@@ -1761,7 +1850,7 @@ async function handle(msg, payload){
     const googleSchema=googleGateway?.parametersJsonSchema??googleGateway?.parameters;
     const wireToolSummary=googleSchema?.required?.includes('toolSummary')===true;
     const prior=views.get(sessionId);
-    const match = prior?.target.kind === target.kind && prior.target.id === target.id && !routeChanged(prior.route, route);
+    const match = prior?.target.kind === target.kind && prior.target.id === target.id && !routeChanged(prior.route, route) && !!prior.local === local;
     // Bili stands aside while the harness writes its own summary, whether the
     // user requested it here or the harness started it near its limit.
     const compaction = isCompacting(sessionId) || isSummaryRequest(request);
@@ -1772,7 +1861,8 @@ async function handle(msg, payload){
     const contextLimit = await wait(windowLookup);
     const id = crypto.randomUUID();
     const metadata = JSON.stringify({sessionId,contextLimit,target:{kind:target.kind,id:target.id,label},wireName,
-      wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,pending,compaction});
+      wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,pending,compaction,
+      ...(local && {format,route:[route?.model??request.model,route?.providerId,route?.agentKind,route?.agentDeviceId]})});
     // Both fragments are JSON.stringify output. Reuse the size-checked body.
     const text = metadata.slice(0,-1) + ',"request":' + serialized + '}';
     for(let offset=0;offset<text.length;offset+=16000){
@@ -1780,7 +1870,9 @@ async function handle(msg, payload){
       await wait(rpc('bridge/upload',{id,offset,text:text.slice(offset,offset+16000)}));
     }
     if(Date.now()+40>=msg.deadline)throw Error('Deadline');
+    if (local) preparing = id;
     const result=await wait(rpc('bridge/prepare',{id}));
+    if (result.patch) result.request = applyPatch(request, result.patch);
     const reason = preparedReason(result, wireName, params.namespace, compaction);
     noteStage(reason);
     stats.nudgeOutcome = result.nudgeOutcome;
@@ -1792,22 +1884,30 @@ async function handle(msg, payload){
       if(Date.now()+20>=msg.deadline)throw Error('Deadline');
       // This diagnostic contains only the native apply flag/count, no summary text.
       // Bili also reports "applied" when nothing was left to fold.
-      if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=(outcome.blocksCreated??(outcome.outcome==='applied'?1:0))>0;if(stats.lastApplied)stages.applied++;}catch{stats.lastApplied=false;}}
+      if(result.outcome){try{const outcome=JSON.parse(result.outcome.content[0].text);stats.lastApplied=!result.confirm&&(outcome.blocksCreated??(outcome.outcome==='applied'?1:0))>0;if(stats.lastApplied)stages.applied++;}catch{stats.lastApplied=false;}}
       stats.transforms++;
     }
     const verdict = result.request
       ? cindy.send({type:'event-verdict',hookId:msg.hookId,action:'transform',request:result.request})
       : allow(msg.hookId);
     submitted = true;
-    void Promise.resolve(verdict).then(
-      () => {
+    const settled = Promise.resolve(verdict).then(
+      async () => {
         recordRequest(sessionId, target, request, result, result.state);
+        const sent = Date.now();
+        // Cindy took this request. Only now may its fold become permanent,
+        // and only then can the model build on it.
+        const confirmed = !result.confirm || await confirmFold(session, id, result.confirm);
         if (latestPayloads.get(sessionId) !== payload) return;
+        if (!confirmed) {
+          noteStage('unconfirmed');
+          return target.kind === 'bot' ? rememberBypass(sessionId, payload, route, 'unconfirmed') : rememberContext(sessionId);
+        }
         if (compaction) return target.kind === 'bot' ? rememberBypass(sessionId, payload, route, reason) : rememberContext(sessionId);
         if (result.request && result.nativeSessionId) {
           for (const [key,view] of views) if (Date.now()-view.created >= 60000) views.delete(key);
-          views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:Date.now(),route,
-            binding:result.nativeSessionId,count:history.length});
+          views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:sent,route,
+            binding:result.nativeSessionId,count:history.length,local:result.view});
         }
         if (result.request && result.usageRequestId && cindy.host?.call) {
           const candidate = {sessionId,target,model:request.model,requestId:result.usageRequestId,at:started,
@@ -1830,14 +1930,21 @@ async function handle(msg, payload){
             (main && ['anthropic','openai'].includes(format) && !request.tools?.length)) return;
         rememberResult(sessionId, target, result, route, started, result.request ? undefined : reason, diagnostic);
       },
-      () => rememberBypass(sessionId, payload, route, 'failed'),
+      () => {
+        if (preparing) void rpc('bridge/cancel',{id:preparing}).catch(() => {});
+        rememberBypass(sessionId, payload, route, 'failed');
+      },
     );
+    // The next request must see this fold decided. The verdict is already out,
+    // so nothing here can delay or repeat it.
+    if (result.confirm) await settled.catch(() => {});
     return verdict;
   }catch(error){
     bypassReason = error?.message === 'Deadline' ? 'deadline' : 'failed';
     noteStage(bypassReason);
     stats.errors++;
     stats.state='bypassed';
+    if (preparing) void rpc('bridge/cancel',{id:preparing}).catch(() => {});
     if (target) recordRequest(sessionId, target, request, undefined, stats.state);
     return allow(msg.hookId);
   }
@@ -2058,6 +2165,19 @@ channel.onmessage = async ({ data }) => {
     (typeof data.id!=='string'||!/^[a-f0-9]{64}$/.test(data.id)))return;
   if(data.type==='update-component'&&(typeof data.id!=='string'||!stableTag.test(data.id)))return;
   if(['maintenance-status','update-component','rollback-component','remove-component','export-local-state','import-local-state'].includes(data.type))return maintain(data);
+  if (data.type === 'select-engine') {
+    const result = await selectEngine(data);
+    channel.postMessage({ from: 'brain', reqId: data.reqId, ...result });
+    return;
+  }
+  // Which engine each recent chat uses, with the local engine's own figures.
+  if (data.type === 'engines') {
+    await restoreActivity();
+    const engines = await settings().then(runtimeParams).then(params =>
+      maintenanceRpc('runtime/engines', { ...params, sessionIds: [...recentSessions.keys()] })).catch(() => null);
+    channel.postMessage({ from: 'brain', reqId: data.reqId, ok: !!engines, engines });
+    return;
+  }
   if (data.type === 'status' || data.type === 'dashboard') await flushActivity();
   if (data.type === 'status') {
     channel.postMessage({ from: 'brain', reqId: data.reqId, ok: true, stats: runtimeStatus() });

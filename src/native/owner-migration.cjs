@@ -121,7 +121,7 @@ class OwnerMigration {
     }
     const stage = fs.mkdtempSync(path.join(this.accountTransfers,'.stage-'));
     try {
-      for (const entry of ['home','config','data','state','anchors','companion-usage','activity','components']) {
+      for (const entry of ['home','config','data','state','anchors','companion-usage','activity','components','local']) {
         const source = path.join(this.ownerRoot,entry);
         if (directory(source)) copyTree(source,path.join(stage,entry));
       }
