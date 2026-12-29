@@ -50,7 +50,7 @@
 
 ### 请求和工具契约
 
-- 保留 `bridge/upload`、`bridge/prepare`、`bridge/retrieve`、`runtime/settle-usage` 和现有公开工具参数。内部返回 `request? / receipt / state / ranges / blocks / context / nudgeOutcome / growthThreshold / usageRequestId?`。通用 `binding` 在外层兼容现有 `nativeSessionId` 字段，增加可信的引擎代次和视图版本。模型不能提供会话、路径或待写入的引擎名。
+- 保留 `bridge/upload`、`bridge/prepare`、`bridge/retrieve`、`runtime/settle-usage` 和现有公开工具参数。内部返回 `request? / receipt / state / ranges / blocks / context / nudgeOutcome / growthThreshold / usageRequestId?`。通用 `binding` 在外层兼容现有 `nativeSessionId` 字段，增加可信的引擎代次和视图版本。本地路径的 `request` 以改动项加原请求下标区间传回，由主进程还原，避免长对话超过宿主对单行输出的限制。模型不能提供会话、路径或待写入的引擎名。
 - `compress.content` 兼容现有 JSON 数组和 `startId/endId`、`startRef/endRef` 两种拼写，允许 `topic`。兼容上游的区间标题行加摘要正文时，使用专门解析器，禁止执行历史工具代码。`m…` 端点选消息，`b…` 端点选活跃块。未知引用、跨代、倒序、混合端点和没有可折叠内容的请求不触发写入。
 - 保持当前工具绑定策略。只识别明确归属本插件的 `compress` 调用，不把其他工具参数当摘要。摘要须中立记录历史事实、未完成目标、约束、关键值和来源引用，避免把历史用户要求描述为实时指令。提示中不声明未注册的 `acp_status`。
 - 主进程保留视图有效期、内容上限和只读工具白名单。同一视图仅接受一批摘要，相同提交幂等返回 `pending`，不同批次不得覆盖原批。模型可在一次调用中给出多段。
@@ -72,9 +72,9 @@
 
 参考 [turn-anchors.ts](https://github.com/ranxianglei/billion-context/blob/8faf5d9ba6f651ca534fa37c7ebbd86aaf077224/kernel/src/turn-anchors.ts)、[recommend.ts](https://github.com/ranxianglei/billion-context/blob/8faf5d9ba6f651ca534fa37c7ebbd86aaf077224/kernel/src/recommend.ts)、[unit-projection.ts](https://github.com/ranxianglei/billion-context/blob/8faf5d9ba6f651ca534fa37c7ebbd86aaf077224/kernel/src/unit-projection.ts) 和 [turn-integrity.ts](https://github.com/ranxianglei/billion-context/blob/8faf5d9ba6f651ca534fa37c7ebbd86aaf077224/kernel/src/turn-integrity.ts)。
 
-1. 取最近 3 条可见消息与从尾部累计 5,000 Token 所覆盖消息的**并集**。最近条数保护开启时再保留最后一条有效用户要求。系统指令、开发者约束、未闭合调用、签名内容和无法无损恢复的媒体不进入候选。
+1. 取最近 3 条可见消息与从尾部累计 5,000 Token 所覆盖消息的**并集**。最近条数保护开启时再保留最后一条有效用户要求。系统指令、开发者约束、会话开头的项目指令、未闭合调用和无法无损恢复的媒体不进入候选。带签名的推理不能单独取舍，只能与它引出的全部正文、调用和结果一起折叠或一起保留，保留时逐字节不动。
 2. `turnAligned` 按上游默认关闭。开启后跳过已覆盖项、合成摘要和宿主注入项，按最近可见前项分类。会话起始或助手工作结束后的用户消息切断范围；紧随调用、结果或其他用户消息的补充指令只在覆盖集内留空，不切断整段。单条超过 8,000 估算 Token 时不额外享受轮次保护，其他保护仍有效。工具结果即使通过 `user` 角色承载也不能当作用户指令。
-3. 从连续区间构造候选，保留内部受保护的空洞。对调用、结果及相关推理做配对检查。若保留调用会丢失其推理，或调用与结果会分离，则从覆盖集中撤回受影响项。两段助手回复可能因此连在一起时保留必要的分隔消息。反复检查到集合不再变化，无法安全分离就拒绝该候选。
+3. 从连续区间构造候选，保留内部受保护的空洞。对调用、结果及相关推理做配对检查。若保留调用会丢失其推理，或调用与结果会分离，则从覆盖集中撤回受影响项。两段助手回复可能因此连在一起时保留必要的分隔消息。反复检查到集合不再变化，无法安全分离就拒绝该候选。合并多个摘要块时，只剩第一个位置有摘要，其余位置原先隔开的两段助手回复同样不能相连。
 4. 用相同的 `project(view, range, policy)` 返回有效序号、被保留项、子块、字符数、Token 数和拒绝原因。提交时重算并核对 A 中的有效集合，不接受因 B 新增尾部而扩大范围。批内按可见顺序处理，禁止相交、重复消费及部分覆盖已有块。对跨层混合块优先拆成同层建议，提交时不替模型拆写摘要。
 
 ### 4.2 阈值与分层决策
@@ -103,6 +103,7 @@
 
 - T1 从有效消息产生，T2 消费同层 T1 块，T3 消费同层 T2 块。父块覆盖集合为直接原文与子块覆盖的精确并集，仅合并相邻或相交的段，保留所有空洞。子块转为非活跃，保留来源关系和原文，限制循环引用。
 - 参考 [fold delta](https://github.com/ranxianglei/billion-context/blob/8faf5d9ba6f651ca534fa37c7ebbd86aaf077224/kernel/src/compress.ts#L1304)。生成 `{insertBlocks, deactivateBlockIds, coveredRanges, retainedSeqs}`，仅显式覆盖的原文退出模型视图。按第一个安全插入点渲染一次摘要，保持其他项顺序。绝不按“本轮没见到”推断内容已被折叠。
+- 协议适配器还要满足服务端对消息位置的要求，不满足时整个请求会被拒绝。Anthropic 历史中的 `system` 消息只能在用户消息之后、助手消息之前或数组末尾，后续助手消息被折叠时，把它原样后移到下一条保留的助手消息之前。Responses 不允许两个 `configuration_update` 相邻。Vertex 不接受工具结果之后的普通文本，提醒要放在结果之前，经 Google 提供的 Claude 模型则相反。规则来源见[上游协议契约](https://github.com/ranxianglei/billion-context/blob/v0.1.219/tests/wire-contract-fakes.ts)。
 - 协议适配器先校验渲染后的角色、调用与结果、系统提示、工具目录、签名及多模态片段。保留真实工具调用及其回执关系，避免把历史 `compress` 参数再渲染成额外摘要。助手标签沿用现有迁移策略。用户原文本身含有类似标签时必须可原样恢复。
 - `search_context` 搜索活跃块的摘要及其下原文，返回当前可读块号。`decompress` 沿子块关系按原始序号去重、分页，沿用 8,000 / 10,000 字符限制、`find/offset/nextOffset` 和 Unicode 边界。只允许当前绑定读取，禁止模型指定文件或其他会话。取回内容作为普通工具结果追加，不改变块活性。
 

@@ -2,9 +2,9 @@
   "schemaVersion": 3,
   "id": "billion-candy",
   "name": "billion-context",
-  "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
-  "whenToUse": "Submit native Bili compression summaries, search or restore folded original text in the current authorized conversation, or check billion-context compression status.",
-  "version": "0.3.15",
+  "description": "Summarizes earlier messages so long chats send less to the model. Works in authorized companion main chats and individually enabled tasks, and keeps your original history.",
+  "whenToUse": "Submit context compression summaries after a notice in the request, search or restore folded original text in the current authorized conversation, or check billion-context compression status.",
+  "version": "0.4.0",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "压缩后，模型现在可以自己找回之前的准确细节，例如报错原文、参数或当时的决定，不用再请你翻聊天记录。\n新增「搜索已折叠内容」和「恢复原文」两个工具，只能查询当前会话，不改变已有的压缩结果。恢复的原文每次最多返回 1 万字符，较长时分页读取。\n支持范围与自动压缩相同：伙伴主对话授权后可用，独立任务需在「任务插件」中选中。Cindy 压缩过对话，或切换到使用不同接口格式的模型后，只能查询之后新折叠的内容。",
+  "releaseNotes": "新增本地引擎。它是插件自带的压缩方式，可以在插件设置的「会话」页为单个会话选用，其他会话照常使用 Bili。\n本地引擎会保留最近的消息和你最新的要求，把较早的内容分段写成摘要，再逐级合并。提示词比 Bili 短，占用的上下文更少。折叠的原文保存在本机，模型仍可用「搜索已折叠内容」和「恢复原文」找回。\n两个引擎的压缩记录互不相通，切换后会从完整对话重新开始。本地引擎出错时会自动恢复使用 Bili，对话不会中断。\n压缩配置新增 turnAligned 选项，仅对本地引擎有效，开启后每轮开头的用户消息会始终保留原文。",
   "mcpApps": {
     "ui": {
       "resources": [
@@ -113,14 +113,14 @@
     },
     {
       "name": "compress",
-      "description": "Submit a model-written summary for native Bili context compression using the offered message refs. Returns pending and applies on the next authorized request in the same conversation if its history is unchanged.",
+      "description": "Submit model-written summaries that replace the offered message ranges in later requests. Returns pending and applies on the next authorized request in the same conversation if its history is unchanged. The chat history stays as it is.",
       "parameters": {
         "type": "object",
         "properties": {
           "content": {
             "type": "string",
             "title": "Compression summary",
-            "description": "JSON summary payload referencing the currently offered Bili message IDs."
+            "description": "JSON array of ranges and summaries, using the refs offered in the current request."
           }
         },
         "required": [
@@ -130,7 +130,7 @@
     },
     {
       "name": "search_context",
-      "description": "Search the parts of the current conversation that Bili has folded, in both the summaries and the original text. Returns block IDs and short excerpts. Read-only and limited to this conversation.",
+      "description": "Search the folded parts of the current conversation, in both the summaries and the original text. Returns block IDs and short excerpts. Read-only and limited to this conversation.",
       "parameters": {
         "type": "object",
         "properties": {

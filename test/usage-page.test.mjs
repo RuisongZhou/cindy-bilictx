@@ -120,6 +120,15 @@ for (const [locale,theme,inputLabel,savedLabel,unavailable] of [
       details={compression:{state:'available'}};
       await refresh();
       assert.equal(nodes.get('context-note').dataset.state,'success');
+      // The same notes name the local engine in a chat that uses it.
+      const other=locale==='zh-CN'?/本地引擎/:/local engine/i;
+      for(const compression of [{state:'available'},...['oversized','failed','unconfirmed','no-gateway'].map(reason=>({state:'unavailable',reason}))]){
+        details={engine:'local',context:{used:40,limit:100,percent:40,source:'local',compressed:9000},compression,compaction:{state:'idle'}};
+        await refresh();
+        for(const id of ['context-note','recent-label','source-pill'])assert.doesNotMatch(nodes.get(id).textContent,/Bili/);
+        assert.match(nodes.get('source-pill').textContent,other);
+        assert.match(nodes.get('recent-label').textContent,other);
+      }
       details={compression:{state:'waiting'}};
       await refresh();
       assert.equal(nodes.get('source-pill').hidden,true);

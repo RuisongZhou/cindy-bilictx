@@ -1,12 +1,13 @@
 # billion-context
 
-面向 [Cindy](https://github.com/makecindy/cindy) 伙伴主对话和单独启用的任务的原生 [`billion-context`](https://github.com/ranxianglei/billion-context)（Bili）上下文压缩插件。
+面向 [Cindy](https://github.com/makecindy/cindy) 伙伴主对话和单独启用的任务的上下文压缩插件，默认使用原生 [`billion-context`](https://github.com/ranxianglei/billion-context)（Bili），也可以为单个会话改用插件自带的本地引擎。
 
-billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与本地配置，由当前对话模型自主生成摘要并折叠较早上下文。授权通过 Cindy 的「主对话插件」或「任务插件」完成。完整聊天原文保留，无需额外的摘要模型，模型凭据也不会交给插件。
+两种引擎都由当前对话模型生成摘要并折叠较早上下文。Bili 路径直接复用上游原生 `compress` 流程与本地配置。授权通过 Cindy 的「主对话插件」或「任务插件」完成。完整聊天原文保留，无需额外的摘要模型，模型凭据也不会交给插件。
 
 ## 核心特性
 
 - **原生 Bili 压缩流程**：直接复用锁定的上游 `billion-context` 引擎与原生 `compress` 工具机制，不引入额外的摘要模型调用或第二套模型配置。
+- **本地引擎（按会话选择）**：插件自带的独立实现，支持同样的四种接口格式、三级压缩、搜索和原文恢复。默认不启用，出错时该会话自动恢复 Bili。
 - **按伙伴或任务授权**：主对话和委派任务分开授权，普通任务可在各自的「任务插件」中单独启用。
 - **主对话上下文状态**：本机桌面伙伴主对话的输入框下显示上下文用量估算、当前模型的窗口上限、累计压缩量、本轮 Bili 处理耗时和模型上报的 token 用量。
 - **完整保留原文**：压缩仅作用于发往模型的上下文视图，Cindy 聊天记录与 Bili 本地状态均完整保留原文。
@@ -41,6 +42,17 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 - **压缩之后**：历史已改写，Bili 新建会话并重新开始折叠。
 - **结果判断**：Claude Code 的 `/compact` 只返回已受理，插件等回合结束后再读一次用量，用量下降才显示「已压缩」。此时的读数不含系统提示和工具声明，0.3.7 起不再显示为压缩后的用量。
 - **远程压缩**：0.3.13 起，在 Cindy 0.1.212-beta 或更新版本中，可以从另一台电脑的小窗压缩。请求经 `control_session` 发往执行端，每次确认只发送一次。没有收到执行端的明确答复时记为 `unconfirmed`，不自动重发。0.3.14 起，执行端连续约 1 分钟没有任何响应也按此处理，不再等满 Cindy 的 11 分钟上限。压缩后的用量以压缩前最后一条用户消息为界，等更新的消息出现才恢复显示，只比较执行端自己的时间。压缩期间排队的消息开始执行，即视为压缩已结束。更早版本的 Cindy 请在执行端操作，或在对话中发送 `/new`。
+
+### 本地引擎
+
+0.4.0 起，可以在插件设置的「会话」页为单个会话选择「本地引擎」，从下一条消息起生效，随时可以换回。会话须先发送过一次请求。切换前会在独立线程中完成一次合成对话的折叠、恢复和数据库检查，通过后才保存选择。
+
+- **折叠规则**：工具调用、结果和对应的推理作为整体处理。最近 3 条消息与末尾 5,000 Token、最新的用户要求、系统与项目指令、未完成的调用和图片保留。`turnAligned: true` 时，每轮开头的用户消息也保留，摘要不跨轮。
+- **提交与确认**：模型仍通过 `compress` 提交摘要。下一次请求送出后，插件确认并一次性写入数据库，之后才计入统计。
+- **存储**：折叠部分的原文、摘要和计数保存在账号目录的 `local/v1/state.sqlite`，使用 Node 内置的 `node:sqlite`。它不进入 Bili 组件的检查点，迁移到市场版时随账号一起校验和导入。
+- **回退**：启动、读写或完整性错误会让该会话恢复 Bili，单次处理错误连续 3 次后恢复。出错的请求原样放行，不在同一请求中改用另一引擎。
+- **数据分开**：两个引擎的块编号、待提交摘要、搜索结果和用量互不相通。换回 Bili 时，只有旧前缀未变才继续使用原有折叠。
+- **统计**：「总览」单独显示本地引擎的数据。没有单次请求回执时不显示净省 Token，报价不全时不显示金额。
 
 ### 找回折叠内容
 
@@ -103,7 +115,7 @@ Bili 的提示要求在切换模型后先调用 `acp_status`，而插件没有�
 2. **选择生效范围**：在伙伴的 **主对话插件** 和 **委派任务插件** 中分别授权 **billion-context**。普通任务可在任务菜单的 **任务插件** 中单独启用。
 3. **调整压缩配置（可选）**：在 `~/.config/billion-candy/compress.jsonc` 中直接填写压缩选项，设置了 `XDG_CONFIG_HOME` 时以该目录为准。例如 `{"nudgeGrowthTokens": 12000, "preserveRecentMessages": 8}`。
    - 未创建文件时使用上游默认值。修改后在后台进程重启时生效。无效配置会使 Bili 跳过处理，Cindy 照常发送请求。
-   - 如需沿用原有设置，请手动复制需要的阈值、保留轮数等选项。文件只接受支持的压缩字段，不接受外层 `compress`、`providers`、凭据或 `externalSummary`。插件不会打开独立 Bili 的 `billion-context.json`。
+   - 如需沿用原有设置，请手动复制需要的阈值、保留轮数等选项。文件只接受支持的压缩字段，不接受外层 `compress`、`providers`、凭据或 `externalSummary`。`turnAligned` 只对本地引擎有效，传给 Bili 前会去掉。`messageTimestamps: true` 时不能使用本地引擎。插件不会打开独立 Bili 的 `billion-context.json`。
 4. **管理组件版本**：在 Cindy 插件设置页点击「检查更新」。本插件包已包含最新稳定版时，可点击「更新到 v…」切换引擎。上游有更新的版本时，先更新 Cindy 插件包。旧引擎可在「本地版本管理」中恢复。
 
 > 如本机另行安装了独立 Bili CLI，`bili update` 仅作用于独立 CLI，不会替换本插件内置的 Bili 组件；使用本插件无需单独安装 Bili CLI。
@@ -156,9 +168,10 @@ cindy-bilictx/
 │   ├── settings.{html,css,js} # 插件设置页（引擎状态、更新检查与本地版本管理）
 │   ├── locales/             # 清单与工具文案本地化（en / zh-CN）
 │   └── README*.md           # 插件详情页中英文介绍
-├── src/native/              # 原生上游引擎适配、独立组件管理与私有 stdio worker
+├── src/native/              # 私有 stdio worker、引擎选择、Bili 适配与独立组件管理
+├── src/compression/         # 本地引擎：协议、历史、投影、策略、折叠、存储与读回
 ├── scripts/                 # 构建脚本、独立组件打包与上游更新器
-├── test/                    # 原生折叠、隔离边界、版本切换、恢复与更新集成测试
+├── test/                    # 两种引擎的折叠、隔离边界、版本切换、恢复与更新测试
 ├── upstream/billion-context/# 唯一上游源码子模块
 ├── upstream.lock.json       # 上游版本与精确 commit 锁定文件
 └── .github/workflows/       # 每日自动检查上游发行版并发起 PR 的工作流
@@ -198,4 +211,4 @@ npm run component:build -- --upstream /path/to/billion-context --out /path/to/co
 
 ## 上游与许可
 
-本插件基于开源项目 [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 构建，未修改上游源码逻辑。执行 `npm run build` 或 `npm run component:build` 时会自动将上游 `billion-context` 与 `acp-kernel` 的许可证文件打包至组件目录的 `licenses/` 中。
+本插件使用开源项目 [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 及其内核 [`acp-kernel`](https://github.com/ranxianglei/acp-kernel)，未修改上游源码逻辑。本地引擎为独立实现，提醒时机、分层策略和协议约束参考了上游公开源码。执行 `npm run build` 或 `npm run component:build` 时会自动将上游 `billion-context` 与 `acp-kernel` 的许可证文件打包至组件目录的 `licenses/` 中。

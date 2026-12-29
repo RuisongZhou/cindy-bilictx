@@ -735,6 +735,12 @@
       : `This companion runs on ${computer || 'another computer'}. Check Bili’s status and past compressions there.`;
   }
 
+  // The notes are written for Bili. A chat on the local engine names that one.
+  function forEngine(zh, text) {
+    if (details?.engine !== 'local') return text;
+    return zh ? text.replace(/ ?Bili ?/g, '本地引擎') : text.replace(/(^\s*|[.!?] )Bili/g, '$1The local engine').replace(/Bili/g, 'the local engine');
+  }
+
   // Name what stopped Bili from handling the last request.
   function unavailableNote(zh, reason, manual) {
     // Large images reach this limit as well, even in a short chat.
@@ -750,6 +756,7 @@
     // These affect one request only. The next message tries again by itself.
     if (reason === 'deadline') return zh ? 'Bili 处理上一次请求时超时，下次发消息会自动重试。' : 'Bili ran out of time on the last request. It will try again with your next message.';
     if (reason === 'failed') return zh ? 'Bili 处理上一次请求时出错，下次发消息会自动重试。' : 'Bili could not process the last request. It will try again with your next message.';
+    if (reason === 'unconfirmed') return zh ? '上一次压缩没有得到确认，下次发消息会从已保存的内容继续。' : 'The last compression was not confirmed. Your next message continues from what was saved.';
     return (notes[reason] ?? (zh ? 'Bili 暂时无法自动压缩这个对话。' : 'Bili cannot compress this chat automatically right now.')) + manual;
   }
 
@@ -790,7 +797,7 @@
     set('compact-explanation', (known(used) ? (zh ? `当前约 ${format(used)} tok。` : `About ${format(used)} tok in use. `) : '') + (zh
       ? '较早的对话会总结成摘要，模型可能会忘记部分细节。你的聊天记录不会改变。'
       : 'Earlier messages become a summary, so the model may forget some details. Your chat history stays intact.') +
-      (folded ? (zh ? '之后 Bili 会继续自动压缩。' : ' Bili will keep compressing automatically afterwards.') : ''));
+      (folded ? (forEngine(zh, zh ? '之后 Bili 会继续自动压缩。' : ' Bili will keep compressing automatically afterwards.')) : ''));
     const button = find('compact-button');
     button.textContent = running ? (zh ? '压缩中…' : 'Compacting…') : (zh ? '压缩上下文' : 'Compact context');
     button.disabled = running || busy === true;
@@ -840,6 +847,9 @@
       } else if (source === 'bili') {
         sourcePill.textContent = zh ? 'Bili 估算' : 'Bili estimate';
         sourcePill.hidden = false;
+      } else if (source === 'local') {
+        sourcePill.textContent = zh ? '本地引擎估算' : 'Local engine estimate';
+        sourcePill.hidden = false;
       } else if (fromLastRequest) {
         sourcePill.textContent = fromInput ? (zh ? '输入估算' : 'Input estimate')
           : (zh ? '上次请求估算' : 'Last request estimate');
@@ -863,11 +873,11 @@
       set('remaining-label', zh ? '剩余' : 'left');
       // The rounded card keeps the exact figures within reach.
       find('capacity').title = [known(used) ? `${approx}${number.format(used)}${known(limit) ? ' / ' + number.format(limit) : ''} tok` : '',
-        known(processingMs) ? `Bili ${processingMs < 1000 ? `${Math.round(processingMs)} ms` : `${(processingMs / 1000).toFixed(2)} s`}` : ''].filter(Boolean).join(' · ');
+        known(processingMs) ? `${forEngine(zh, 'Bili')} ${processingMs < 1000 ? `${Math.round(processingMs)} ms` : `${(processingMs / 1000).toFixed(2)} s`}` : ''].filter(Boolean).join(' · ');
       renderCompaction(zh, used, compact.format, recentFolds.length > 0, percent);
       find('recent').hidden = !recentFolds.length && !(compressed > 0);
       find('folds').hidden = !recentFolds.length;
-      set('recent-label', zh ? 'Bili 自动压缩记录' : 'Compressed by Bili');
+      set('recent-label', forEngine(zh, zh ? 'Bili 自动压缩记录' : 'Compressed by Bili'));
       set('compressed', compressed > 0 ? (zh ? `累计 ${compact.format(compressed)} tok` : `${compact.format(compressed)} tok in total`) : '');
       const clock = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' });
       find('folds').replaceChildren(...recentFolds.map(({ at, originalTokens, summaryTokens }) => {
@@ -914,7 +924,7 @@
       }
       const usageNote = !known(used) && !['compacting', 'compacted'].includes(compression?.reason) ? historyNote || (['unavailable', 'remote'].includes(compression?.state)
         ? (zh ? '暂时没有用量数据。' : 'No usage data yet.') : '') : '';
-      const noteText = failed ? unavailable : loading ? waiting : [usageNote, compressionNote].filter(Boolean).join(zh ? '' : ' ');
+      const noteText = failed ? unavailable : loading ? waiting : [usageNote, forEngine(zh, compressionNote)].filter(Boolean).join(zh ? '' : ' ');
       noteEl.textContent = noteText;
       noteEl.dataset.state = failed ? 'error' : loading ? 'loading' : compression?.state === 'available' ? 'success'
         : compression?.state === 'unavailable' && compression.reason !== 'compacted' ? 'warning' : '';

@@ -13,7 +13,7 @@
 | 提交与持久化 | 下文 C 组 | 控制时钟、写入顺序和中断点，检查裁决次数、提交次数、重启后的版本及可读内容。 |
 | 协议与宿主 | 下文 W、E 组 | 对真实协议副本检查结构和敏感字段。另在授权的 Cindy 会话里检查模型确实使用工具及后续可恢复性。 |
 
-新增自动测试文件宜放在 `test/` 顶层，按 `compression-policy.test.mjs`、`compression-projection.test.mjs`、`compression-commit.test.mjs`、`compression-wire.test.mjs` 拆分，沿用 `node --test test/*.test.mjs`。固定快照只作可选的离线对照，日常 CI 直接读取向量，不依赖未发布的上游提交。
+自动测试放在 `test/` 顶层，按 `compression-policy.test.mjs`、`compression-projection.test.mjs`、`compression-commit.test.mjs`、`compression-wire.test.mjs`、`compression-host.test.mjs` 拆分，沿用 `node --test test/*.test.mjs`。`compression-fixtures.mjs` 用同一组步骤生成四种协议的对话，第 n 步就是引用 n，答案不经过被测代码。`compression-random.test.mjs` 用固定种子生成随机对话和随机范围，逐项核对保留内容、顺序、原文找回，并用锁定版本的上游协议契约校验器检查出站请求。固定快照只作可选的离线对照，日常 CI 直接读取向量，不依赖未发布的上游提交。
 
 ## 2. P 组 · 提醒决策
 

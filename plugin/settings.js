@@ -16,9 +16,10 @@ const strings = {
       deadline:'时间不够，原样发送', retained:'含单独存放的内容，原样发送', oversized:'内容过大，原样发送', failed:'处理失败，原样发送',
       'no-gateway':'没找到压缩工具，原样发送', 'unsupported-body':'请求格式不支持，原样发送', identity:'无法确认插件实例',
       disabled:'引擎未提供压缩工具', 'no-range':'暂时不用压缩', eligible:'有内容可压缩', nudged:'已提醒模型压缩', compacting:'引擎正在压缩', folded:'已使用压缩内容',
+      unconfirmed:'压缩结果未确认，下次重新开始',
     },
     received: '已检查的请求',
-    transforms: '交给 Bili 整理',
+    transforms: '整理后发送',
     errors: '失败后原样发送',
     activitySummary: (n, errors) => `${n} 次请求${errors ? ` · ${errors} 次失败` : ''}`,
     welcomeTitle: '三步开始使用',
@@ -63,7 +64,7 @@ const strings = {
     sessionTokensSaved: '已压缩原文 Token',
     contextUpper: '上下文最多约',
     measuredTitle: '伙伴用量',
-    measuredScope: '本机用过 Bili 的伙伴主对话，包含开启前的历史。',
+    measuredScope: '本机用过本插件的伙伴主对话，包含开启前的历史。',
     measuredLoading: '正在读取用量…',
     measuredFailed: '用量记录不完整，暂不显示合计。',
     measuredEmpty: '还没有主对话用量。',
@@ -98,13 +99,35 @@ const strings = {
     foldCounts: '原文 → 摘要',
     states: {
       received: '已检查', prepared: '已就绪', folded: '已压缩',
-      'disabled-by-bili': '压缩已关闭', oversized: '内容过大，原样发送', bypassed: '处理失败，原样发送',
+      'disabled-by-bili': '压缩已关闭', disabled: '压缩已关闭', 'draft-pending': '上次结果未确认，原样发送',
+      'engine-local': '已改用本地引擎', 'engine-bili': '已改用 Bili', 'engine-failed': '没能切换引擎', 'engine-fallback': '本地引擎异常，已恢复 Bili',
+      oversized: '内容过大，原样发送', bypassed: '处理失败，原样发送',
       'maintenance-failed': '版本操作失败', 'update-component': '已更新引擎',
       'rollback-component': '已执行版本恢复', 'remove-component': '已移除本地版本',
       'export-local-state': '已准备迁移快照', 'import-local-state': '已导入开发版状态',
       'compaction-completed': '引擎已压缩上下文', 'compaction-ended': '引擎压缩已结束', 'compaction-noop': '无需压缩上下文',
       'compaction-failed': '引擎压缩未完成', 'compaction-unconfirmed': '引擎压缩结果未确认',
     },
+    engineTitle: '压缩引擎',
+    engineHint: '默认使用 Bili。可以为单个会话改用本地引擎，从下一条消息起生效。两个引擎的压缩记录互不相通，切换后会从完整对话重新开始。',
+    engineNames: {bili:'Bili（默认）', local:'本地引擎'},
+    engineSelect: name => `${name} 的压缩引擎`,
+    engineSwitching: '正在检查并切换…',
+    engineSwitched: (name, engine) => `${name} 已改用${engine === 'local' ? '本地引擎' : ' Bili'}，发送下一条消息后生效。`,
+    engineUnchanged: (name, reason) => `没能切换 ${name}：${reason}仍在使用原来的引擎。`,
+    engineFallback: reason => `本地引擎已停用，这个会话已恢复使用 Bili。${reason}`,
+    engineReasons: {
+      storage:'本地引擎无法读写数据，请检查磁盘空间。', 'storage-unavailable':'当前 Cindy 不提供本地引擎需要的数据库功能。', integrity:'本地引擎的数据不完整，重新选择后会从头开始。',
+      'option-messageTimestamps':'压缩配置开启了 messageTimestamps，本地引擎不支持。', probe:'启动检查没有通过。', session:'找不到这个会话，请先发一条消息。', busy:'正在更新版本，请稍后再试。',
+      other:'运行时出错。',
+    },
+    engineSummary: (blocks, tokens) => `已压缩 ${blocks} 段，覆盖约 ${tokens} Token`,
+    engineMore: n => `还有 ${n} 个会话，可用上方搜索查找。`,
+    localTitle: '本地引擎',
+    localScope: '只统计改用本地引擎的会话，与上面的 Bili 数据分开。',
+    localMetrics: {sessions:'会话', folds:'压缩段数', folded:'当前覆盖原文 Token', net:'净省 Token', payback:'净省费用'},
+    localPending: '覆盖量是估算值。收到压缩后的单次请求用量后，才会计算净省。',
+    localMeasured: (n, priced) => `已核实 ${n} 次请求${priced < n ? `，其中 ${n - priced} 次缺少报价，不计算费用` : ''}。`,
     title: 'Bili 引擎',
     check: '检查更新',
     checkingBtn: '检查中…',
@@ -169,7 +192,7 @@ const strings = {
     refresh: 'Refresh',
     activityTitle: 'Activity details',
     received: 'Requests checked',
-    transforms: 'Handled by Bili',
+    transforms: 'Prepared by the plugin',
     errors: 'Failed, sent unchanged',
     activitySummary: (n, errors) => `Requests ${n}${errors ? ` · Failed ${errors}` : ''}`,
     welcomeTitle: 'Get started in three steps',
@@ -222,9 +245,10 @@ const strings = {
       deadline:'Not enough time, sent unchanged', retained:'Content stored separately, sent unchanged', oversized:'Too large, sent unchanged', failed:'Failed, sent unchanged',
       'no-gateway':'Compression tool not found, sent unchanged', 'unsupported-body':'Unsupported format, sent unchanged', identity:'Unknown plugin instance',
       disabled:'Compression tool unavailable', 'no-range':'Nothing to compress yet', eligible:'Content can be compressed', nudged:'Model reminded to compress', compacting:'Engine is compacting', folded:'Compressed content used',
+      unconfirmed:'Compression unconfirmed, starting over next time',
     },
     measuredTitle: 'Companion usage',
-    measuredScope: 'Companion chats on this computer that have used Bili, including earlier turns.',
+    measuredScope: 'Companion chats on this computer that have used this plugin, including earlier turns.',
     measuredLoading: 'Loading usage…',
     measuredFailed: 'Totals are hidden because usage records are incomplete.',
     measuredEmpty: 'No companion usage yet.',
@@ -260,13 +284,35 @@ const strings = {
     foldCounts: 'Original → summary',
     states: {
       received: 'Checked', prepared: 'Ready', folded: 'Compressed',
-      'disabled-by-bili': 'Compression disabled', oversized: 'Too large, sent unchanged',
+      'disabled-by-bili': 'Compression disabled', disabled: 'Compression disabled', 'draft-pending': 'Last result unconfirmed, sent unchanged',
+      'engine-local': 'Switched to the local engine', 'engine-bili': 'Switched to Bili', 'engine-failed': 'Engine not switched', 'engine-fallback': 'Local engine failed, back on Bili',
+      oversized: 'Too large, sent unchanged',
       bypassed: 'Failed, sent unchanged', 'maintenance-failed': 'Version operation failed',
       'update-component': 'Engine updated', 'rollback-component': 'Version restore requested', 'remove-component': 'Local version removed',
       'export-local-state': 'Migration snapshot prepared', 'import-local-state': 'Development data imported',
       'compaction-completed': 'Engine compacted the context', 'compaction-ended': 'Engine compaction ended', 'compaction-noop': 'Nothing to compact',
       'compaction-failed': 'Engine compaction failed', 'compaction-unconfirmed': 'Engine compaction result unconfirmed',
     },
+    engineTitle: 'Compression engine',
+    engineHint: 'Bili is the default. You can switch a single session to the local engine, starting with your next message. The two engines do not share compressed content, so a switch starts again from the full chat.',
+    engineNames: {bili:'Bili (default)', local:'Local engine'},
+    engineSelect: name => `Compression engine for ${name}`,
+    engineSwitching: 'Checking and switching…',
+    engineSwitched: (name, engine) => `${name} now uses ${engine === 'local' ? 'the local engine' : 'Bili'}, starting with your next message.`,
+    engineUnchanged: (name, reason) => `${name} could not be switched. ${reason} The previous engine stays in use.`,
+    engineFallback: reason => `The local engine was turned off and this session is back on Bili. ${reason}`,
+    engineReasons: {
+      storage:'The local engine cannot read or write its data. Check the free disk space.', 'storage-unavailable':'This version of Cindy lacks the database support the local engine needs.', integrity:'The local engine’s data is incomplete. Selecting it again starts afresh.',
+      'option-messageTimestamps':'Your compression settings enable messageTimestamps, which the local engine does not support.', probe:'The startup check failed.', session:'This session was not found. Send a message in it first.', busy:'A version change is in progress. Try again shortly.',
+      other:'It ran into an error.',
+    },
+    engineSummary: (blocks, tokens) => `Compressed sections ${blocks} · about ${tokens} tokens covered`,
+    engineMore: n => `${n} more sessions. Use the search box to find them.`,
+    localTitle: 'Local engine',
+    localScope: 'Covers only sessions that use the local engine, separate from the Bili figures above.',
+    localMetrics: {sessions:'Local sessions', folds:'Compressed sections', folded:'Source tokens now covered', net:'Net tokens saved locally', payback:'Local net cost savings'},
+    localPending: 'Covered tokens are an estimate. Net savings appear after usage for a single compressed request arrives.',
+    localMeasured: (n, priced) => `Verified requests ${n}${priced < n ? ` · missing rates for ${n - priced}, so no cost is shown` : ''}.`,
     title: 'Bili Engine',
     check: 'Check for updates',
     checkingBtn: 'Checking…',
@@ -337,6 +383,12 @@ const STATE_TONES = {
   bypassed: 'badge-danger',
   'maintenance-failed': 'badge-danger',
   'remove-component': 'badge-neutral',
+  'engine-local': 'badge-success',
+  'engine-bili': 'badge-success',
+  'engine-failed': 'badge-danger',
+  'engine-fallback': 'badge-warning',
+  'draft-pending': 'badge-warning',
+  disabled: 'badge-warning',
   'compaction-completed': 'badge-success',
   'compaction-failed': 'badge-danger',
   'compaction-unconfirmed': 'badge-warning',
@@ -848,6 +900,93 @@ async function init() {
   prev.addEventListener('click', () => { nativePage--; void refreshNativeSessions(); });
   next.addEventListener('click', () => { nativePage++; void refreshNativeSessions(); });
 
+  // Switching an engine affects one chat only and never happens by itself.
+  const engineList = document.querySelector('#engine-list');
+  const engineNotice = document.querySelector('#engine-notice');
+  const engineRows = 8;
+  let engineChats = [], engineStates = {}, switching = false;
+  const engineReason = code => labels.engineReasons[code] ?? labels.engineReasons.other;
+  function showEngineNotice(text, tone) {
+    engineNotice.textContent = text;
+    engineNotice.dataset.tone = tone;
+    engineNotice.hidden = !text;
+  }
+  async function switchEngine(session, name, select) {
+    const engine = select.value, before = engineStates[session.id];
+    switching = true;
+    showEngineNotice(labels.engineSwitching, 'info');
+    renderEngines();
+    try {
+      const reply = await ask('select-engine', 65000, session.id, { engine });
+      engineStates = { ...engineStates, [session.id]: { ...before, engine: reply.engine ?? before?.engine ?? 'bili', fallback: undefined } };
+      if (reply.ok) showEngineNotice(labels.engineSwitched(name, reply.engine), 'success');
+      else showEngineNotice(labels.engineUnchanged(name, engineReason(reply.error)), 'error');
+    } catch {
+      showEngineNotice(labels.engineUnchanged(name, engineReason('other')), 'error');
+    }
+    switching = false;
+    renderEngines();
+  }
+  function renderEngines() {
+    const term = sessionSearch.value.trim().toLowerCase();
+    const found = engineChats.filter(session => [session.label, session.id, session.model].some(value => value?.toLowerCase().includes(term)));
+    document.querySelector('#engine-choice').hidden = !engineChats.length;
+    engineList.replaceChildren(...found.slice(0, engineRows).map(session => {
+      const row = element('li');
+      const name = session.label || session.id.slice(0, 12), state = engineStates[session.id];
+      const title = element('div', undefined, 'session-title-group');
+      title.append(element('span', name, 'session-name'), element('span', session.kind === 'bot' ? labels.mainChat : labels.task,
+        session.kind === 'bot' ? 'badge badge-info' : 'badge badge-neutral'));
+      const select = element('select', undefined, 'filter filter-select');
+      select.setAttribute('aria-label', labels.engineSelect(name));
+      select.append(...['bili', 'local'].map(engine => {
+        const option = element('option', labels.engineNames[engine]);
+        option.value = engine;
+        return option;
+      }));
+      select.value = state?.engine ?? 'bili';
+      select.disabled = switching;
+      select.addEventListener('change', () => void switchEngine(session, name, select));
+      row.append(title, select);
+      if (state?.fallback) {
+        const note = element('span', labels.engineFallback(engineReason(state.fallback.reason)), 'session-meta');
+        note.dataset.tone = 'warning';
+        row.append(note);
+      } else if (state?.engine === 'local' && state.summary?.blocks) {
+        row.append(element('span', labels.engineSummary(number.format(state.summary.blocks), compact.format(state.summary.compressedTokens)), 'session-meta'));
+      }
+      return row;
+    }));
+    const more = document.querySelector('#engine-more');
+    more.hidden = found.length <= engineRows;
+    more.textContent = labels.engineMore(number.format(found.length - engineRows));
+  }
+  sessionSearch.addEventListener('input', renderEngines);
+  async function refreshEngines() {
+    const reply = await ask('engines', 30000).catch(() => null);
+    if (!reply?.engines || switching) return;
+    engineStates = reply.engines.sessions;
+    renderEngines();
+    renderLocal(reply.engines.overview);
+  }
+
+  // Local figures never mix with Bili's ledger. Savings need a real receipt.
+  function renderLocal(o) {
+    const card = document.querySelector('#local-card');
+    card.hidden = !o?.sessions;
+    if (card.hidden) return;
+    const g = labels.localMetrics, amount = value => Number.isFinite(value) ? compact.format(value) : '—';
+    const balance = o.savedUsd - o.spentUsd;
+    document.querySelector('#local-metrics').replaceChildren(
+      globalTile(g.net, amount(o.net), { span: 'is-half', hero: Number.isFinite(o.net) ? 'is-hero-accent' : '' }),
+      globalTile(g.payback, Number.isFinite(balance) ? '≈ ' + dollars.format(balance) : '—', { span: 'is-half' }),
+      globalTile(g.folded, '≈ ' + amount(o.foldedTokens)),
+      globalTile(g.folds, amount(o.folds)),
+      globalTile(g.sessions, amount(o.sessions)),
+    );
+    document.querySelector('#local-status').textContent = o.receipts ? labels.localMeasured(o.receipts, o.priced) : labels.localPending;
+  }
+
   function renderDashboard(data) {
     const warning = document.querySelector('#history-warning');
     warning.hidden = data.stats.historyAvailable !== false;
@@ -872,6 +1011,9 @@ async function init() {
       number.format(stages.submitted), number.format(stages.applied)) : '';
     document.querySelector('#latest-reason').textContent = labels.reasons[lastReason]
       ? labels.last + ' · ' + labels.reasons[lastReason] : '';
+
+    engineChats = data.sessions;
+    renderEngines();
 
     if (data.stats.engineVersion) {
       overviewVersion.textContent = 'Bili v' + data.stats.engineVersion;
@@ -918,6 +1060,7 @@ async function init() {
       const sub = element('div', undefined, 'session-sub');
       if (session.model) sub.append(element('span', session.model, 'mini-chip'));
       if (session.format) sub.append(element('span', session.format, 'mini-chip'));
+      if (session.engine === 'local') sub.append(element('span', labels.engineNames.local, 'mini-chip'));
       sub.append(time(session.at));
       summary.append(sub);
 
@@ -991,6 +1134,7 @@ async function init() {
     if (tabs[1].getAttribute('aria-selected') === 'true') void refreshNativeSessions();
     if (dashboardLoading) return;
     dashboardLoading = true;
+    void refreshEngines();
     refresh.disabled = true;
     refresh.classList.add('is-spinning');
     dashboardError.hidden = true;

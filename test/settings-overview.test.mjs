@@ -153,3 +153,69 @@ for (const [locale, limited, plain] of [['zh-CN',/查询次数暂时用完.*在 
     assert.match(find('#operation').textContent,plain);
   });
 }
+
+const engineChat={id:'chat-1',label:'Synthetic companion',kind:'bot',model:'fixture',requests:3,at:1_798_000_000_000};
+for (const [locale,names,switched,failed,fallback] of [
+  ['zh-CN',['Bili（默认）','本地引擎'],/已改用本地引擎，发送下一条消息后生效/,/没能切换.*启动检查没有通过.*仍在使用原来的引擎/,/已恢复使用 Bili。.*无法读写数据/],
+  ['en',['Bili (default)','Local engine'],/now uses the local engine, starting with your next message/,/could not be switched.*startup check failed.*previous engine stays/i,/back on Bili.*cannot read or write/],
+]) {
+  test(locale+' settings switch one session at a time and explain a failure or a fallback',async()=>{
+    const answer={ok:true,engine:'local'};
+    const chats=[engineChat,...Array.from({length:9},(_,i)=>({...engineChat,id:'other-'+i,label:'Other '+i,kind:'task'}))];
+    const engines={sessions:{'other-0':{engine:'bili',fallback:{reason:'storage'}},'other-1':{engine:'local',summary:{blocks:3,compressedTokens:52000}}},overview:null};
+    const find=await openSettings(locale,{},undefined,undefined,{stats:{stages:{},received:3},sessions:chats,engines},{'select-engine':answer});
+    const rows=()=>find('#engine-list').children, select=row=>row.children[1];
+    assert.equal(find('#engine-choice').hidden,false);
+    assert.equal(find('#local-card').hidden,true);
+    assert.deepEqual([rows().length,find('#engine-more').hidden],[8,false]);
+    assert.deepEqual(select(rows()[0]).children.map(option=>option.textContent),names);
+    assert.match(select(rows()[0]).attrs['aria-label'],/Synthetic companion/);
+    assert.deepEqual(rows().slice(0,3).map(row=>select(row).value),['bili','bili','local']);
+    assert.match(rows()[1].children[2].textContent,fallback);
+    assert.match(rows()[2].children[2].textContent,/52K/);
+    select(rows()[0]).value='local';
+    select(rows()[0]).change();
+    assert.equal(select(rows()[0]).disabled,true);
+    for (let i=0;i<10;i++) await tick();
+    assert.match(find('#engine-notice').textContent,switched);
+    assert.deepEqual([select(rows()[0]).value,select(rows()[0]).disabled],['local',false]);
+    Object.assign(answer,{ok:false,engine:'bili',error:'probe'});
+    select(rows()[1]).value='local';
+    select(rows()[1]).change();
+    for (let i=0;i<10;i++) await tick();
+    assert.match(find('#engine-notice').textContent,failed);
+    assert.equal(select(rows()[1]).value,'bili');
+    find('#session-search').value='synthetic';
+    find('#session-search').input();
+    assert.equal(rows().length,1);
+  });
+
+  test(locale+' overview keeps local figures apart and claims savings only with a receipt',async()=>{
+    const overview={sessions:2,folds:4,foldedTokens:52000,receipts:0,priced:0};
+    const open=extra=>openSettings(locale,{requests:9},undefined,undefined,{stats:{stages:{},received:3},sessions:[engineChat],engines:{sessions:{},overview:{...overview,...extra}}});
+    const values=find=>find('#local-metrics').children.map(tile=>tile.children[1].textContent);
+    const waiting=await open({});
+    assert.equal(waiting('#local-card').hidden,false);
+    assert.deepEqual(values(waiting),['—','—','≈ 52K','4','2']);
+    const titles=waiting('#local-metrics').children.map(tile=>tile.children[0].textContent);
+    assert.equal(new Set(titles.filter(Boolean)).size,5);
+    const partly=await open({receipts:2,priced:1,net:-300});
+    assert.deepEqual(values(partly).slice(0,2),['-300','—']);
+    const settled=await open({receipts:2,priced:2,net:4000,savedUsd:0.03,spentUsd:0.01});
+    assert.deepEqual(values(settled).slice(0,2),['4K','≈ $0.02']);
+    assert.notEqual(settled('#local-status').textContent,waiting('#local-status').textContent);
+  });
+}
+
+test('both languages define the same settings texts',()=>{
+  const source=script.slice(script.indexOf('const strings = ')+'const strings = '.length,script.indexOf('\nconst STATE_TONES'));
+  const strings=vm.runInNewContext('('+source.trim().replace(/;$/,'')+')');
+  const keys=(value,prefix='')=>value&&typeof value==='object'&&!Array.isArray(value)
+    ?Object.entries(value).flatMap(([key,item])=>keys(item,prefix+'.'+key)):[prefix];
+  assert.deepEqual(keys(strings.zh).sort(),keys(strings.en).sort());
+  // A second key of the same name would silently replace the first.
+  for(const language of source.split(/\n  (?:zh|en): \{\n/).slice(1)){
+    const names=[...language.matchAll(/^    (\w+):/gm)].map(match=>match[1]);
+    assert.deepEqual(names.filter((name,index)=>names.indexOf(name)!==index),[]);
+  }
+});

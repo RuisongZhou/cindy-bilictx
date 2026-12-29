@@ -68,6 +68,13 @@
         <p class="footnote" data-label="billingNote"></p>
       </section>
 
+      <section id="local-card" class="card" aria-labelledby="local-title" hidden>
+        <h3 id="local-title" class="card-title" data-label="localTitle"></h3>
+        <p class="info-hint" data-label="localScope"></p>
+        <dl id="local-metrics" class="global-metrics"></dl>
+        <p id="local-status" class="footnote" role="status"></p>
+      </section>
+
       <section id="usage-card" class="card" aria-labelledby="measured-title">
         <h3 id="measured-title" class="card-title" data-label="measuredTitle"></h3>
         <p class="info-hint" data-label="measuredScope"></p>
@@ -98,6 +105,13 @@
     </section>
 
     <section id="sessions" class="pane" role="tabpanel" aria-labelledby="tab-sessions" tabindex="0" hidden>
+      <section id="engine-choice" class="card" aria-labelledby="engine-choice-title" hidden>
+        <h3 id="engine-choice-title" class="card-title" data-label="engineTitle"></h3>
+        <p class="info-hint" data-label="engineHint"></p>
+        <p id="engine-notice" class="notice engine-notice" role="status" hidden></p>
+        <ul id="engine-list" class="engine-list"></ul>
+        <p id="engine-more" class="footnote" hidden></p>
+      </section>
       <div class="session-filters">
         <div class="search-box">
           <svg class="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">

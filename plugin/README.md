@@ -2,7 +2,7 @@
 
 The longer a chat gets, the more is sent to the model each time. As a chat grows, billion-context (Bili) has the current model summarize the earlier part so less is sent again. Your original Cindy chat history is always kept.
 
-It works in companion main chats and individually enabled tasks, using native compression from upstream `billion-context`.
+It works in companion main chats and individually enabled tasks. Native compression from upstream `billion-context` is the default. You can switch a single session to the plugin's own [local engine](#local-engine).
 
 ## Getting Started
 
@@ -13,6 +13,27 @@ It works in companion main chats and individually enabled tasks, using native co
 The history permission in the installation prompt allows the plugin to read usage saved by Cindy. The control group includes write access. This plugin uses `get_session_runtime` and `get_session_context_window` to read usage and capacity for the bound companion chat, and to give Bili the current model's window in chats you authorized. It calls the `compact` action of `control_session` only after you click and confirm **Compact context**. A companion’s Main Chat Plugins setting controls whether Bili can receive model requests for compression.
 
 On the local desktop, open the context indicator under the main chat's input box to see used and remaining space, Bili status, compressed tokens and the three most recent automatic compressions. Hover over the usage card for exact figures and Bili processing time. Above 90%, the popover suggests compacting if the engine supports it. The plugin prefers a Bili snapshot, then the host count (`source: cindy`), then a full input estimate or a single recorded request. Built-in and external ACP engines can report occupancy through Cindy even when compression is unavailable. The ring and percentage appear only when a window limit is known. Otherwise only the token count is shown. The limit is the current model's window in Cindy. It follows model switches and window changes, and Bili bases its compression reminders on it. Without a reliable estimate, the popover says that usage will update after your next message.
+
+### Local engine
+
+From 0.4.0, a single session can use the local engine that comes with the plugin. Every other session stays on Bili.
+
+1. Send a message in the session so that it appears in the plugin settings.
+2. Open **Sessions** in the plugin settings. Under **Compression engine**, choose **Local engine** for that session. The plugin runs a startup check and switches only if it passes.
+3. Send your next message. To go back, choose **Bili (default)**.
+
+| | Bili (default) | Local engine |
+| --- | --- | --- |
+| What is folded | Upstream rules | A tool call folds together with its result and reasoning. Recent messages, your latest request, system and project instructions, and images always stay |
+| Several levels | Yes | Yes. Summaries are merged step by step, and the original text can still be found |
+| Close to the window limit | Can cut old messages if configured | Reminds the model more firmly and never cuts content |
+| Extra setting | | `turnAligned` keeps the user message that opens each turn, and no summary spans two turns |
+
+The two engines do not share compressed content. After a switch, the new engine starts again from the full chat, so the first message can send more. When you return to Bili, its earlier folds apply again if that part of the chat has not changed.
+
+If the local engine cannot start, cannot read or write its data, finds the data incomplete, or fails three times in a row, the session returns to Bili and **Sessions** gives the reason. The request that failed is sent unchanged. Both engines read the same `compress.jsonc`. The local engine cannot provide `messageTimestamps: true`, so you cannot switch to it while that is set. `visibilityMarkers` and `streamSummary` only affect the standalone Bili proxy and do nothing in Cindy with either engine.
+
+**Overview** lists local engine figures separately. Covered tokens are an estimate. Net savings appear only after actual usage for a single compressed request arrives.
 
 ### Compact the context manually
 
@@ -65,7 +86,7 @@ When a summary lacks an exact detail, the model can use `search_context` to sear
 ## Configuration & Privacy
 
 - **Separate compression settings**: The plugin accepts supported Bili compression options in its dedicated file. Copy only the options you want to keep. The plugin never opens the standalone Bili configuration or its credential files. The active conversation model writes the summaries.
-- **Original history preserved**: Folding applies only to the context view sent to the model; original messages stay intact in Cindy's chat history and local Bili state.
+- **Original history preserved**: Folding applies only to the context view sent to the model. Original messages stay intact in Cindy's chat history. To restore folded content, Bili keeps its session state on this computer, and the local engine keeps only the original text of what it folded.
 - **Isolated state & safe fallback**: Local state under `~/.local/share/billion-candy/` is isolated by account, main-chat or task session, protocol, and verified history lineage. Revoking authorization restores the original request path.
 
 ## How savings are counted
@@ -89,6 +110,10 @@ Adapter 7 tracks net token savings from verified post-fold receipts. Covered tok
 3. Authorize the marketplace copy for your chats or tasks. It starts with the copied engine, rollback checkpoints, Bili sessions, and usage. If the marketplace copy includes a newer component, it switches to it later.
 
 The development copy retains its own data and can still be used. Migration requires a Cindy Desktop install with an identifiable account-scoped plugin directory and a marketplace copy that has yet to store compression or usage data. Cindy permissions are granted separately for each installation.
+
+## Acknowledgements
+
+This plugin uses [billion-context](https://github.com/ranxianglei/billion-context) and its kernel [acp-kernel](https://github.com/ranxianglei/acp-kernel). The local engine is a separate implementation. Its reminder timing and tier policy follow the published billion-context source.
 
 ## Feedback
 
