@@ -1,0 +1,51 @@
+# 现有压缩链路与边界
+
+适用基线为插件 `0.3.15`（`b618d4a`）与 [上游锁文件](../upstream.lock.json)中的 `v0.1.219`（`9c4e7d4b4`）。[本地内核设计](compression-engine.md)单独描述目标方案。本文中的路径指源码，`plugin/node/` 是构建产物。
+
+**一次折叠跨两个模型请求。** 请求 A 给模型一组可用引用，当前模型通过 Cindy 网关提交摘要，插件只回复 `pending`。请求 B 必须重新获得授权、带完整历史且 A 的前缀仍一致，插件才会尝试提交并构造折叠视图。Cindy 原聊天不被改写。工具返回、生成压缩块、提交改写请求和模型实际消费请求是不同的事件。
+
+## 1. 从请求 A 追到请求 B
+
+| 时点 | 源码入口 | 数据与判断 |
+| --- | --- | --- |
+| A 到达 | [plugin/main.js](../plugin/main.js) 的 `will-model-request` 分发与 `handle` | 只处理 `payload`。检查路由、期限、授权目标、请求形态和可用网关。伙伴主聊与单独启用的任务分开处理。通过 `runtime/open` 确认账号和运行代次。 |
+| A 送入 Node | [worker.cjs](../src/native/worker.cjs) 的 `bridge/upload`、`bridge/prepare` | 主进程每片发送 16,000 字符。Worker 调 `receive` 探测协议，取原始消息序列，先算指纹，再做网关别名和标签转换。 |
+| 绑定会话 | [worker.cjs](../src/native/worker.cjs) 的 `scopeKey`、`fingerprints` | 用账号迁移谱系、目标类型及身份、Cindy 会话和协议确定范围。`anchors/<scope>.json` 存历史代次、指纹序列和网关名。旧序列是新序列的完整前缀才复用代次，否则生成新代次。`binding` 由范围和代次推导。 |
+| A 生成建议 | [engine.mjs](../src/native/engine.mjs) 的 `createNativeEngine().prepare` | 解析配置和模型窗口，按协议调用上游 `prepare*`。Bili 在会话锁内应用已有折叠、计算范围和提醒，`rememberPluginMessages` 保留工具执行所需的视图。 |
+| A 发回宿主 | [worker.cjs](../src/native/worker.cjs) 的 `rename*`、`restoreGoogleCalls`、`moveReplyRefs`，再回到 `handle` | 恢复实际工具声明与历史调用，将助手引用移到后续用户消息。刷新状态并保存锚点。主进程提交一次 `transform` 或 `allow`。仅最新请求的有效视图可进入 `views`。 |
+| 模型提交 | [ghost.json](../plugin/ghost.json) 的 `compress` 与 [main.js](../plugin/main.js) 的 `tool-call` | 会话由宿主提供。视图有效期 60 秒，`content` 是最多 128,000 字符的字符串。`view.pending` 仅保留一份 `{content,binding,count}`，`count` 是原请求历史项数。此时 `applied:false`，无新折叠。 |
+| B 重新校验 | [main.js](../plugin/main.js) 的 `routeChanged`、`handle` 与 [worker.cjs](../src/native/worker.cjs) 的 `bridge/prepare` | 校验目标、路由、协议、时效与当前网关，再核对历史前缀、`binding` 和旧项数。只对匹配的上次视图调用 `api.rpc('tools/call', …)`，经 `handlePluginTool` 执行 `compress`。先处理 A 的摘要，再准备 B。 |
+| B 输出与统计 | [engine.mjs](../src/native/engine.mjs) 的 `prepare`、`settleUsage` 与 [main.js](../plugin/main.js) 的 `preparedReason`、`checkReceipt` | 返回折叠后的请求、活跃块数、候选范围、提醒及用量快照。`blocksCreated` 优先于回执文字。已有折叠不代表本轮新增。单请求归属明确的用量才进入结算。 |
+
+例子：A 提供 80 条历史，模型提交覆盖 `m00004` 至 `m00024` 的摘要。B 多了工具调用及回执，前 80 项仍一致即可继续校验。如果第 12 项被编辑，即使总条数相同也要换代。引用编号与协议数组下标没有一一对应的保证，一条消息可能包含多个内容块。
+
+### 请求识别的几个例外
+
+- Anthropic / Chat 对消息和内容块中的 `cache_control` 做归一化，兼容 Claude 字符串与单文本块的切换及旧指纹。Responses 和 Google 分别按 `input`、`contents` 的原始项计算指纹。同文不同位置的消息不应去重。
+- Pi、Claude Code 延迟工具、Codex `exec`、Grok 和 Gemini SDK 的声明方式不同。`main.js` 验证网关身份，`worker.cjs` 在私有副本中将本插件的调用映射给 Bili，出站时还原。不能执行历史中的 JS，也不能截获同名外部工具。
+- `previous_response_id`、`conversation` 等增量请求和预热直接放行。没有完整请求正文、宿主保留字段、序列化请求超过 950,000 字符、网关不明或剩余时间不足时不做普通折叠。跳过一次请求不延长原视图的有效期。
+- 手动「压缩上下文」调用宿主 `control_session/compact`。Claude 摘要请求可在历史匹配时沿用已有折叠，不接收新摘要、不注入提醒、不推进锚点。Codex 原生压缩请求放行。宿主重写历史后按新代次处理。
+- 跨设备显示用量或发起宿主压缩不代表执行端能读取模型请求。远端供模且本端没有正文时保持 `remote-model`，不从状态栏读数推断可折叠范围。
+
+## 2. 状态分别存在哪里
+
+| 数据 | 归属及寿命 | 容易误判的地方 |
+| --- | --- | --- |
+| 授权视图、待提交摘要、路由和最新请求 | `main.js` 的 `views`、`latestPayloads` 等内存表 | 进程重启或组件运行代次变化后不可重放。持久化诊断不能恢复工具权限。 |
+| 历史前缀、私有目录和账号隔离 | [worker.cjs](../src/native/worker.cjs)、[owner-migration.cjs](../src/native/owner-migration.cjs)、[component-store.cjs](../src/native/component-store.cjs) | 账号根目录和组件状态代次各有边界。锚点只证明历史关系，不包含可执行摘要。 |
+| 原文、引用、折叠块、提醒状态 | [engine-runner.cjs](../src/native/engine-runner.cjs) 隔离的上游 Bili 会话 | `runtimeConfig` 显式选 `storage.unified='legacy'`，会话在私有 `data/billion-context/sessions` 下。`api.flush()` 与单独写锚点不是跨文件事务。 |
+| 搜索及恢复 | [worker.cjs](../src/native/worker.cjs) 的 `retrieve`、`page` | 从可信范围重新算绑定。搜索输出最多 8,000 字符，恢复每页 10,000 字符，支持 `find/offset`。上游完整导出落入私有临时文件，读取后删除。工具不展开原块。 |
+| 用量、成本和诊断 | [economics.mjs](../src/native/economics.mjs)、[engine.mjs](../src/native/engine.mjs) 的 `createDiagnostics` | 依赖上游缓存记录、价格和会话查询。窗口估算、累计折叠量、计费输入、缓存抵扣是不同口径，切换内核需要覆盖只读查询和结算。 |
+
+[compression-config.cjs](../src/native/compression-config.cjs) 从 `$XDG_CONFIG_HOME/billion-candy/compress.jsonc`（默认 `~/.config` 下）读取**扁平**字段白名单。插件不接收供应商表、模型凭据或外部摘要模型。显式窗口优先，缺失时采用 Cindy 可信窗口，均缺失时按 200K 调度但不显示推测百分比。未显式设置 `emergencyThresholdPercent` 时，适配器将截断阈值调高以避免估算导致过早裁剪。
+
+## 3. 上游耦合点与替换边界
+
+| 耦合点 | 更换内核时的影响 |
+| --- | --- |
+| [scripts/build.mjs](../scripts/build.mjs)、[scripts/component.mjs](../scripts/component.mjs) | 构建校验子模块提交，再把锁定的 Server、kernel 和适配层打包。当前组件为 `apiVersion=1`、`stateSchema=1`、`adapterVersion=9`。 |
+| [component-manager.cjs](../src/native/component-manager.cjs) 的 `inspect`、`probe`、`activate`、`rollback` | 校验仓库、标签、文件和许可证，运行原生压缩探针，按组件及状态代次切换。自研包不能冒充 Bili 发行版，也不能复制 Bili 的状态当作新格式。 |
+| [engine.mjs](../src/native/engine.mjs) 的 `receive/prepare/rpc` | 直接导入四个 `prepare-*` 文件，调用上游插件工具并保留可提交会话。参考版 [runLane](https://github.com/ranxianglei/billion-context/blob/8faf5d9ba6f651ca534fa37c7ebbd86aaf077224/src/server/lane-run.ts) 统一了四条通路，原文件已移除。 |
+| 存储与响应生命周期 | 参考版 [knobs.ts](https://github.com/ranxianglei/billion-context/blob/8faf5d9ba6f651ca534fa37c7ebbd86aaf077224/src/knobs.ts) 移除纯 JSON `legacy`，默认开启 Egress。插件没有同等的响应记录与锚点回传能力。仅关 Egress 仍解决不了入口和存储差异。 |
+
+**建议的切分位置**在 Worker 的 `bridge/prepare` 内、调用原生 `api.receive` 之前。外侧继续负责授权、超时和传输，内侧让两种引擎各自负责协议解析、候选、提交、折叠和持久化。读回、统计、版本选择也要走同一引擎绑定。详见[落地方案](compression-engine.md)。

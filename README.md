@@ -110,6 +110,8 @@ Bili 的提示要求在切换模型后先调用 `acp_status`，而插件没有�
 
 ## 本地开发
 
+开发参考：[现有压缩链路与边界](docs/compression-current.md) · [本地内核设计与落地方案](docs/compression-engine.md) · [测试用例与离线对照](docs/compression-tests.md)。设计和测试参考固定的上游 `master` 快照，运行版本仍以 [upstream.lock.json](upstream.lock.json) 为准。
+
 ### 快速开始
 
 ```sh
