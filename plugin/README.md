@@ -83,7 +83,7 @@ When a summary lacks an exact detail, the model can use `search_context` to sear
 
 - Both tools only reach the current conversation, under the same grant as automatic compression.
 - Each call returns up to 10,000 characters of original text. Longer blocks are read in pages. Restored text takes up context.
-- After Cindy compacts the chat, an earlier message is edited, or you switch to a model with a different API format, only content folded afterwards can be searched. Use your Cindy chat history for anything older.
+- Bili starts a new history after compaction. The local engine can still search verified earlier sections after Codex server compaction. Edits and changes of API format can make older sections unavailable. Your original chat stays in Cindy.
 
 `acp_status` is not exposed. Use `status` to check compression.
 

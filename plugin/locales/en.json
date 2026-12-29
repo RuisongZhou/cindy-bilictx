@@ -4,7 +4,7 @@
   "whenToUse": "Submit context compression summaries after a notice in the request, search or restore folded original text in the current authorized conversation, or check billion-context compression status.",
   "tools": {
     "compress": {
-      "description": "Submit model-written summaries that replace the offered message ranges in later requests. Returns pending and applies on the next authorized request in the same conversation if its history is unchanged. The chat history stays as it is.",
+      "description": "Submit model-written summaries that replace the offered message ranges in later requests. Returns pending. The next complete, authorized request can apply it if the earlier history is unchanged. The chat history stays as it is.",
       "parameters": {
         "/properties/content": {
           "title": "Compression summary",

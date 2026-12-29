@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Summarizes earlier messages so long chats send less to the model. Works in authorized companion main chats and individually enabled tasks, and keeps your original history.",
   "whenToUse": "Submit context compression summaries after a notice in the request, search or restore folded original text in the current authorized conversation, or check billion-context compression status.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "新增本地引擎。它是插件自带的压缩方式，可以在插件设置的「会话」页为单个会话选用，其他会话照常使用 Bili。\n本地引擎会保留最近的消息和你最新的要求，把较早的内容分段写成摘要，再逐级合并。提示词比 Bili 短，占用的上下文更少。折叠的原文保存在本机，模型仍可用「搜索已折叠内容」和「恢复原文」找回。\n两个引擎的压缩记录互不相通，切换后会从完整对话重新开始。本地引擎出错时会自动恢复使用 Bili，对话不会中断。\n压缩配置新增 turnAligned 选项，仅对本地引擎有效，开启后会保留每轮开头的用户消息。单条超过约 8,000 Token 时仍按其他保护规则处理。",
+  "releaseNotes": "新增可按会话启用的本地压缩引擎。先在已授权的会话发送一条消息，再到插件设置的「会话」页切换引擎。其他会话继续使用原生 Bili。\n本地引擎保留最近消息和最新要求，由当前模型分段写摘要并逐级合并。原文可搜索和恢复。两个引擎的记录相互独立，切换后首条请求可能变大。本地引擎遇到存储故障会自动回退到 Bili。新增 turnAligned 选项，可保留每轮开头的用户要求。\n改善中断和多线程场景。摘要提交后若未生效，符合条件时会重新提醒一次。Codex 仅发送增量时，已提交摘要可等待完整请求，最长 15 分钟。\nCodex 服务器压缩后，可只读检索最多 3 代来源可核实的旧块。消息标识不足时只返回仍在当前历史中的用户原文。修复了不同线程的增量请求可能沿用原视图授权的问题。",
   "mcpApps": {
     "ui": {
       "resources": [
@@ -113,7 +113,7 @@
     },
     {
       "name": "compress",
-      "description": "Submit model-written summaries that replace the offered message ranges in later requests. Returns pending and applies on the next authorized request in the same conversation if its history is unchanged. The chat history stays as it is.",
+      "description": "Submit model-written summaries that replace the offered message ranges in later requests. Returns pending. The next complete, authorized request can apply it if the earlier history is unchanged. The chat history stays as it is.",
       "parameters": {
         "type": "object",
         "properties": {
