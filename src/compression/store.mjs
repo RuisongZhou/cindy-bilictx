@@ -1,0 +1,247 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { digest } from './tokens.mjs';
+import { fromRanges } from './project.mjs';
+
+export const stateSchema = 1;
+// Subagents and edits add histories to a chat. Only ones that are both old and
+// long unused are cleared, so a paused main conversation keeps its folds.
+const keptGenerations = 4, unusedFor = 7 * 24 * 3600 * 1000;
+export const fault = (code, cause) => Object.assign(Error(code, { cause }), { code });
+
+const schema = `
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE sessions (
+  binding TEXT PRIMARY KEY, scope TEXT NOT NULL, generation TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'live',
+  revision INTEGER NOT NULL, units INTEGER NOT NULL, digest TEXT NOT NULL, nextBlock INTEGER NOT NULL,
+  confirmed TEXT NOT NULL, format TEXT NOT NULL, policy TEXT NOT NULL, route TEXT NOT NULL,
+  cadence TEXT NOT NULL, offer TEXT NOT NULL, last TEXT NOT NULL, usage TEXT, economics TEXT, context TEXT NOT NULL,
+  requests INTEGER NOT NULL, kind TEXT NOT NULL, label TEXT, model TEXT, created INTEGER NOT NULL, seen INTEGER NOT NULL
+) STRICT;
+CREATE INDEX sessionsByScope ON sessions (scope, seen);
+CREATE INDEX sessionsByConfirmation ON sessions (confirmed);
+CREATE TABLE messages (
+  binding TEXT NOT NULL, seq INTEGER NOT NULL, item INTEGER NOT NULL, part TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL,
+  name TEXT, callId TEXT, print TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (binding, seq)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE originals (
+  binding TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL, raw TEXT, digest TEXT NOT NULL, PRIMARY KEY (binding, seq)
+) STRICT;
+CREATE TABLE blocks (
+  binding TEXT NOT NULL, id INTEGER NOT NULL, tier INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL,
+  direct TEXT NOT NULL, covered TEXT NOT NULL, children TEXT NOT NULL, active INTEGER NOT NULL, messages INTEGER NOT NULL,
+  originalTokens INTEGER NOT NULL, summaryTokens INTEGER NOT NULL, carrierTokens INTEGER NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (binding, id)
+) STRICT;
+CREATE TABLE commits (
+  binding TEXT NOT NULL, key TEXT NOT NULL, confirmation TEXT NOT NULL UNIQUE, base INTEGER NOT NULL, revision INTEGER NOT NULL,
+  status TEXT NOT NULL, created INTEGER NOT NULL, saved INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (binding, key)
+) STRICT;
+CREATE TABLE receipts (
+  binding TEXT NOT NULL, receipt TEXT NOT NULL, input INTEGER NOT NULL, cached INTEGER NOT NULL, created INTEGER NOT NULL,
+  output INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (binding, receipt)
+) STRICT;
+PRAGMA user_version = ${stateSchema};`;
+
+const jsonFields = ['cadence', 'offer', 'last', 'usage', 'economics', 'context'];
+const sessionFields = ['binding', 'scope', 'generation', 'revision', 'units', 'digest', 'nextBlock', 'confirmed', 'format', 'policy', 'route',
+  'cadence', 'offer', 'last', 'usage', 'economics', 'context', 'requests', 'kind', 'label', 'model', 'created', 'seen'];
+const blockFields = ['id', 'tier', 'topic', 'summary', 'direct', 'covered', 'children', 'active', 'messages', 'originalTokens', 'summaryTokens', 'carrierTokens', 'at'];
+const parseBlock = row => ({ ...row, direct: JSON.parse(row.direct), covered: JSON.parse(row.covered), children: JSON.parse(row.children), active: row.active === 1 });
+const placeholders = fields => fields.map(field => ':' + field).join(', ');
+
+// One private database per account. It holds what is needed to repeat a fold,
+// restore its original text and time the next reminder, and nothing about how
+// requests travel. `onStep` lets tests interrupt a transaction.
+export function openStore({ DatabaseSync, file, lineage, check = false, onStep = () => {} }) {
+  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  let db;
+  const statements = new Map();
+  const sql = text => {
+    if (!statements.has(text)) statements.set(text, db.prepare(text));
+    return statements.get(text);
+  };
+  // SQLite reports damage and a full disk on whichever statement meets it.
+  const guard = run => {
+    try { return run(); } catch (error) {
+      if (!String(error?.code).startsWith('ERR_SQLITE') && !(error instanceof SyntaxError)) throw error;
+      const result = error?.errcode & 0xff;
+      throw fault([11, 26].includes(result) || error instanceof SyntaxError ? 'integrity' : [5, 6].includes(result) ? 'busy' : 'storage', error);
+    }
+  };
+  const transaction = run => guard(() => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = run();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* SQLite has already rolled back. */ }
+      throw error;
+    }
+  });
+
+  guard(() => {
+    db = new DatabaseSync(file);
+    db.exec('PRAGMA busy_timeout = 150; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+    const { user_version: version } = db.prepare('PRAGMA user_version').get();
+    if (version === 0) {
+      transaction(() => {
+        db.exec(schema);
+        const add = db.prepare('INSERT INTO meta VALUES (?, ?)');
+        add.run('engine', 'local');
+        add.run('lineage', lineage);
+      });
+      if (file !== ':memory:') fs.chmodSync(file, 0o600);
+    } else if (version !== stateSchema) throw fault('integrity');
+    const meta = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map(row => [row.key, row.value]));
+    // Another account's data is never adopted, whatever path it was found at.
+    if (meta.engine !== 'local' || meta.lineage !== lineage) throw fault('integrity');
+    if (check && db.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw fault('integrity');
+  });
+
+  const cache = new Map();
+  const remember = (binding, value) => {
+    cache.delete(binding);
+    cache.set(binding, value);
+    if (cache.size > 16) cache.delete(cache.keys().next().value);
+  };
+  const readBlocks = binding => sql(`SELECT ${blockFields.join(', ')} FROM blocks WHERE binding = ? ORDER BY id`).all(binding).map(parseBlock);
+  const row = binding => sql("SELECT * FROM sessions WHERE binding = ? AND state = 'live'").get(binding);
+  function markDamaged(binding) {
+    cache.delete(binding);
+    try { sql("UPDATE sessions SET state = 'damaged' WHERE binding = ?").run(binding); } catch { /* The fault below is reported either way. */ }
+  }
+
+  // Everything a request needs, checked once per process for completeness.
+  function hydrate(record) {
+    const session = { ...record };
+    for (const field of jsonFields) session[field] = record[field] === null ? undefined : JSON.parse(record[field]);
+    let details = cache.get(record.binding);
+    if (details?.revision !== record.revision) {
+      const blocks = readBlocks(record.binding);
+      const known = sql('SELECT print, tokens FROM messages WHERE binding = ? ORDER BY seq').all(record.binding).map(entry => ({ ...entry }));
+      const covered = new Set(blocks.flatMap(block => fromRanges(block.covered)));
+      const { count } = sql('SELECT count(*) AS count FROM originals WHERE binding = ?').get(record.binding);
+      const active = blocks.filter(block => block.active).flatMap(block => fromRanges(block.covered));
+      if (known.length !== record.units || count !== covered.size || new Set(active).size !== active.length || blocks.some(block => !block.summary)) {
+        markDamaged(record.binding);
+        throw fault('integrity');
+      }
+      details = { revision: record.revision, blocks, known };
+    }
+    remember(record.binding, details);
+    return { ...session, blocks: details.blocks, known: details.known };
+  }
+
+  return {
+    // The longest stored history that is a complete prefix of this request.
+    find(scope, digests) {
+      return guard(() => {
+        const match = sql("SELECT * FROM sessions WHERE scope = ? AND state = 'live' ORDER BY units DESC, seen DESC").all(scope)
+          .find(record => digests[record.units] === record.digest);
+        return match && hydrate(match);
+      });
+    },
+    // Only the generation in use can be read. An edited history leaves the
+    // earlier one behind at once.
+    current(scope) {
+      return guard(() => {
+        const latest = sql('SELECT * FROM sessions WHERE scope = ? ORDER BY seen DESC, rowid DESC LIMIT 1').get(scope);
+        return latest?.state === 'live' ? hydrate(latest) : undefined;
+      });
+    },
+    submission: (binding, key) => guard(() => sql('SELECT status, created FROM commits WHERE binding = ? AND key = ?').get(binding, key)),
+    confirmation(key) {
+      return guard(() => {
+        const session = sql('SELECT binding, revision FROM sessions WHERE confirmed = ?').get(key);
+        const commit = sql('SELECT binding, revision, status, created FROM commits WHERE confirmation = ?').get(key);
+        return commit ?? (session && { ...session, status: undefined, created: 0 });
+      });
+    },
+
+    // Publishes one confirmed request: original text, blocks and the new prefix
+    // become visible together or not at all.
+    publish(draft) {
+      transaction(() => {
+        const { binding, session, created, consumed, originals, messages, submission } = draft;
+        if ((row(binding)?.revision ?? 0) !== draft.base) throw fault('stale');
+        const addMessage = sql('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        for (const entry of messages) addMessage.run(binding, entry.seq, entry.item, String(entry.part), entry.role, entry.kind, entry.name ?? null, entry.callId ?? null, entry.print, entry.tokens);
+        const addOriginal = sql('INSERT INTO originals VALUES (?, ?, ?, ?, ?)');
+        for (const { seq, text, raw } of originals) addOriginal.run(binding, seq, text, raw ?? null, digest(text + (raw ?? '')));
+        onStep('originals');
+        const retire = sql('UPDATE blocks SET active = 0 WHERE binding = ? AND id = ? AND active = 1');
+        for (const id of consumed) if (retire.run(binding, id).changes !== 1) throw fault('integrity');
+        const addBlock = sql(`INSERT INTO blocks (binding, ${blockFields.join(', ')}) VALUES (:binding, ${placeholders(blockFields)})`);
+        for (const block of created) addBlock.run({ binding, ...block, direct: JSON.stringify(block.direct), covered: JSON.stringify(block.covered),
+          children: JSON.stringify(block.children), active: 1 });
+        onStep('blocks');
+        if (submission) sql('INSERT INTO commits VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(binding, submission.key, session.confirmed, draft.base, session.revision, submission.status, created.length, submission.saved, session.seen);
+        onStep('revision');
+        const values = { ...session };
+        for (const field of jsonFields) values[field] = session[field] === undefined ? null : JSON.stringify(session[field]);
+        for (const field of ['label', 'model']) values[field] ??= null;
+        sql(`INSERT OR REPLACE INTO sessions (${sessionFields.join(', ')}) VALUES (${placeholders(sessionFields)})`)
+          .run(Object.fromEntries(sessionFields.map(field => [field, values[field]])));
+        if (!draft.base) for (const old of sql("SELECT binding, seen FROM sessions WHERE scope = ? AND state = 'live' ORDER BY seen DESC, rowid DESC LIMIT -1 OFFSET ?").all(session.scope, keptGenerations)) {
+          if (old.seen > session.seen - unusedFor) continue;
+          for (const table of ['messages', 'originals', 'blocks', 'commits', 'receipts']) sql(`DELETE FROM ${table} WHERE binding = ?`).run(old.binding);
+          sql("UPDATE sessions SET state = 'cleared' WHERE binding = ?").run(old.binding);
+          cache.delete(old.binding);
+        }
+      });
+      remember(draft.binding, { revision: draft.session.revision, blocks: draft.blocks, known: draft.known });
+    },
+
+    // Records one measured request once. `change` derives the new totals.
+    settle(binding, receipt, counts, change) {
+      return transaction(() => {
+        const record = row(binding);
+        const session = record && hydrate(record);
+        const update = session && change(session);
+        if (!update) return false;
+        const { input, cached, created, output, at } = counts;
+        if (!sql('INSERT OR IGNORE INTO receipts VALUES (?, ?, ?, ?, ?, ?, ?)').run(binding, receipt, input, cached, created, output, at).changes) return false;
+        sql('UPDATE sessions SET usage = ?, economics = ? WHERE binding = ?').run(JSON.stringify(update.usage), JSON.stringify(update.economics), binding);
+        return true;
+      });
+    },
+
+    // Original messages in their order, each verified against its own digest.
+    originals(binding, seqs) {
+      return guard(() => {
+        const read = sql(`SELECT o.text, o.raw, o.digest, m.seq, m.role, m.kind, m.name FROM originals o
+          JOIN messages m ON m.binding = o.binding AND m.seq = o.seq WHERE o.binding = ? AND o.seq = ?`);
+        return seqs.map(seq => {
+          const entry = read.get(binding, seq);
+          if (!entry || digest(entry.text + (entry.raw ?? '')) !== entry.digest) {
+            markDamaged(binding);
+            throw fault('integrity');
+          }
+          return entry;
+        });
+      });
+    },
+
+    list({ scopes, limit = 200 } = {}) {
+      return guard(() => {
+        const rows = scopes ? scopes.flatMap(scope => sql("SELECT * FROM sessions WHERE scope = ? AND state = 'live'").all(scope))
+          : sql('SELECT * FROM sessions ORDER BY seen DESC LIMIT ?').all(limit);
+        return rows.map(record => {
+          const session = { ...record };
+          for (const field of jsonFields) session[field] = record[field] === null ? undefined : JSON.parse(record[field]);
+          return session;
+        });
+      });
+    },
+    totals: () => guard(() => ({
+      sessions: sql('SELECT count(*) AS n FROM sessions').get().n, requests: sql('SELECT coalesce(sum(requests), 0) AS n FROM sessions').get().n,
+      ...sql('SELECT count(*) AS folds, coalesce(sum(active), 0) AS active FROM blocks').get(),
+      foldedTokens: sql('SELECT coalesce(sum(originalTokens), 0) AS n FROM blocks WHERE active = 1').get().n,
+      economics: sql('SELECT economics FROM sessions WHERE economics IS NOT NULL').all().map(record => JSON.parse(record.economics)),
+    })),
+    close() { statements.clear(); cache.clear(); db.close(); },
+  };
+}
