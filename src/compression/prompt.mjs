@@ -66,6 +66,11 @@ Leave out a range that the current step still needs word for word. ${decision.ti
 ${rules[decision.tier]}`;
 }
 
+// Precedes a reminder that is repeated because its answer was lost. The old
+// call may still be visible with its "pending" result.
+export const interruptedText = 'Your last compress call was received, but it was interrupted before it took effect. Nothing from it was folded, and it will not be applied later. ' +
+  'Do not resend or copy the old call. Write new summaries for the ranges below.';
+
 const failures = {
   'unknown-ref': 'a ref does not exist in the offered view', 'mixed-refs': 'startId and endId must both be messages or both be sections',
   reversed: 'startId comes after endId', overlap: 'it overlaps another range of the same call', 'overlaps-block': 'part of it is already folded',

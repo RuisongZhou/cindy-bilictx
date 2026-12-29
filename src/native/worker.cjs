@@ -261,13 +261,13 @@ async function bridge(method,params) {
     upload.text+=params.text;return true;
   }
   if(method==='bridge/cancel')return router.cancel(params.id);
-  if(method==='bridge/confirm'||method==='bridge/retrieve') {
+  if(['bridge/submitted','bridge/confirm','bridge/retrieve'].includes(method)) {
     const {sessionId,target}=params;
     checkSession(sessionId,target);
     const local=router.engineOf(sessionId,target)==='local';
-    if(method==='bridge/confirm') {
+    if(method!=='bridge/retrieve') {
       if(!local)throw Error('Stale conversation binding');
-      return router.confirm(sessionId,target,params);
+      return method==='bridge/confirm'?router.confirm(sessionId,target,params):router.submitted(sessionId,target,params);
     }
     if(local)return router.retrieve(sessionId,target,params);
     if(!api)throw Error('Runtime not open');

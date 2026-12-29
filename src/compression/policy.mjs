@@ -49,7 +49,8 @@ export const effectiveTokens = (ranges, minChars) =>
 
 // Picks at most one tier to ask for. `pending` holds the foldable tokens and
 // block counts of each tier, `source` tells a measured size from an estimate.
-export function decide(policy, cadence, { tokens, source, pending }) {
+// `resume` is the tier of a notice whose answer was lost before it was applied.
+export function decide(policy, cadence, { tokens, source, pending, resume }) {
   const usage = tokens / policy.window;
   const emergency = usage >= policy.emergency;
   const pressure = emergency || usage >= policy.high;
@@ -86,6 +87,12 @@ export function decide(policy, cadence, { tokens, source, pending }) {
     if (amount[3] >= half && amount[3] >= amount[2]) tier = 3;
     else if (amount[2] >= half) tier = 2;
     if (tier) reason = 'distill-early';
+  }
+  // Asking again skips the wait for new growth and nothing else. Under pressure
+  // the rules above do not wait for growth, so what they decide stands.
+  if (tier === null && !pressure && resume && (massive(resume) || crowded(resume))) {
+    tier = resume;
+    reason = 'interrupted';
   }
   return { tier, reason: tier || pressure ? reason : 'quiet', emergency, pressure, held, usage, estimates, amount };
 }

@@ -4,7 +4,7 @@ import { analyse, prefixDigests } from './history.mjs';
 import { activeBlocks, blockRanges, createView, fromRanges, messageRanges } from './project.mjs';
 import { advance, afterFold, decide, effectiveTokens, freshCadence, resolvePolicy } from './policy.mjs';
 import { applySubmission, carriers, publicOutcome } from './fold.mjs';
-import { notice, outcomeText, reminder, remainderText, tagTexts, transportNote } from './prompt.mjs';
+import { interruptedText, notice, outcomeText, reminder, remainderText, tagTexts, transportNote } from './prompt.mjs';
 import { parseSubmission, submissionKey } from './submission.mjs';
 import { restore, search } from './retrieve.mjs';
 import { fault, stateSchema } from './store.mjs';
@@ -89,19 +89,19 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       created.reduce((sum, block) => sum + block.carrierTokens, 0);
   }
 
+  // A call that belongs to another view decides nothing about this history.
+  const foreign = () => ({ status: 'refused', created: [], rejected: [{ reason: 'stale-view' }], unattributed: true });
   // Reads the summary written for the last confirmed view, and nothing else.
   function consume({ pending, session, decoded, history, policy, binding, route, wireName }) {
     if (!pending) return;
     if (pending.epoch !== epoch || pending.binding !== binding || !session || pending.revision !== session.revision ||
-        pending.units !== session.units || route !== session.route)
-      return { status: 'refused', created: [], rejected: [{ reason: 'stale-view' }] };
+        pending.units !== session.units || route !== session.route) return foreign();
     // A late call can arrive with only the shared session ID. A receipt is
     // evidence only in a newly appended, paired result of the actual gateway.
     // User text and results from other tools cannot stand in for it.
     if (pending.receipt && !history.pairs.some(({ calls, results }) =>
         calls.length === 1 && results.length === 1 && calls[0] >= session.units &&
-        history.units[calls[0]].name === wireName && history.units[results[0]].text.includes(pending.receipt)))
-      return { status: 'refused', created: [], rejected: [{ reason: 'stale-view' }] };
+        history.units[calls[0]].name === wireName && history.units[results[0]].text.includes(pending.receipt))) return foreign();
     const entries = parseSubmission(pending.content);
     const key = entries && submissionKey({ binding, revision: session.revision, epoch }, entries);
     if (key && store.submission(binding, key)) return { status: 'noop', created: [], rejected: [{ reason: 'already-folded' }] };
@@ -116,7 +116,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
   }
 
-  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '' }) {
+  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, noticeResumed, compaction = false, trusted, route = '', selection = '' }) {
     const started = performance.now();
     const decoded = decode(request, { format, sdk });
     const receipt = describe(decoded);
@@ -135,10 +135,16 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     const history = analyse(decoded.units, session?.known);
     const loaded = format === 'anthropic' && loadedGateway(history, guide?.wireName);
     if (loaded) guide = { ...guide, inspect: '' };
+    // A notice was answered, but no confirmed request has settled that answer:
+    // the plugin restarted, the view expired, or the fold was never confirmed.
+    // Its text is gone. The same history under the same conditions may be asked
+    // once more.
+    const answered = session?.offer.recovery?.submitted ? session.offer.recovery : undefined;
+    const interrupted = answered && answered.selection === selection && session.route === route && session.policy === policy.version ? answered : undefined;
     // A refreshed tool catalogue may invalidate the prefix. In that case only
     // the reminder tier survives, and a new T1 offer must qualify independently.
     // Never carry ranges, readback permissions or a summary into a new history.
-    const renewTier = loaded && !pending && (session ? session.route === route && session.offer.nudged &&
+    const renewTier = loaded && !pending && !answered && (session ? session.route === route && session.offer.nudged &&
       now() >= session.seen && now() - session.seen < 60000 && session.offer.renewTier : noticeTier === 1 && 1);
     const generation = session?.generation ?? randomUUID();
     const binding = bindingOf(scope, generation);
@@ -174,17 +180,18 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       const ranges = { 1: messageRanges(view, policy.minChars), 2: policy.tiers ? blockRanges(view, 1) : [], 3: policy.tiers ? blockRanges(view, 2) : [] };
       const standingTokens = tier => view.active.reduce((sum, block) => block.tier === tier ? sum + block.summaryTokens : sum, 0);
       const size = measure(session, route, plain.tokens);
-      let decision = decide(policy, cadence, { ...size, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
+      let decision = decide(policy, cadence, { ...size, resume: outcome ? undefined : interrupted?.tier, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
         counts: { 2: view.active.filter(block => block.tier === 1).length, 3: view.active.filter(block => block.tier === 2).length } } });
       if (renewTier && !decision.tier && ranges[renewTier]?.length && (session || decision.amount[1] >= policy.growth))
         decision = { ...decision, tier: renewTier, reason: 'gateway-loaded' };
       const asking = decision.tier !== null && policy.injectNudge;
+      const resumed = decision.reason === 'interrupted' || (decision.reason === 'gateway-loaded' && !!(session ? session.offer.resumed : noticeResumed));
       const tail = notice([outcome && outcomeText(outcome), outcome && policy.remainder && !asking && created.length ? remainderText(ranges[1], history.units) : '',
-        asking ? reminder({ decision, ranges: ranges[decision.tier], units: history.units, policy }) : '']);
+        asking && resumed ? interruptedText : '', asking ? reminder({ decision, ranges: ranges[decision.tier], units: history.units, policy }) : '']);
       const sent = tail ? compose(decoded, history, blocks, policy, { guide, tail, verified: true }) : plain;
       const nudged = asking && sent.tailed;
       cadence = advance(cadence, { tokens: size.tokens, decision, shown: nudged });
-      return { created, ranges, size, decision, asking, sent, nudged, cadence };
+      return { created, ranges, size, decision, asking, resumed: nudged && resumed, sent, nudged, cadence };
     }
     let plan = planView(blocks, plain, outcome);
     if (before && plan.sent.tokens >= before.tokens) {
@@ -194,7 +201,12 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       plain = compose(decoded, history, blocks, policy, { guide });
       plan = planView(blocks, plain, outcome);
     }
-    const { created, ranges, size, decision, asking, sent, nudged, cadence } = plan;
+    const { created, ranges, size, decision, asking, resumed, sent, nudged, cadence } = plan;
+    // A notice of its own cause can be repeated once if its answer gets lost. A
+    // repeated one cannot, nor its renewal after loading the gateway. An answer
+    // that is still open only outlasts this request if asking had to wait.
+    const waits = interrupted && (outcome ? outcome.unattributed : asking || decision.held);
+    const recovery = nudged ? (resumed ? undefined : { tier: decision.tier, selection }) : waits ? interrupted : undefined;
     const active = activeBlocks(blocks);
     const context = { engine: engineKind, windowTokens: size.tokens + sent.tokens - plain.tokens, windowLimit: policy.windowKnown ? policy.window : undefined,
       compressedTokens: active.reduce((sum, block) => sum + block.originalTokens, 0), foldCount: blocks.length, measured: size.source === 'usage',
@@ -214,7 +226,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       session: {
         binding, scope, generation, revision: (session?.revision ?? 0) + 1, units: history.units.length, digest: digests.at(-1),
         nextBlock: (session?.nextBlock ?? 1) + created.length, confirmed: digest(requestId + token), format: decoded.format, policy: policy.version, route, cadence,
-        offer: { nudged, renewTier: nudged && !loaded ? decision.tier : undefined,
+        offer: { nudged, renewTier: nudged && !loaded ? decision.tier : undefined, resumed: resumed || undefined, recovery,
           ranges: offered.map(({ tier, startRef, endRef, first, last }) => ({ tier, startRef, endRef, first, last })) },
         last: { request: requestId, estimate: sent.tokens, avoided: active.reduce((sum, block) => sum + block.originalTokens - block.carrierTokens, 0), cost },
         usage: session?.route === route ? session.usage : undefined, economics: session?.economics, context,
@@ -227,7 +239,14 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       nudgeOutcome: nudged ? 'injected' : asking ? 'skipped' : 'not-injected', growthThreshold: policy.growthFloor, reminderReason: decision.reason, context,
       outcome: outcome ? { content: [{ type: 'text', text: JSON.stringify(publicOutcome(outcome)) }], isError: false } : null,
       view: { epoch, revision: (session?.revision ?? 0) + 1, units: history.units.length, accepts: !policy.requireNudge || nudged,
-        noticeTier: nudged && !loaded ? decision.tier : undefined }, confirm: token, usageRequestId: requestId };
+        noticeTier: nudged && !loaded ? decision.tier : undefined, resumed: resumed || undefined, recoverable: nudged && !resumed }, confirm: token, usageRequestId: requestId };
+  }
+
+  // The model has answered the notice of the confirmed view. Only this fact is
+  // stored, never the answer, and it applies nothing by itself.
+  function submitted(view) {
+    store.markSubmitted(view);
+    return { state: 'submitted' };
   }
 
   // This confirms our local rewrite, not delivery to the model provider.
@@ -294,7 +313,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
   }
 
   return {
-    epoch, prepare, confirm, retrieve, settle, overview,
+    epoch, prepare, submitted, confirm, retrieve, settle, overview,
     cancel: ({ requestId }) => drafts.delete(requestId),
     // Drops unconfirmed work of one conversation when its engine changes.
     release({ scopes }) { for (const draft of [...drafts.values()]) if (scopes.includes(draft.scope)) drafts.delete(draft.requestId); return true; },

@@ -92,6 +92,18 @@ export const tailSteps = Array.from({ length: 4 }, (_, index) => [say('Release n
 export const loginChat = [...loginSteps, ...tailSteps];
 export const loginSummary = '排查登录失败时，旧日志与新请求的错误码不一致。复核结果指向网关配置，尚未改动数据库。后续约束见 m00005，下一步核对网关配置版本，并在确认之后再更新发布说明。';
 
+// A log worth folding that stays below 45% of a 200K window. Only the growth
+// since the opening request asks for it, and later small steps never do.
+export const opening = [user('开始排查旧日志。')];
+export const logChat = [...opening, call('old', 'read_log'), result('old', 'OLD_LOG_6120 ' + '旧'.repeat(52000)), say('旧日志已读完。'), user('继续整理发布说明。'), ...tailSteps];
+export const logEntries = (reply, name) => [entry(reply.ranges[0].startRef, reply.ranges[0].endRef,
+  name + ' 旧日志已完整读过，错误码为 6120，原因指向网关配置，尚未改动任何文件。下一步核对网关配置版本，再继续整理发布说明。')];
+export const growth = [say('新日志已读完。'), user('新'.repeat(23000))];
+export const interruptedNotice = 'interrupted before it took effect';
+// Why a request asked, how many notices it carries, and how many of them say
+// that the last summary was lost.
+export const asks = ({ reply, sent }) => [reply.reminderReason, ...['[Context notice,', interruptedNotice].map(text => JSON.stringify(sent).split(text).length - 1)];
+
 export const guide = { inspect: '', tool: gatewayName, args: '{args:{content:...}}', alternative: '' };
 export const entry = (from, to, summary) => ({ startId: from, endId: to, summary });
 
@@ -107,8 +119,9 @@ export function openEngine({ settings = {}, file = ':memory:', now, onStep } = {
   const confirm = reply => engine.confirm({ requestId: reply.usageRequestId, token: reply.confirm });
   const send = (request, options) => { const reply = prepare(request, options); return { ...reply, confirmed: reply.confirm && confirm(reply) }; };
   const offer = (reply, entries) => ({ ...reply.view, binding: reply.nativeSessionId, content: typeof entries === 'string' ? entries : JSON.stringify(entries) });
+  const mark = (reply, format) => engine.submitted({ scope: 'scope-' + format, binding: reply.nativeSessionId, revision: reply.view.revision, selection: '' });
   const read = (reply, format, tool, args) => engine.retrieve({ scope: 'scope-' + format, binding: reply.nativeSessionId, tool, args });
-  return { engine, store, prepare, confirm, send, offer, read, close: () => engine.close() };
+  return { engine, store, prepare, confirm, send, offer, mark, read, close: () => engine.close() };
 }
 export const outcomeOf = reply => reply.outcome && JSON.parse(reply.outcome.content[0].text);
 

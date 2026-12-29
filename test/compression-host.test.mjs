@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { createHost, payloadEvent, root, startWorker } from './harness.mjs';
-import { constraint, entry, filler, formats, gatewayName, itemsOf, loginChat, loginSummary, result, call as toolCall, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
+import { asks, constraint, entry, filler, formats, gatewayName, growth, interruptedNotice, itemsOf, logChat, logEntries, loginChat, loginSummary, opening, result, call as toolCall, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
 
 const tuning = { turnAligned: true };
 const biliTuning = { nudgeGrowthTokens: 1000, preserveRecentMessages: 2, preserveRecentTokens: 200, minCompressRangeChars: 1000, messageTimestamps: false };
@@ -489,9 +490,9 @@ test('C07b losing the session target invalidates pending writes and readback', a
 // Cindy can reuse one session ID for independent full histories. Model the
 // interleaving without inventing a thread identifier on either hook.
 const sibling = name => loginChat.with(3, result('call_a', name + ' ' + filler('sibling log', 9000)));
-const answered = (steps, content, reply, name = gatewayName) => [...steps,
-  toolCall('fold', name, { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: { content } }),
-  result('fold', JSON.stringify({ ok: true, result: reply }), { name }), say('ok'), user('next')];
+const answered = (steps, content, reply, name = gatewayName, id = 'fold' + steps.length) => [...steps,
+  toolCall(id, name, { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: { content } }),
+  result(id, JSON.stringify({ ok: true, result: reply }), { name }), say('ok'), user('next')];
 for (const format of formats) test('C10 interleaved submissions stay with their full history, ' + format, async t => {
   const state = fixture(t); await state.start();
   const chat = state.chat(format), other = sibling('OTHER_731');
@@ -610,4 +611,259 @@ test('W01c a refreshed Claude catalogue and a plain ToolSearch response get new 
   assert.equal(next.reply.view.noticeTier, undefined);
   assert.equal(next.reply.blocks, 0);
   assert.equal(count(next.sent, '[Context notice,'), 1);
+});
+
+// C11 to C17: the model answers a notice, and its summary is lost before a
+// confirmed request has settled it.
+const wide = { modelContextLimit: 200000 };
+const databaseOf = state => path.join(state.account, 'local/v1/state.sqlite');
+function saved(state) {
+  const db = new DatabaseSync(databaseOf(state));
+  try {
+    const rows = table => db.prepare('SELECT * FROM ' + table).all().map(row => ({ ...row }));
+    return { sessions: rows('sessions ORDER BY binding').map(row => ({ ...row, offer: JSON.parse(row.offer) })),
+      blocks: rows('blocks'), originals: rows('originals'), commits: rows('commits') };
+  } finally { db.close(); }
+}
+const notes = state => saved(state).sessions.filter(row => row.offer.recovery?.submitted).length;
+// The short opening is confirmed first, so that the log arrives as growth.
+async function remind(chat, options) {
+  await chat.send(opening, options);
+  assert.equal((await chat.select('local')).ok, true);
+  await chat.send(opening, options);
+  const offered = await chat.send(logChat, options);
+  assert.deepEqual(asks(offered), ['growth', 1, 0]);
+  return offered;
+}
+// Answers a notice and returns the history as the harness then continues it.
+async function answer(chat, { reply }, steps, name) {
+  const content = JSON.stringify(logEntries(reply, name)), ack = await chat.submit(content);
+  assert.equal(ack.status, 'pending');
+  return answered(steps, content, ack);
+}
+
+for (const format of formats) test('C11 an answered notice comes back once after a restart, ' + format, async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const chat = state.chat(format), shown = state.chat(format, 'shown-' + format);
+  const steps = await answer(chat, await remind(chat), logChat, 'FIRST');
+  await remind(shown);
+  assert.equal(notes(state), 1);
+  await state.start();
+  // The old call and its result are ordinary history now.
+  const again = await chat.send(steps);
+  assert.deepEqual([asks(again), again.reply.blocks], [['interrupted', 1, 1], 0]);
+  assert.deepEqual([count(again.sent, 'OLD_LOG_6120'), count(again.sent, 'FIRST '), count(again.sent, '[Folded section b1 ')], [1, 1, 0]);
+  assert.deepEqual([notes(state), saved(state).blocks.length, (await stages(state)).applied], [0, 0, 0]);
+  // A notice that was only shown still waits for new growth.
+  assert.deepEqual(asks(await shown.send(grow(logChat))), ['quiet', 0, 0]);
+  // Only a new summary creates a section, with the request that confirms it.
+  const next = await answer(chat, again, steps, 'SECOND');
+  const folded = await chat.send(next);
+  assert.deepEqual([asks(folded), folded.reply.blocks, count(folded.sent, 'OLD_LOG_6120')], [['quiet', 0, 0], 1, 0]);
+  const { blocks } = saved(state);
+  assert.deepEqual([blocks.length, blocks[0].summary.startsWith('SECOND ')], [1, true]);
+  assert.match((await chat.call('decompress', { blockId: 'b1', find: 'OLD_LOG_6120' })).text, /OLD_LOG_6120/);
+  assert.equal(state.host.summaries.length, 0);
+});
+
+for (const [age, folds] of [[59999, true], [60000, false]]) test(`C12 a summary that waited ${age} ms is ${folds ? 'folded' : 'asked for again'}`, async t => {
+  let time = Date.now();
+  const state = fixture(t, { config: wide, now: () => time }); await state.start();
+  const chat = state.chat(), steps = await answer(chat, await remind(chat), logChat, 'FIRST');
+  time += age; state.clock += age;
+  const next = await chat.send(steps);
+  assert.deepEqual([asks(next), next.reply.blocks, count(next.sent, 'OLD_LOG_6120')], folds ? [['quiet', 0, 0], 1, 0] : [['interrupted', 1, 1], 0, 1]);
+  assert.equal(notes(state), 0);
+  const last = folds ? await chat.send(grow(steps)) : await chat.send(await answer(chat, next, steps, 'SECOND'));
+  assert.deepEqual([asks(last), last.reply.blocks, saved(state).blocks.length], [['quiet', 0, 0], 1, 1]);
+});
+
+test('C12 a first answer to an expired view is refused and leaves no note', async t => {
+  let time = Date.now();
+  const state = fixture(t, { config: wide, now: () => time }); await state.start();
+  const chat = state.chat(), { reply } = await remind(chat);
+  time += 60000; state.clock += 60000;
+  assert.equal((await chat.submit(logEntries(reply, 'FIRST'))).status, 'unavailable');
+  assert.equal(notes(state), 0);
+  assert.deepEqual(asks(await chat.send(grow(logChat))), ['quiet', 0, 0]);
+});
+
+test('C13 neither a cancelled fold, a cancelled repeat nor a side request uses up the repeat', async t => {
+  let late = false;
+  const state = fixture(t, { config: wide, onSend: message => { if (late && message.action === 'transform') state.clock += 11000; } });
+  await state.start();
+  const chat = state.chat(), steps = await answer(chat, await remind(chat), logChat, 'FIRST');
+  const before = saved(state);
+  const tooLate = async () => { late = true; const reply = await chat.send(steps); late = false; return reply; };
+  assert.equal((await tooLate()).reply.blocks, 1);
+  assert.deepEqual(saved(state), before);
+  // Without the complete history or the gateway nothing is decided.
+  const request = toRequest('anthropic', steps), unarmed = { ...request, tools: undefined };
+  const summary = { ...unarmed, messages: [...request.messages, { role: 'assistant', content: 'Done' }, { role: 'user', content: 'Your task is to create a detailed summary of the conversation so far.' }] };
+  for (const side of [{ ...toRequest('responses', logChat), previous_response_id: 'r' }, { type: 'response.create', generate: false }, unarmed, summary])
+    assert.equal((await chat.send(side)).action, 'allow');
+  assert.deepEqual(saved(state), before);
+  assert.deepEqual(asks(await tooLate()), ['interrupted', 1, 1]);
+  assert.deepEqual(saved(state), before);
+  assert.equal((await stages(state)).applied, 0);
+  assert.deepEqual(asks(await chat.send(steps)), ['interrupted', 1, 1]);
+  assert.deepEqual(asks(await chat.send(grow(steps))), ['quiet', 0, 0]);
+  assert.deepEqual(asks(await chat.send([...grow(steps), ...growth])), ['growth', 1, 0]);
+});
+
+test('C14 a note that cannot be stored is reported, and a fold that cannot be stored leaves nothing', async t => {
+  let locked;
+  const state = fixture(t, { config: wide, wrap: (worker, self) => ({ ...worker, async request(method, params) {
+    if (method !== locked) return worker.request(method, params);
+    const db = new DatabaseSync(databaseOf(self));
+    db.exec('BEGIN IMMEDIATE');
+    try { return await worker.request(method, params); } finally { db.exec('ROLLBACK'); db.close(); }
+  } }) });
+  await state.start();
+  const chat = state.chat(), offered = await remind(chat), content = JSON.stringify(logEntries(offered.reply, 'FIRST'));
+  locked = 'bridge/submitted';
+  assert.equal((await chat.submit(content)).status, 'unavailable');
+  assert.deepEqual([notes(state), (await stages(state)).submitted], [0, 0]);
+  // Nothing was kept as received, so the same call can simply be made again.
+  locked = undefined;
+  const steps = await answer(chat, offered, logChat, 'FIRST'), before = saved(state);
+  assert.equal(notes(state), 1);
+  locked = 'bridge/confirm';
+  assert.equal((await chat.send(steps)).reply.blocks, 1);
+  locked = undefined;
+  assert.deepEqual([(await chat.status()).state, (await stages(state)).applied], ['unconfirmed', 0]);
+  assert.deepEqual(saved(state), before);
+  await state.start();
+  const again = await chat.send(steps);
+  assert.deepEqual([again.reply.engine, asks(again), again.reply.blocks], ['local', ['interrupted', 1, 1], 0]);
+});
+
+for (const losses of [1, 2]) test(`C14 a stored fold is not asked for again when ${losses} of its confirmations are lost`, async t => {
+  let lost = 0;
+  const state = fixture(t, { config: wide, wrap: worker => ({ ...worker, async request(method, params) {
+    const reply = await worker.request(method, params);
+    return method === 'bridge/confirm' && lost-- > 0 ? { error: { message: 'Synthetic loss' } } : reply;
+  } }) });
+  await state.start();
+  const chat = state.chat(), steps = await answer(chat, await remind(chat), logChat, 'FIRST');
+  lost = losses;
+  await chat.send(steps);
+  const applied = losses === 1 ? 1 : 0;
+  for (const restart of [false, true]) {
+    if (restart) await state.start();
+    const next = await chat.send(grow(steps, restart ? 2 : 1)), { blocks, commits } = saved(state);
+    assert.deepEqual([asks(next), next.reply.blocks, count(next.sent, 'OLD_LOG_6120')], [['quiet', 0, 0], 1, 0]);
+    assert.deepEqual([blocks.length, commits.length, notes(state)], [1, 1, 0]);
+    if (!restart) assert.equal((await stages(state)).applied, applied);
+  }
+});
+
+const here = { route: { providerId: 'one' } };
+const another = (steps, options = here) => async (state, chat) => asks(await chat.send(steps, options));
+for (const [change, meanwhile, returns] of [
+  ['another history', another(logChat.with(2, result('old', 'OTHER_731 ' + '新'.repeat(52000)))), true],
+  ['an edited opening', another(logChat.with(0, user('换一个开头。'))), true],
+  ['another chat', async state => { const other = state.chat('anthropic', 'other'); await local(other, opening); return asks(await other.send(logChat, here)); }, true],
+  ['another target', async (state, chat) => {
+    const own = state.target;
+    state.target = () => ({ kind: 'bot', id: 'someone' });
+    const { reply, sent } = await chat.send(logChat, here);
+    state.target = own;
+    assert.notEqual(reply.engine, 'local');
+    return ['quiet', 0, count(sent, interruptedNotice)];
+  }, true],
+  ['another provider', another(grow(logChat), { route: { providerId: 'two' } }), false],
+  ['a return to Bili', async (state, chat) => { for (const engine of ['bili', 'local']) assert.equal((await chat.select(engine)).ok, true); return ['quiet', 0, 0]; }, false],
+]) test('C15 a lost answer belongs to its own history and conditions, not to ' + change, async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const chat = state.chat(), steps = await answer(chat, await remind(chat, here), logChat, 'FIRST');
+  // Reading the status stores the list of chats that settings can switch.
+  await chat.status();
+  await state.start();
+  assert.deepEqual(await meanwhile(state, chat), ['quiet', 0, 0]);
+  const next = await chat.send(change === 'another provider' ? [...grow(logChat), ...grow([])] : steps, here);
+  assert.deepEqual([next.reply.engine, asks(next)], ['local', returns ? ['interrupted', 1, 1] : ['quiet', 0, 0]]);
+  assert.equal(saved(state).blocks.length, 0);
+});
+
+test('C15 a call that may come from another history leaves no note on the current one', async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const chat = state.chat(), other = logChat.with(0, user('另一段历史。'));
+  await remind(chat);
+  // Give the second history a baseline of its own, then interleave both.
+  await chat.send(other.slice(0, 1));
+  await chat.send(grow(logChat));
+  const offered = await chat.send(other);
+  assert.deepEqual([asks(offered), offered.reply.view.recoverable], [['growth', 1, 0], true]);
+  const content = JSON.stringify(logEntries(offered.reply, 'LATE')), ack = await chat.submit(content);
+  assert.ok(ack.receipt);
+  assert.deepEqual([notes(state), state.host.nodeCalls.filter(item => item.method === 'bridge/submitted').length], [0, 0]);
+  await state.start();
+  for (const steps of [answered(other, content, ack), grow(logChat, 2)]) assert.deepEqual(asks(await chat.send(steps)), ['quiet', 0, 0]);
+});
+
+test('C16 a repeat that is lost as well does not come back', async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const chat = state.chat(), first = await answer(chat, await remind(chat), logChat, 'FIRST');
+  await state.start();
+  const again = await chat.send(first);
+  assert.deepEqual([asks(again), again.reply.view.recoverable], [['interrupted', 1, 1], false]);
+  const second = await answer(chat, again, first, 'SECOND');
+  assert.equal(notes(state), 0);
+  await state.start();
+  assert.deepEqual(asks(await chat.send(second)), ['quiet', 0, 0]);
+});
+
+test('C16 a normal notice takes the place of the repeat and can lose its own answer', async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const chat = state.chat(), first = [...await answer(chat, await remind(chat), logChat, 'FIRST'), ...growth];
+  await state.start();
+  const normal = await chat.send(first);
+  assert.deepEqual([asks(normal), normal.reply.view.recoverable, notes(state)], [['growth', 1, 0], true, 0]);
+  const second = await answer(chat, normal, first, 'SECOND');
+  await state.start();
+  assert.deepEqual(asks(await chat.send(second)), ['interrupted', 1, 1]);
+  assert.deepEqual(asks(await chat.send(grow(second))), ['quiet', 0, 0]);
+});
+
+test('C17 the note is one fact without text, repeats change nothing, and older snapshots stay usable', async t => {
+  const messages = [];
+  const state = fixture(t, { config: wide, wrap: worker => ({ ...worker, request(method, params) { messages.push({ method, params }); return worker.request(method, params); } }) });
+  await state.start();
+  const chat = state.chat(), offered = await remind(chat), before = saved(state);
+  const content = JSON.stringify(logEntries(offered.reply, 'CHECKWORD_5518'));
+  messages.length = 0;
+  for (let round = 0; round < 2; round++) assert.equal((await chat.submit(content)).status, 'pending');
+  const sent = messages.filter(item => item.method === 'bridge/submitted');
+  assert.equal(sent.length, 1);
+  const [{ params }] = sent;
+  assert.deepEqual(Object.keys(params).sort(), ['binding', 'epoch', 'format', 'revision', 'sessionId', 'target']);
+  assert.equal(count(messages, 'CHECKWORD_5518'), 0);
+  const after = saved(state);
+  assert.deepEqual(after, { ...before, sessions: before.sessions.map(row => ({ ...row, offer: { ...row.offer, recovery: { ...row.offer.recovery, submitted: true } } })) });
+  assert.deepEqual(Object.keys(after.sessions[0].offer.recovery).sort(), ['selection', 'submitted', 'tier']);
+  const directory = path.dirname(databaseOf(state));
+  for (const name of fs.readdirSync(directory)) for (const text of ['CHECKWORD_5518', 'OLD_LOG_6120'])
+    assert(!fs.readFileSync(path.join(directory, name)).includes(text), name + ' ' + text);
+  const note = change => state.worker.request('bridge/submitted', { ...params, ...change });
+  assert.deepEqual((await note()).result, { state: 'submitted' });
+  for (const change of [{ revision: params.revision + 1 }, { binding: 'local-other' }, { epoch: 'other' }, { format: 'openai' }, { target: { kind: 'bot', id: 'x' } }])
+    assert((await note(change)).error, JSON.stringify(change));
+  assert.deepEqual(saved(state), after);
+
+  // Written before these fields existed, a snapshot has nothing to repeat.
+  await state.worker.stop();
+  const db = new DatabaseSync(databaseOf(state));
+  db.exec("UPDATE sessions SET offer = json_remove(offer, '$.recovery')");
+  db.close();
+  await state.start();
+  const plain = await chat.send(grow(logChat));
+  assert.deepEqual([asks(plain), plain.reply.view.recoverable], [['quiet', 0, 0], false]);
+  // Folding without a notice works as before and leaves no note either.
+  messages.length = 0;
+  const next = await answer(chat, plain, grow(logChat), 'MANUAL');
+  assert.deepEqual([messages.filter(item => item.method === 'bridge/submitted').length, notes(state)], [0, 0]);
+  const folded = await chat.send(next);
+  assert.deepEqual([folded.reply.blocks, count(folded.sent, 'OLD_LOG_6120')], [1, 0]);
+  assert.match((await chat.call('search_context', { query: 'OLD_LOG_6120' })).text, /\bb1\b/);
 });

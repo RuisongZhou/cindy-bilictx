@@ -99,6 +99,9 @@ class EngineRouter {
   // The epoch changes with every switch and every start, so a view offered
   // before either of them can no longer be used.
   epoch(sessionId,target) {return digest(JSON.stringify([this.engine?.info.epoch,this.entry(sessionId,target)?.epoch]));}
+  // The same choice before and after a restart. Every new choice, and every
+  // return to Bili, changes it.
+  selection(sessionId,target) {return digest(JSON.stringify([this.entry(sessionId,target)?.epoch]));}
 
   // One unreadable request only passes this time. A stopped engine, a storage
   // error or repeated failures give the conversation back to Bili.
@@ -126,11 +129,19 @@ class EngineRouter {
       const current=submissions.filter(batch=>batch.view?.epoch===epoch).map(({view,binding,content})=>
         ({...view,epoch:engine.info.epoch,binding,content}));
       const result=await engine.call('prepare',{requestId:id,scope:this.scopeKey(sessionId,target,format),chat:{kind:target.kind,label},request,format,
-        noticeTier:notice?.epoch===epoch?notice.tier:undefined,
+        ...(notice?.epoch===epoch&&{noticeTier:notice.tier,noticeResumed:notice.resumed}),selection:this.selection(sessionId,target),
         sdk:!!googleSdk,gateway:wireName?{wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}:undefined,submissions:current,compaction:!!compaction,trusted:contextLimit,route:JSON.stringify(route??null)});
       this.failures.delete(sessionId);
       if(result.view)result.view.epoch=epoch;
       return result;
+    });
+  }
+  // Notes that a notice was answered, for the view that offered it and only
+  // while the engine and choice that made it are still in use.
+  submitted(sessionId,target,{format,binding,epoch,revision}) {
+    return this.guard(sessionId,target,engine=>{
+      if(epoch!==this.epoch(sessionId,target))throw fault('stale');
+      return engine.call('submitted',{scope:this.scopeKey(sessionId,target,format),binding,revision,selection:this.selection(sessionId,target)});
     });
   }
   confirm(sessionId,target,{id,token}) {

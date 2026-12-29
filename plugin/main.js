@@ -1821,12 +1821,21 @@ async function handle(msg, payload){
       : answer(msg,{status:'refused',applied:false,message:'Another summary for this view is already waiting. Continue normally; the next notice offers what is left.'});
     if (view.local && !view.local.accepts)
       return answer(msg,{status:'refused',applied:false,message:'The user only allows folding after a context notice. Continue normally.'});
-    stages.submitted++;
-    saveActivity();
     // After a history switch this could be a late call from the former view.
     // Only the calling history will receive the matching tool result.
     const offered = view.local && view.overlapUntil > Date.now()
       ? { ...view.local, receipt: crypto.randomUUID() } : view.local;
+    // The summary itself only lives in this process. Store that the notice was
+    // answered before saying so, and a later request can ask again if the
+    // summary is lost. A call that still has to prove its history leaves no note.
+    if (offered?.recoverable && !offered.receipt) {
+      const { target, format, binding } = view, { epoch, revision } = offered;
+      const noted = await rpc('bridge/submitted', { sessionId, target, format, binding, epoch, revision }).catch(() => undefined);
+      if (noted?.state !== 'submitted' || views.get(sessionId) !== view)
+        return answer(msg, { status: 'unavailable', applied: false, message: 'The summary was not accepted. Continue normally.' });
+    }
+    stages.submitted++;
+    saveActivity();
     view.pending={content:msg.args.content,binding:view.binding,count:view.count,view:offered};
     return queued();
   }
@@ -1906,7 +1915,7 @@ async function handle(msg, payload){
     const routeKey = local && JSON.stringify(routeInfo);
     const submissions = local && continuous ? localSubmissions(prior, routeKey, now, serialized.length) : [];
     const pending = continuous ? prior.pending : undefined;
-    const notice = continuous && !pending && prior.local?.noticeTier ? { tier: prior.local.noticeTier, epoch: prior.local.epoch } : undefined;
+    const notice = continuous && !pending && prior.local?.noticeTier ? { tier: prior.local.noticeTier, epoch: prior.local.epoch, resumed: prior.local.resumed } : undefined;
     if (compaction || wireName || !match) views.delete(sessionId);
     const label = typeof target.label === 'string' ? target.label.slice(0, 96) : undefined;
     const contextLimit = await wait(windowLookup);

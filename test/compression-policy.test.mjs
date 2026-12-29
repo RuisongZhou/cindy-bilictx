@@ -56,3 +56,18 @@ test('explicit settings replace the defaults and the reported window', () => {
   assert.deepEqual([tuned.growth, tuned.growthFloor, tuned.high, tuned.minChars, tuned.tiers, tuned.turnAligned], [1000, 20000, 0.6, 700, false, true]);
   assert.equal(resolvePolicy({ minCompressRangeChars: 900, minCompressRange: 700 }).minChars, 900);
 });
+
+test('C16 a lost answer skips the wait for growth and no other condition', () => {
+  const policy = resolvePolicy({}, { trusted: 200000 }), cadence = { ...freshCadence(), baseline: 60000, shown: 60000, shownByTier: { 1: 60000, 2: 60000 } };
+  const ask = (pending, extra) => { const { tier, reason } = decide(policy, cadence, { tokens: 62000, source: 'usage', pending: { 1: 0, 2: 0, 3: 0, ...pending }, ...extra }); return [tier, reason]; };
+  assert.deepEqual(ask({ 1: 50000 }), [null, 'quiet']);
+  assert.deepEqual(ask({ 1: 50000 }, { resume: 1 }), [1, 'interrupted']);
+  assert.deepEqual(ask({ 1: 49999 }, { resume: 1 }), [null, 'quiet']);
+  assert.deepEqual([ask({ 2: 75000 }, { resume: 2 }), ask({ 2: 74999 }, { resume: 2 })], [[2, 'interrupted'], [null, 'quiet']]);
+  // Another tier does not stand in for the one that was answered.
+  assert.deepEqual(ask({ 2: 75000 }, { resume: 1 }), [null, 'quiet']);
+  // A normal reason comes first, and high usage keeps its own rules.
+  assert.deepEqual(ask({ 1: 50000 }, { resume: 1, tokens: 82500 }), [1, 'growth']);
+  assert.deepEqual(ask({ 1: 50000 }, { resume: 1, tokens: 150000, source: 'estimate' }), [null, 'waiting-for-usage']);
+  assert.deepEqual(ask({ 1: 4999 }, { resume: 1, tokens: 150000 }), [null, 'nothing-worthwhile']);
+});

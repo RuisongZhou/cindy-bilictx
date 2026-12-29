@@ -215,6 +215,18 @@ export function openStore({ DatabaseSync, file, lineage, check = false, onStep =
       remember(draft.binding, { revision: draft.session.revision, blocks: draft.blocks, known: draft.known });
     },
 
+    // Notes that the notice in use was answered. The revision stays, because
+    // nothing about the history or its folds has changed.
+    markSubmitted({ scope, binding, revision, selection }) {
+      transaction(() => {
+        const record = row(binding), offer = record && JSON.parse(record.offer);
+        if (record?.scope !== scope || record.revision !== revision || !offer.recovery || offer.recovery.selection !== selection) throw fault('stale');
+        if (offer.recovery.submitted) return;
+        offer.recovery.submitted = true;
+        sql('UPDATE sessions SET offer = ? WHERE binding = ?').run(JSON.stringify(offer), binding);
+      });
+    },
+
     // Records one measured request once. `change` derives the new totals.
     settle(binding, receipt, counts, change) {
       return transaction(() => {

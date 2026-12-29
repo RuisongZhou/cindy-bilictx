@@ -8,7 +8,7 @@ import { countTokens } from '../src/compression/tokens.mjs';
 import { carrierText } from '../src/compression/prompt.mjs';
 import { parseSubmission } from '../src/compression/submission.mjs';
 import { openStore } from '../src/compression/store.mjs';
-import { call, constraint, entry, filler, formats, itemsOf, loginChat, loginSummary, openEngine, outcomeOf, result, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
+import { asks, call, constraint, entry, filler, formats, gatewayName, growth, guide, itemsOf, logChat, logEntries, loginChat, loginSummary, openEngine, opening, outcomeOf, result, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
 
 const format = 'anthropic';
 const chat = steps => toRequest(format, steps);
@@ -436,5 +436,143 @@ for (const protocol of formats) test('a fold survives restarts and growth, ' + p
   assert.deepEqual(grown.slice(0, old.length), old);
   const page = host.read(third, protocol, 'decompress', { blockId: 'b1', find: 'ERR_B_9235' });
   assert.match(page.text, /ERR_B_9235 new log/);
+  host.close();
+});
+
+// A notice that was answered, and whose summary only exists in `pending`.
+const scope = 'scope-' + format, longer = [...logChat, say('ok'), user('next')];
+const asked = reply => asks({ reply, sent: reply.request });
+function answeredNotice(options, extra) {
+  const host = openEngine(options);
+  host.send(chat(opening), { format, ...extra });
+  const offered = host.send(chat(logChat), { format, ...extra });
+  assert.deepEqual(asked(offered), ['growth', 1, 0]);
+  assert.deepEqual(host.mark(offered, format), { state: 'submitted' });
+  return { host, offered, pending: host.offer(offered, logEntries(offered, 'FIRST')) };
+}
+
+test('C12 a prepared fold that outlives its confirmation is dropped and asked for again', () => {
+  let time = 1_000_000;
+  const { host, pending } = answeredNotice({ now: () => time });
+  const before = host.store.current(scope);
+  const draft = host.prepare(chat(longer), { format, pending });
+  assert.equal(draft.blocks, 1);
+  time += 5000;
+  assert.equal(host.confirm(draft).state, 'expired');
+  assert.deepEqual(host.store.current(scope), before);
+  assert.deepEqual(asked(host.send(chat(longer), { format })), ['interrupted', 1, 1]);
+  const current = host.store.current(scope);
+  assert.equal(host.confirm(draft).state, 'unknown');
+  assert.deepEqual(host.store.current(scope), current);
+  assert.equal(current.blocks.length, 0);
+  host.close();
+});
+
+for (const step of ['originals', 'blocks', 'revision']) test('C14 a fold rolled back at ' + step + ' is asked for again after reopening', t => {
+  const file = temporary(t);
+  let failing = false;
+  const { host, pending } = answeredNotice({ file, onStep: name => { if (failing && name === step) throw Error('synthetic failure'); } });
+  const before = host.store.current(scope), draft = host.prepare(chat(longer), { format, pending });
+  assert.equal(draft.blocks, 1);
+  failing = true;
+  assert.throws(() => host.confirm(draft), /synthetic failure/);
+  host.close();
+  const db = new DatabaseSync(file);
+  for (const table of ['blocks', 'originals', 'commits']) assert.equal(db.prepare('SELECT count(*) AS n FROM ' + table).get().n, 0, table);
+  db.close();
+
+  const next = openEngine({ file });
+  assert.deepEqual(next.store.current(scope), before);
+  const again = next.send(chat(longer), { format });
+  assert.deepEqual([asked(again), again.blocks, count(again.request, 'OLD_LOG_6120')], [['interrupted', 1, 1], 0, 1]);
+  const folded = next.send(chat([...longer, say('ok'), user('next')]), { format, pending: next.offer(again, logEntries(again, 'SECOND')) });
+  assert.deepEqual([folded.blocks, folded.nudgeOutcome, count(folded.request, 'OLD_LOG_6120')], [1, 'not-injected', 0]);
+  assert.equal(next.store.current(scope).offer.recovery, undefined);
+  next.close();
+});
+
+test('C16 loading the gateway neither adds a second notice nor opens another repeat', () => {
+  const options = { format, guide: { ...guide, wireName: gatewayName, inspect: 'First load with ToolSearch. ' } };
+  const lookup = (steps, id) => [...steps, call(id, 'ToolSearch', { query: 'select:' + gatewayName }), result(id, 'Loaded the gateway.')];
+  const run = (first, second) => {
+    const { host, offered } = answeredNotice({}, options), replies = [first, second].map(steps => host.send(chat(steps), options));
+    return { host, offered, replies };
+  };
+  // Both causes at once make one notice, and it cannot be renewed any more.
+  const both = run(lookup(logChat, 't1'), lookup(lookup(logChat, 't1'), 't2'));
+  assert.deepEqual(both.replies.map(asked), [['interrupted', 1, 1], ['quiet', 0, 0]]);
+  both.host.close();
+
+  // Loading the gateway after a repeat carries it over once.
+  const after = run(longer, lookup(longer, 't1')), [repeated, renewed] = after.replies;
+  assert.deepEqual([asked(repeated), asked(renewed)], [['interrupted', 1, 1], ['gateway-loaded', 1, 1]]);
+  for (const reply of [repeated, renewed]) assert.equal(reply.view.recoverable, false);
+  assert.throws(() => after.host.mark(renewed, format), { code: 'stale' });
+  assert.deepEqual(asked(after.host.send(chat(lookup(lookup(longer, 't1'), 't2')), options)), ['quiet', 0, 0]);
+  after.host.close();
+
+  // The same renewal of a normal notice can still lose its answer once.
+  const host = openEngine();
+  host.send(chat(opening), options); host.send(chat(logChat), options);
+  const normal = host.send(chat(lookup(logChat, 't1')), options);
+  assert.deepEqual([asked(normal), normal.view.recoverable], [['gateway-loaded', 1, 0], true]);
+  host.mark(normal, format);
+  assert.deepEqual(asked(host.send(chat([...lookup(logChat, 't1'), say('ok'), user('next')]), options)), ['interrupted', 1, 1]);
+  host.close();
+});
+
+test('C16 a repeat waits while usage is unproven or no notice fits, and ends without a candidate', t => {
+  const held = openEngine(), first = held.send(chat(opening), { format });
+  // Requests without a measured size count from the last measured one.
+  assert.equal(held.engine.settle({ binding: first.nativeSessionId, requestId: first.usageRequestId, receipt: 'opening',
+    counts: { input: first.context.windowTokens, cached: 0, output: 1 } }), true);
+  held.mark(held.send(chat(logChat), { format }), format);
+  let steps = logChat;
+  const send = (host, extra) => { steps = [...steps, say('ok'), user('next')]; return host.send(chat(steps), { format, ...extra }); };
+  // Above 75% of a smaller window, estimates alone put a notice off twice.
+  for (let round = 0; round < 2; round++) assert.deepEqual(asked(send(held, { trusted: 75000 })), ['waiting-for-usage', 0, 0]);
+  assert.deepEqual(asked(send(held)), ['interrupted', 1, 1]);
+  assert.deepEqual(asked(send(held)), ['quiet', 0, 0]);
+  held.close();
+
+  // A request that ends with the assistant has no place for a notice.
+  const closed = answeredNotice().host, open = closed.send(chat([...logChat, say('Unfinished')]), { format });
+  assert.deepEqual([open.nudgeOutcome, asked(open)], ['skipped', ['interrupted', 0, 0]]);
+  assert.deepEqual(asked(closed.send(chat([...logChat, say('Unfinished'), user('Go on')]), { format })), ['interrupted', 1, 1]);
+  closed.close();
+
+  // Without sections there is nothing to merge, and the chance is gone.
+  const file = temporary(t), none = answeredNotice({ file }).host, db = new DatabaseSync(file);
+  db.exec("UPDATE sessions SET offer = json_set(offer, '$.recovery.tier', 2)");
+  db.close();
+  steps = logChat;
+  assert.deepEqual(asked(send(none)), ['quiet', 0, 0]);
+  assert.equal(none.store.current(scope).offer.recovery, undefined);
+  none.close();
+});
+
+test('C16 other settings end the chance, including reminders that are switched off', t => {
+  for (const settings of [{ injectNudge: false }, { turnAligned: true }]) {
+    const file = temporary(t);
+    answeredNotice({ file }).host.close();
+    let steps = logChat;
+    for (const current of [settings, {}]) {
+      const host = openEngine({ file, settings: current });
+      steps = [...steps, say('ok'), user('next')];
+      assert.deepEqual(asked(host.send(chat(steps), { format })), ['quiet', 0, 0]);
+      host.close();
+    }
+  }
+});
+
+test('C16 a refused summary has its result and is not asked for again', () => {
+  const { host, offered } = answeredNotice();
+  const refused = host.send(chat(longer), { format, pending: host.offer(offered, 'no ranges here') });
+  assert.deepEqual([outcomeOf(refused).outcome, asked(refused)], ['refused', ['quiet', 1, 0]]);
+  const steps = [...longer, say('ok'), user('next')];
+  assert.deepEqual(asked(host.send(chat(steps), { format })), ['quiet', 0, 0]);
+  // The normal rhythm goes on and can lose an answer of its own.
+  const later = host.send(chat([...steps, ...growth]), { format });
+  assert.deepEqual([asked(later), later.view.recoverable], [['growth', 1, 0], true]);
   host.close();
 });
