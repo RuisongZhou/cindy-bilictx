@@ -125,7 +125,9 @@ export function openStore({ DatabaseSync, file, lineage, check = false, onStep =
         markDamaged(record.binding);
         throw fault('integrity');
       };
-      if (known.length !== record.units || blocks.length + 1 !== record.nextBlock) damaged();
+      const offset = session.offer.codex?.offset ?? 0;
+      if (known.length !== record.units || blocks.length + 1 !== record.nextBlock ||
+          !Number.isSafeInteger(offset) || offset < 0 || blocks.some((block, i) => block.id !== offset + i + 1)) damaged();
       // Bound the intervals before expansion. Live blocks must partition the
       // originals exactly, including after a tier merge. Check content before
       // reusing a fold, not only when the user tries to restore it.
@@ -156,19 +158,35 @@ export function openStore({ DatabaseSync, file, lineage, check = false, onStep =
 
   return {
     // The longest stored history that is a complete prefix of this request.
-    find(scope, digests) {
+    find(scope, digests, accepts) {
       return guard(() => {
         const match = sql("SELECT * FROM sessions WHERE scope = ? AND state = 'live' ORDER BY units DESC, seen DESC").all(scope)
-          .find(record => digests[record.units] === record.digest);
+          .find(record => digests[record.units] === record.digest && (!accepts || accepts(JSON.parse(record.offer))));
         return match && hydrate(match);
       });
     },
-    // Only the generation in use can be read. An edited history leaves the
-    // earlier one behind at once.
+    // Only the latest confirmed generation can authorize retrieval.
     current(scope) {
       return guard(() => {
         const latest = sql('SELECT * FROM sessions WHERE scope = ? ORDER BY seen DESC, rowid DESC LIMIT 1').get(scope);
         return latest?.state === 'live' ? hydrate(latest) : undefined;
+      });
+    },
+    // On a Codex checkpoint inspect only metadata, never try old folds against
+    // the new history. Never skip over a damaged or cleared latest generation.
+    codexHistory(scope) {
+      return guard(() => sql(`SELECT binding, state, revision, route, policy, nextBlock, offer FROM sessions
+        WHERE scope = ? ORDER BY seen DESC, rowid DESC`).all(scope).map(row => ({ ...row,
+        offer: row.state === 'live' ? JSON.parse(row.offer) : {} })));
+    },
+    archive(current, link) {
+      return guard(() => {
+        const source = row(link.binding);
+        if (!source || source.scope !== current.scope || source.binding === current.binding || source.revision !== link.revision ||
+            source.route !== current.route || source.policy !== current.policy || source.format !== 'responses') return;
+        const meta = JSON.parse(source.offer).codex;
+        if (!meta || meta.selection !== current.offer.codex.selection || meta.cache !== current.offer.codex.cache) return;
+        return { ...hydrate(source), archived: true, usersOnly: link.usersOnly };
       });
     },
     submission: (binding, key) => guard(() => sql('SELECT status, created FROM commits WHERE binding = ? AND key = ?').get(binding, key)),

@@ -12,7 +12,9 @@ Older parts of this conversation can be replaced by summaries that you write. Th
 - content is a JSON string holding an array: [{"startId":"m00002","endId":"m00008","summary":"…"}]. Put every range into the same call.
 - compress answers "pending". The fold takes effect with the next request if the earlier conversation is unchanged. Do not repeat a pending call. Go on with the current task right after it.
 - A folded part appears as "[Folded section" with its block ID, such as b1. It records earlier work and is not a new request. When it lacks an exact detail you need, use two read-only tools through the same gateway, ghost_id and namespace: tool:"search_context" with args:{query:"keywords"} finds the section, and tool:"decompress" with args:{blockId:"b1"} returns its original text in pages.
-- Without a notice, work normally and do not call compress.`;
+- Without a notice, work normally and do not call compress.` + (guide.archived
+    ? '\n- After server compaction, search_context can also find earlier sections marked [archived]. Read them with decompress only. Some retain only user text.'
+    : '');
 }
 
 export function carrierText(block) {

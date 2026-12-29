@@ -130,6 +130,7 @@ class EngineRouter {
         ({...view,epoch:engine.info.epoch,binding,content}));
       const result=await engine.call('prepare',{requestId:id,scope:this.scopeKey(sessionId,target,format),chat:{kind:target.kind,label},request,format,
         noticeTier:notice?.epoch===epoch?notice.tier:undefined,selection:this.selection(sessionId,target),
+        codex:format==='responses'&&route?.[2]==='codex',
         sdk:!!googleSdk,gateway:wireName?{wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}:undefined,submissions:current,compaction:!!compaction,trusted:contextLimit,route:JSON.stringify(route??null)});
       this.failures.delete(sessionId);
       if(result.view)result.view.epoch=epoch;
@@ -156,7 +157,8 @@ class EngineRouter {
   }
   async cancel(id) {return this.engine&&!this.engine.dead?this.engine.call('cancel',{requestId:id}):false;}
   retrieve(sessionId,target,{format,binding,tool,args}) {
-    return this.guard(sessionId,target,engine=>engine.call('retrieve',{scope:this.scopeKey(sessionId,target,format),binding,tool,args}));
+    return this.guard(sessionId,target,engine=>engine.call('retrieve',{scope:this.scopeKey(sessionId,target,format),
+      selection:this.selection(sessionId,target),binding,tool,args}));
   }
   async settle({sessionId,requestId,messageId,counts,price}) {
     const offer=this.offers.get(sessionId);

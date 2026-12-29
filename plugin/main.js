@@ -1696,6 +1696,21 @@ function selectEngine({ reqId, id: sessionId, query }) {
 // A tool call only identifies the Cindy session. Keep readback scoped to its
 // latest view. Only already-submitted batches may wait for a different history
 // to return. They live on that view so every invalidation drops them too.
+const viewLife = 60000, codexWait = 15 * viewLife;
+const batchAlive = (batch, now) => now >= batch.created && now - batch.created < (batch.deferred ? codexWait : viewLife);
+const hasWaiting = (view, now) => (view.pending?.deferred && batchAlive(view.pending, now)) ||
+  view.waiting?.some(batch => batch.deferred && batchAlive(batch, now));
+
+// WebSocket deltas cannot be folded. Only a batch already accepted by a
+// still-valid view may wait longer. Neither the view nor the clock is renewed.
+function deferCodexBatch(view, request, route, now) {
+  if (!view?.local || !view.pending || view.format !== 'responses' || view.route?.agentKind !== 'codex' ||
+      route?.agentKind !== 'codex' || typeof request.previous_response_id !== 'string' || !request.previous_response_id.trim() ||
+      request.conversation || now < view.created || now - view.created >= viewLife) return;
+  const key = JSON.stringify([route.model ?? request.model, route.providerId, route.agentKind, route.agentDeviceId]);
+  if (key === view.routeKey) view.pending.deferred = true;
+}
+
 function localSubmissions(prior, routeKey, now, bodyLength) {
   if (prior.routeKey !== routeKey) return [];
   const batches = [];
@@ -1703,8 +1718,8 @@ function localSubmissions(prior, routeKey, now, bodyLength) {
   // limit. Also bound retained content when JSON escaping expands a batch.
   let room = 1085000 - bodyLength, remaining = 128000;
   const waiting = prior.waiting ?? [];
-  for (const batch of prior.pending ? [{ ...prior.pending, created: prior.created }, ...waiting] : waiting) {
-    if (now < batch.created || now - batch.created >= 60000) continue;
+  for (const batch of prior.pending ? [prior.pending, ...waiting] : waiting) {
+    if (!batchAlive(batch, now)) continue;
     if (batch.content.length > remaining) continue;
     const size = JSON.stringify(batch).length;
     if (size > room) continue;
@@ -1813,7 +1828,7 @@ async function handle(msg, payload){
     const queued = () => answer(msg, { status: 'pending', applied: false,
       ...(view.pending.view?.receipt && { receipt: view.pending.view.receipt }),
       message: view.local
-        ? 'Queued only. The next request folds these ranges if the earlier conversation is unchanged. Continue normally; do not repeat this call.'
+        ? 'Queued only. The next complete request can fold these ranges if the earlier conversation is unchanged. Continue normally; do not repeat this call.'
         : 'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.' });
     // One view takes one batch. Sending it again changes nothing, and another
     // batch cannot replace the first.
@@ -1836,7 +1851,8 @@ async function handle(msg, payload){
     }
     stages.submitted++;
     saveActivity();
-    view.pending={content:msg.args.content,binding:view.binding,count:view.count,view:offered};
+    view.pending={content:msg.args.content,binding:view.binding,count:view.count,view:offered,
+      ...(view.local && {created:view.created})};
     return queued();
   }
   if (msg.type !== 'event') return;
@@ -1909,11 +1925,11 @@ async function handle(msg, payload){
     // user requested it here or the harness started it near its limit.
     const compaction = isCompacting(sessionId) || isSummaryRequest(request);
     const now = Date.now();
-    const continuous = !compaction && wireName && match && prior.format === format &&
-      now >= prior.created && now-prior.created < 60000;
+    const same = !compaction && wireName && match && prior.format === format && now >= prior.created;
+    const continuous = same && now-prior.created < viewLife;
     const routeInfo = local && [route?.model??request.model,route?.providerId,route?.agentKind,route?.agentDeviceId];
     const routeKey = local && JSON.stringify(routeInfo);
-    const submissions = local && continuous ? localSubmissions(prior, routeKey, now, serialized.length) : [];
+    const submissions = local && same ? localSubmissions(prior, routeKey, now, serialized.length) : [];
     const pending = continuous ? prior.pending : undefined;
     const notice = continuous && !pending && prior.routeKey === routeKey && prior.local?.noticeTier ? { tier: prior.local.noticeTier, epoch: prior.local.epoch } : undefined;
     if (compaction || wireName || !match) views.delete(sessionId);
@@ -1974,7 +1990,8 @@ async function handle(msg, payload){
         if (latestPayloads.get(sessionId) !== payload) return;
         if (compaction) return target.kind === 'bot' ? rememberBypass(sessionId, payload, route, reason) : rememberContext(sessionId);
         if (result.request && result.nativeSessionId) {
-          for (const [key,view] of views) if (Date.now()-view.created >= 60000) views.delete(key);
+          const cleanupAt = Date.now();
+          for (const [key,view] of views) if (cleanupAt-view.created >= viewLife && !hasWaiting(view, cleanupAt)) views.delete(key);
           views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:sent,route,
             binding:result.nativeSessionId,count:history.length,local:result.view,
             ...(result.view && { routeKey,
@@ -2068,6 +2085,7 @@ cindy.onHostMessage(msg=>{
       return allow(msg.hookId);
     };
     if (request?.previous_response_id || request?.conversation) {
+      deferCodexBatch(views.get(sessionId), request, route, payload.at);
       return bypass('incremental');
     }
     if (!Number.isFinite(msg.deadline) || Date.now()+40 >= msg.deadline) {

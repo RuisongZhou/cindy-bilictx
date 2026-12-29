@@ -592,3 +592,32 @@ test('C18 a repeated notice is carried over only while its view and conditions l
     host.close();
   }
 });
+
+test('C20 cancelling a checkpoint with a full prefix grants no archive and consumes no pending fold', t => {
+  const host = openEngine({ settings: { turnAligned: true } });
+  t.after(() => host.close());
+  const options = { format: 'responses', codex: true };
+  const request = steps => {
+    const body = toRequest('responses', steps);
+    body.input.forEach((item, i) => { if (item.role === 'user') item.id = 'msg_synthetic_' + i; });
+    return body;
+  };
+  const original = host.send(request(loginChat), options);
+  const folded = host.send(request(more), { ...options, pending: host.offer(original, [entry('m00002', 'm00008', loginSummary)]) });
+  assert.equal(folded.blocks, 1);
+  const appended = request(more);
+  appended.input.push({ type: 'compaction', encrypted_content: 'opaque' }, ...toRequest('responses', [user('after')]).input);
+  const next = { ...options, submissions: [host.offer(folded, [entry('m00010', 'm00010', 'DO_NOT_REUSE ' + loginSummary)])] };
+  const draft = host.prepare(appended, next);
+  assert.equal(draft.blocks, 0);
+  assert.equal(count(draft.request, '[archived]'), 1);
+  assert.equal(count(draft.request, 'DO_NOT_REUSE'), 0);
+  assert.equal(host.engine.cancel({ requestId: draft.usageRequestId }), true);
+  const read = reply => host.read(reply, 'responses', 'decompress', { blockId: 'b1' });
+  assert.throws(() => read(draft), { code: 'stale' });
+  assert.equal(read(folded).archived, undefined);
+  const accepted = host.send(appended, next);
+  assert.equal(accepted.outcome, null);
+  assert.equal(read(accepted).archived, true);
+  assert.equal(host.store.totals().folds, 1);
+});

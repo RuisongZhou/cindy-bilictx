@@ -31,6 +31,8 @@ From 0.4.0, a single session can use the local engine that comes with the plugin
 
 While the local view is valid, `status.localRewrite` reports the character counts before and after the plugin rewrite and the number of active blocks for this chat. These figures do not establish provider delivery or billing. When subagents share the chat ID, a different history can invalidate a pending summary.
 
+Codex deltas pass through unchanged. A submitted summary can wait in memory for a full request for up to 15 minutes from the original view. Submitting a new summary or reading original text still requires a view less than 60 seconds old. After server compaction, the plugin checks the retained user messages and can search up to three previous generations. Search marks these read-only sections with `[archived]`. Without stable message IDs, only user text still present in the request can be recovered. Ambiguous histories stay separate.
+
 The two engines do not share compressed content. After a switch, the new engine starts again from the full chat, so the first message can send more. When you return to Bili, its earlier folds apply again if that part of the chat has not changed.
 
 If the local engine cannot start, cannot read or write its data, finds the data incomplete, or fails three times in a row, the session returns to Bili and **Sessions** gives the reason. The request that failed is sent unchanged. Both engines read the same `compress.jsonc`. The local engine cannot provide `messageTimestamps: true`, so you cannot switch to it while that is set. `visibilityMarkers` and `streamSummary` only affect the standalone Bili proxy and do nothing in Cindy with either engine.

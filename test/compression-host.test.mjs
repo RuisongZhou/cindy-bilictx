@@ -613,6 +613,220 @@ test('W01c a refreshed Claude catalogue and a plain ToolSearch response get new 
   assert.equal(count(next.sent, '[Context notice,'), 1);
 });
 
+// C19: a WebSocket delta changes neither the authorized view nor SQLite.
+const codexRoute = { route: { agentKind: 'codex', model: 'synthetic-model', providerId: 'official' } };
+const delta = { type: 'response.create', input: [], previous_response_id: 'resp_synthetic' };
+test('C19 an accepted Codex submission waits for a full replay without keeping tool access alive', async t => {
+  const start = Date.now(), state = fixture(t, { now: () => start + state.clock });
+  await state.start();
+  const chat = state.chat('responses');
+  await local(chat);
+  await chat.send(loginChat, codexRoute);
+  const content = [loginEntry('responses', 'DELAYED ' + loginSummary)];
+  assert.equal((await chat.submit(content)).status, 'pending');
+  const before = saved(state);
+  for (const age of [3000, 61000, 120000]) {
+    state.clock = age;
+    assert.equal((await chat.send(delta, codexRoute)).action, 'allow');
+  }
+  assert.deepEqual(saved(state), before);
+  assert.equal((await chat.submit(content)).status, 'unavailable');
+  assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'unavailable');
+  assert.equal((await chat.status()).localRewrite, undefined);
+  // Exercise global expiry cleanup, then the same-ID waiting list.
+  await state.chat('responses', 'another').send(loginChat, codexRoute);
+  const other = await chat.send(sibling('UNRELATED'), codexRoute);
+  assert.deepEqual([other.reply.blocks, count(other.sent, 'DELAYED')], [0, 0]);
+  state.clock = 899999;
+  const replay = await chat.send(grow(loginChat), codexRoute);
+  assert.deepEqual([replay.reply.blocks, count(replay.sent, 'DELAYED'), count(replay.sent, 'ERR_A_4711')], [1, 1, 0]);
+  assert.equal((await chat.send(grow(loginChat, 2), codexRoute)).reply.outcome, null);
+  assert.equal(saved(state).commits.length, 1);
+});
+
+for (const stop of ['no delta', 'prewarm', 'conversation', 'too late', 'limit', 'route', 'selection', 'target', 'restart'])
+test('C19 no delayed Codex replay after ' + stop, async t => {
+  const start = Date.now(), state = fixture(t, { now: () => start + state.clock });
+  await state.start();
+  const chat = state.chat('responses');
+  await local(chat); await chat.send(loginChat, codexRoute);
+  assert.equal((await chat.submit([loginEntry('responses')])).status, 'pending');
+  state.clock = stop === 'too late' ? 60000 : 1000;
+  if (stop !== 'no delta') await chat.send(stop === 'prewarm' ? { ...delta, generate: false }
+    : stop === 'conversation' ? { conversation: 'elsewhere' } : delta, codexRoute);
+  if (stop === 'route') await chat.send(delta, { route: { ...codexRoute.route, providerId: 'elsewhere' } });
+  if (stop === 'selection') { await chat.select('bili'); await chat.select('local'); }
+  if (stop === 'target') {
+    const resolve = state.target;
+    state.target = () => undefined;
+    assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'unavailable');
+    state.target = resolve;
+  }
+  if (stop === 'restart') await state.start();
+  if (stop === 'limit') { state.clock = 899999; await chat.send(delta, codexRoute); }
+  state.clock = stop === 'limit' ? 900000 : 65000;
+  const replay = await chat.send(grow(loginChat), codexRoute);
+  assert.deepEqual([replay.reply.blocks, count(replay.sent, 'ERR_A_4711'), saved(state).commits.length], [0, 1, 0]);
+});
+
+// C20–21: structural replay of the official Codex session. All text, IDs
+// and encrypted placeholders are synthetic. No account or live model needed.
+const codexItems = steps => toRequest('responses', steps).input.map(item =>
+  item.role === 'user' ? { ...item, id: 'msg_' + randomUUID() } : item);
+const appendCodex = (body, steps) => ({ ...body, input: [...body.input, ...codexItems(steps)] });
+const compactCodex = (body, name = 'one') => ({ ...body, input: [
+  { role: 'developer', content: 'refreshed tool catalog ' + name },
+  ...body.input.filter(item => item.role === 'user'),
+  ...codexItems([user('<environment_context>new</environment_context>')]),
+  { type: 'compaction', encrypted_content: 'opaque-' + name },
+  ...codexItems([user('continue ' + name)]),
+] });
+async function foldedCodex(t, { ids = true, wrap } = {}) {
+  const state = fixture(t, { config: {}, wrap });
+  await state.start();
+  const chat = state.chat('responses');
+  await local(chat);
+  const steps = loginChat.with(0, user('RC_ROW_71 ' + filler('synthetic ledger', 6250)));
+  const request = toRequest('responses', steps, { prompt_cache_key: 'private synthetic thread' });
+  if (ids) request.input = codexItems(steps);
+  await chat.send(request, codexRoute);
+  const batch = [entry('m00001', 'm00008', 'ARCHIVE_SUMMARY ' + loginSummary)];
+  assert.equal((await chat.submit(batch)).status, 'pending');
+  const before = appendCodex(request, [say('ok'), user('check the ledger')]);
+  const fold = await chat.send(before, codexRoute);
+  assert.deepEqual([fold.reply.blocks, count(fold.sent, 'RC_ROW_71'), count(fold.sent, 'ERR_A_4711')], [1, 0, 0]);
+  return { state, chat, before, fold, batch };
+}
+
+test('C20 Codex checkpoints preserve read-only b1, then b2, across another fold and restart', async t => {
+  const { state, chat, before, fold } = await foldedCodex(t);
+  const old = await chat.call('decompress', { blockId: 'b1' });
+  const body = appendCodex(compactCodex(before), [user(filler('NEW_ROW_17', 6400)), ...tailSteps]);
+  const first = await chat.send(body, codexRoute);
+  assert.notEqual(first.reply.nativeSessionId, fold.reply.nativeSessionId);
+  assert.deepEqual([first.reply.blocks, count(first.sent, 'opaque-one'), count(first.sent, 'ARCHIVE_SUMMARY')], [0, 1, 0]);
+  assert.equal(first.reply.context.foldCount, 0);
+  const read = (blockId = 'b1', args = {}) => chat.call('decompress', { blockId, ...args });
+  assert.deepEqual(await read(), { ...old, archived: true });
+  assert.match((await read('b1', { offset: old.nextOffset })).text, /ERR_B_9235/);
+  assert.match((await chat.call('search_context', { query: 'ERR_A_4711' })).text, /b1 .archived.*ERR_A_4711/);
+  assert.match((await chat.call('search_context', { query: 'ARCHIVE_SUMMARY' })).text, /b1 .archived/);
+  const index = body.input.findIndex(item => JSON.stringify(item).includes('NEW_ROW_17')) + 1;
+  // A checkpoint switches bindings while the former view may still be in
+  // flight. As for a sibling, only the paired gateway receipt can settle it.
+  const content = JSON.stringify([entry('m' + index, 'm' + index, 'NEXT_SUMMARY ' + loginSummary)]);
+  const ack = await chat.submit(content);
+  assert.equal(ack.status, 'pending');
+  assert.ok(ack.receipt);
+  const after = appendCodex(body, answered([], content, ack));
+  const second = await chat.send(after, codexRoute);
+  assert.deepEqual([second.reply.blocks, count(second.sent, '[Folded section b2 '), count(second.sent, 'NEW_ROW_17')], [1, 1, 0]);
+  assert.match((await read()).text, /RC_ROW_71/);
+  assert.match((await read('b2')).text, /NEW_ROW_17/);
+  const twice = compactCodex(after, 'two');
+  assert.equal((await chat.send(twice, codexRoute)).reply.blocks, 0);
+  await state.start();
+  assert.equal((await read()).status, 'unavailable');
+  const fresh = await chat.send(appendCodex(twice, [say('yes'), user('resume')]), codexRoute);
+  assert.equal(fresh.reply.blocks, 0);
+  assert.deepEqual(await read(), { ...old, archived: true });
+  assert.equal((await read('b2')).archived, true);
+  const db = saved(state);
+  assert.deepEqual([db.commits.length, db.blocks.map(b => b.id).sort()], [2, [1, 2]]);
+  assert.doesNotMatch(JSON.stringify(db.sessions.map(row => row.offer)), /private synthetic thread|msg_|opaque-one|RC_ROW_71|ARCHIVE_SUMMARY/);
+});
+
+test('C20 Codex without stable IDs only recovers the retained user text', async t => {
+  const { chat, before } = await foldedCodex(t, { ids: false });
+  await chat.send(compactCodex(before), codexRoute);
+  const page = await chat.call('decompress', { blockId: 'b1', find: 'RC_ROW_71' });
+  assert.deepEqual([page.status, page.archived, page.retainedUserTextOnly], ['ok', true, true]);
+  assert.match(page.text, /RC_ROW_71/);
+  assert.doesNotMatch(page.text, /ERR_A_4711|read_log|ERR_B_9235|ARCHIVE_SUMMARY/);
+  for (const query of ['ERR_A_4711', 'ARCHIVE_SUMMARY'])
+    assert.equal(count(await chat.call('search_context', { query }), query), 0);
+});
+
+for (const change of ['user', 'id', 'cache', 'marker', 'provider', 'selection', 'sibling', 'old revision'])
+test('C21 Codex checkpoint cannot grant access across ' + change, async t => {
+  const { chat, before } = await foldedCodex(t);
+  const body = structuredClone(compactCodex(before));
+  if (change === 'user') body.input[1].content[0].text += ' edited';
+  if (change === 'id') body.input[1].id = 'msg_' + randomUUID();
+  if (change === 'cache') body.prompt_cache_key = 'another thread';
+  if (change === 'marker') body.input.splice(-2, 1, ...codexItems([user(JSON.stringify(body.input.at(-2)))]));
+  if (change === 'selection') { await chat.select('bili'); await chat.select('local'); }
+  if (change === 'sibling') {
+    const different = structuredClone(before);
+    different.input[3].output = 'never reveal this sibling ' + filler('other', 6100);
+    await chat.send(different, codexRoute);
+    await chat.send(before, codexRoute);
+  }
+  if (change === 'old revision') {
+    await chat.send(body, codexRoute);
+    assert.equal((await chat.call('decompress', { blockId: 'b1' })).archived, true);
+    await chat.send(appendCodex(before, [user('changed old history')]), codexRoute);
+  }
+  const route = change === 'provider' ? { ...codexRoute.route, providerId: 'another' } : codexRoute.route;
+  assert.equal((await chat.send(body, { route })).reply.blocks, 0);
+  assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'not-found');
+  assert.equal(count(await chat.call('search_context', { query: 'ERR_A_4711' }), 'ERR_A_4711'), 0);
+});
+
+test('C19 identical input on another cache key cannot consume a deferred batch', async t => {
+  const start = Date.now(), state = fixture(t, { now: () => start + state.clock });
+  await state.start();
+  const chat = state.chat('responses');
+  await local(chat);
+  const source = toRequest('responses', loginChat, { prompt_cache_key: 'A' });
+  const first = await chat.send(source, codexRoute);
+  await chat.submit([loginEntry('responses')]);
+  await chat.send(delta, codexRoute);
+  state.clock = 95000;
+  const body = appendCodex(source, [user('next')]);
+  const foreign = await chat.send({ ...body, prompt_cache_key: 'B' }, codexRoute);
+  assert.notEqual(first.reply.nativeSessionId, foreign.reply.nativeSessionId);
+  assert.equal(foreign.reply.blocks, 0);
+  const own = await chat.send(body, codexRoute);
+  assert.equal(own.reply.nativeSessionId, first.reply.nativeSessionId);
+  assert.equal(own.reply.blocks, 1);
+  assert.equal((await chat.send({ ...body, prompt_cache_key: 'B' }, codexRoute)).reply.blocks, 0);
+});
+
+test('C20 only three former Codex generations stay readable and their numbers are never recycled', async t => {
+  const { chat, before, state } = await foldedCodex(t);
+  let body = before;
+  for (let n = 2; n <= 5; n++) {
+    const label = 'ledger-' + n;
+    const window = appendCodex(compactCodex(body, label), [user(filler(label, 6300)), ...tailSteps]);
+    await chat.send(window, codexRoute);
+    const ref = 'm' + (window.input.findIndex(item => item.content?.[0]?.text?.startsWith(label)) + 1);
+    const content = JSON.stringify([entry(ref, ref, loginSummary)]);
+    const ack = await chat.submit(content);
+    body = appendCodex(window, answered([], content, ack));
+    const next = await chat.send(body, codexRoute);
+    assert.equal(count(next.sent, '[Folded section b' + n + ' '), 1);
+    assert.equal(next.reply.blocks, 1);
+  }
+  assert.equal(saved(state).blocks.length, 5);
+  assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'not-found');
+  for (let n = 2; n <= 5; n++) {
+    const result = await chat.call('decompress', { blockId: 'b' + n });
+    assert.equal(!!result.archived, n < 5);
+    assert.ok(result.text.includes('ledger-' + n));
+  }
+});
+
+test('C21 extra user turns retained from a delta do not prove the hidden tool history', async t => {
+  const { chat, before } = await foldedCodex(t);
+  const compact = compactCodex(appendCodex(before, [user('not seen in a full request')]));
+  await chat.send(compact, codexRoute);
+  const page = await chat.call('decompress', { blockId: 'b1' });
+  assert.equal(page.retainedUserTextOnly, true);
+  assert.match(page.text, /RC_ROW_71/);
+  assert.doesNotMatch(page.text, /ERR_A_4711|ERR_B_9235/);
+});
+
 // C11 to C17: the model answers a notice, and its summary is lost before a
 // confirmed request has settled it.
 const wide = { modelContextLimit: 200000 };

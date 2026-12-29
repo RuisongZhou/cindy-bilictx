@@ -3,6 +3,7 @@ import { decode, frameTokens, render, sizeOf } from './wire/index.mjs';
 import { analyse, prefixDigests } from './history.mjs';
 import { activeBlocks, blockRanges, createView, fromRanges, messageRanges } from './project.mjs';
 import { gatewayLookup } from './lookup.mjs';
+import { cacheIdentity, checkpoint, codexHistory } from './codex.mjs';
 import { advance, afterFold, decide, effectiveTokens, freshCadence, resolvePolicy } from './policy.mjs';
 import { applySubmission, carriers, publicOutcome } from './fold.mjs';
 import { interruptedText, notice, outcomeText, reminder, remainderText, tagTexts, transportNote } from './prompt.mjs';
@@ -78,7 +79,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
   function consume({ pending, session, decoded, history, policy, binding, route, wireName }) {
     if (!pending) return;
     if (pending.epoch !== epoch || pending.binding !== binding || !session || pending.revision !== session.revision ||
-        pending.units !== session.units || route !== session.route) return foreign();
+        pending.units !== session.units || route !== session.route || session.policy !== policy.version) return foreign();
     // A late call can arrive with only the shared session ID. A receipt is
     // evidence only in a newly appended, paired result of the actual gateway.
     // User text and results from other tools cannot stand in for it.
@@ -89,7 +90,8 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     const key = entries && submissionKey({ binding, revision: session.revision, epoch }, entries);
     if (key && store.submission(binding, key)) return { status: 'noop', created: [], rejected: [{ reason: 'already-folded' }] };
     const offered = createView(analyse(decoded.units.slice(0, session.units), session.known), session.blocks, policy);
-    return { ...applySubmission({ entries, offered, history, blocks: session.blocks, policy, offer: session.offer, nextBlock: session.nextBlock, at: now() }), key };
+    const nextBlock = session.nextBlock + (session.offer.codex?.offset ?? 0);
+    return { ...applySubmission({ entries, offered, history, blocks: session.blocks, policy, offer: session.offer, nextBlock, at: now() }), key };
   }
 
   function measure(session, route, tokens) {
@@ -99,7 +101,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
   }
 
-  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '', selection = '' }) {
+  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '', selection = '', codex = false }) {
     const started = performance.now();
     const decoded = decode(request, { format, sdk });
     const receipt = describe(decoded);
@@ -110,7 +112,13 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     if (waiting && !compaction) drafts.delete(waiting.requestId);
 
     const digests = prefixDigests(decoded.units);
-    const session = store.find(scope, digests);
+    const isCodex = codex && format === 'responses';
+    const boundary = isCodex ? checkpoint(decoded.items) : -1;
+    const cache = isCodex ? cacheIdentity(request) : undefined;
+    let session = store.find(scope, digests, isCodex ? offer => !offer.codex || offer.codex.cache === cache : undefined);
+    // Even an appended checkpoint ends the generation. No submission may
+    // cross it, even if the server retained every item of the previous input.
+    if (session && boundary >= 0 && decoded.units[session.units - 1].item < boundary) session = undefined;
     // Only a complete prefix match can select a submitted batch. Never report
     // another history's refusal here. consume still checks revision and route.
     if (submissions) pending = session && submissions.find(batch => batch.binding === session.binding);
@@ -149,6 +157,9 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       return { ...passed('folded'), request: view.request, blocks: standing, ranges: [], nudgeOutcome: 'not-injected', nativeSessionId: compaction ? binding : undefined, outcome: null };
     }
 
+    const codexState = isCodex ? codexHistory({ store, scope, session, items: decoded.items, boundary, cache, route, selection, policy })
+      : session?.offer.codex?.offset ? { offset: session.offer.codex.offset } : undefined;
+    if (codexState?.archives?.length) guide = { ...guide, archived: true };
     let outcome = consume({ pending, session, decoded, history, policy, binding, route, wireName: guide?.wireName });
     let blocks = outcome?.blocks ?? session?.blocks ?? [];
     let plain;
@@ -218,7 +229,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       session: {
         binding, scope, generation, revision: (session?.revision ?? 0) + 1, units: history.units.length, digest: digests.at(-1),
         nextBlock: (session?.nextBlock ?? 1) + created.length, confirmed: digest(requestId + token), format: decoded.format, policy: policy.version, route, cadence,
-        offer: { nudged, renewal: nudged && !lookup ? { tier: decision.tier, selection, resumed: resumed || undefined } : undefined, recovery,
+        offer: { nudged, codex: codexState, renewal: nudged && !lookup ? { tier: decision.tier, selection, resumed: resumed || undefined } : undefined, recovery,
           ranges: offered.map(({ tier, startRef, endRef, first, last }) => ({ tier, startRef, endRef, first, last })) },
         last: { request: requestId, estimate: sent.tokens, avoided: active.reduce((sum, block) => sum + block.originalTokens - block.carrierTokens, 0), cost },
         usage: session?.route === route ? session.usage : undefined, economics: session?.economics, context,
@@ -256,11 +267,20 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return saved ? { state: 'committed', repeated: true, binding: saved.binding, revision: saved.revision, status: saved.status, blocksCreated: saved.created } : { state: 'unknown' };
   }
 
-  function retrieve({ scope, binding, tool, args }) {
+  function retrieve({ scope, binding, tool, args, selection = '' }) {
     const session = store.current(scope);
     if (!session || session.binding !== binding) throw fault('stale');
-    if (tool === 'search_context') return search(store, session, args);
-    if (tool === 'decompress') return restore(store, session, args);
+    function* readable() {
+      yield session;
+      const codex = session.offer.codex;
+      if (!codex || codex.selection !== selection) return;
+      for (const link of codex.archives ?? []) {
+        const source = store.archive(session, link);
+        if (source) yield source;
+      }
+    }
+    if (tool === 'search_context') return search(store, readable(), args);
+    if (tool === 'decompress') return restore(store, readable(), args);
     throw fault('stale');
   }
 
