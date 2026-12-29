@@ -639,7 +639,7 @@ async function remind(chat, options) {
 async function answer(chat, { reply }, steps, name) {
   const content = JSON.stringify(logEntries(reply, name)), ack = await chat.submit(content);
   assert.equal(ack.status, 'pending');
-  return answered(steps, content, ack);
+  return (chat.answered ?? answered)(steps, content, ack);
 }
 
 for (const format of formats) test('C11 an answered notice comes back once after a restart, ' + format, async t => {
@@ -866,4 +866,125 @@ test('C17 the note is one fact without text, repeats change nothing, and older s
   const folded = await chat.send(next);
   assert.deepEqual([folded.reply.blocks, count(folded.sent, 'OLD_LOG_6120')], [1, 0]);
   assert.match((await chat.call('search_context', { query: 'OLD_LOG_6120' })).text, /\bb1\b/);
+});
+
+// C18: harnesses that look for the gateway in a step of its own. Pi's tools and
+// results follow Cindy's Pi bridge, Claude's follow Claude Code. How Grok words
+// a result is an assumption.
+const string = { type: 'string' }, object = { type: 'object' };
+const ghostSchema = { type: 'object', properties: { ghost_id: string, namespace: string, tool: string, args: object }, required: ['ghost_id', 'tool'] };
+const declare = {
+  anthropic: tools => tools.map(({ name, schema }) => ({ name, input_schema: schema })),
+  openai: tools => tools.map(({ name, schema }) => ({ type: 'function', function: { name, parameters: schema } })),
+  responses: tools => tools.map(({ name, schema }) => ({ type: 'function', name, parameters: schema })),
+  google: tools => [{ functionDeclarations: tools.map(({ name, schema }) => ({ name, parametersJsonSchema: schema })) }],
+};
+const piHarness = format => ({ label: 'Pi ' + format, format, route: { agentKind: 'pi', providerId: 'one' }, inspect: 'First inspect cindy/ghost_call',
+  tools: [
+    { name: 'cindy_mcp_list_tools', schema: { type: 'object', properties: { server: string, query: string, offset: { type: 'integer' }, limit: { type: 'integer' }, tool: string }, additionalProperties: false } },
+    { name: 'cindy_mcp_call_tool', schema: { type: 'object', properties: { server: string, tool: string, args: { type: 'object', additionalProperties: true } }, required: ['server', 'tool'], additionalProperties: false } },
+  ],
+  lookup: 'cindy_mcp_list_tools', args: { server: 'cindy', tool: 'ghost_call' },
+  found: { ok: true, tools: [{ server: 'cindy', name: 'ghost_call', description: 'Calls a plugin tool.', inputSchema: ghostSchema }] },
+  gateway: 'cindy_mcp_call_tool', wrap: args => ({ server: 'cindy', tool: 'ghost_call', args }),
+  misses: { 'another tool': { args: { server: 'cindy', tool: 'ghost_info' }, found: { ok: true, tools: [{ server: 'cindy', name: 'ghost_info', inputSchema: object }] } },
+    'another server': { args: { server: 'other', tool: 'ghost_call' } }, 'a failure': { found: { ok: false, errorCode: 'UNKNOWN_TOOL', availableTools: ['call_tool'] } } } });
+const grokHarness = { label: 'Grok', format: 'responses', route: { agentKind: 'acp', harnessId: '_root__grok-acp:grok', providerId: 'one' }, inspect: 'First find the Cindy MCP gateway',
+  tools: [{ name: 'search_tool', schema: { type: 'object', properties: { query: string } } }, { name: 'use_tool', schema: { type: 'object', properties: { tool_name: string, tool_input: object } } }],
+  lookup: 'search_tool', args: { query: 'cindy__ghost_call' }, found: { tools: [{ name: 'cindy__ghost_call', input_schema: ghostSchema }] },
+  gateway: 'use_tool', wrap: args => ({ tool_name: 'cindy__ghost_call', tool_input: args }),
+  misses: { 'another tool': { args: { query: 'cindy__ghost_info' }, found: { tools: [{ name: 'cindy__ghost_info', input_schema: object }] } },
+    'another server': { found: { tools: [{ name: 'other__ghost_call', input_schema: ghostSchema }] } }, 'a failure': { found: 'No tool matches cindy__ghost_call' } } };
+const claudeHarness = { label: 'Claude', format: 'anthropic', route: { agentKind: 'cc', providerId: 'one' }, inspect: 'First load the Cindy MCP gateway',
+  lead: [user('<system-reminder>\nThe following deferred tools are now available via ToolSearch.\n\nmcp__cindy__ghost_call\nmcp__cindy__ghost_info\n</system-reminder>')],
+  tools: [{ name: 'ToolSearch', schema: { type: 'object', properties: { query: string } } }],
+  lookup: 'ToolSearch', args: { query: 'select:mcp__cindy__ghost_call' }, found: 'Loaded the gateway.', after: [user('Tool loaded.')],
+  gateway: 'mcp__cindy__ghost_call', wrap: args => args,
+  misses: { 'another tool': { args: { query: 'select:mcp__cindy__ghost_info' } }, 'keywords only': { args: { query: 'ghost' } }, 'a failure': { found: 'No matching deferred tools found' } } };
+
+function client(state, harness, id) {
+  const chat = state.chat(harness.format, id);
+  return { ...chat,
+    send: (steps, { route } = {}) => chat.send(toRequest(harness.format, [...harness.lead ?? [], ...steps], { tools: declare[harness.format](harness.tools) }), { route: { ...harness.route, ...route } }),
+    answered: (steps, content, ack) => { const id = 'fold' + steps.length; return [...steps,
+      toolCall(id, harness.gateway, harness.wrap({ ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: { content } })),
+      result(id, JSON.stringify({ ok: true, result: ack }), { name: harness.gateway }), say('ok'), user('next')]; },
+    lookUp(steps, { name = harness.lookup, args = harness.args, found = harness.found, after = harness.after ?? [] } = {}) {
+      const id = 'lookup' + steps.length;
+      return [...steps, toolCall(id, name, args), result(id, typeof found === 'string' ? found : JSON.stringify(found), { name }), ...after];
+    } };
+}
+const reselect = async chat => { for (const engine of ['bili', 'local']) assert.equal((await chat.select(engine)).ok, true); };
+
+for (const harness of [...formats.map(piHarness), grokHarness, claudeHarness]) test('C18 finding the gateway keeps a notice for one more request, ' + harness.label, async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const chat = client(state, harness, 'chat'), first = await remind(chat);
+  assert.equal(count(first.sent, harness.inspect), 1);
+  // The lookup is not an answer. Its result brings the ranges back.
+  const found = chat.lookUp(logChat), normal = await chat.send(found);
+  assert.deepEqual([asks(normal), normal.reply.view.recoverable, normal.reply.blocks, notes(state)], [['gateway-loaded', 1, 0], true, 0, 0]);
+  assert.equal(count(normal.sent, harness.inspect), 0);
+  const steps = await answer(chat, normal, found, 'FIRST');
+  assert.equal(notes(state), 1);
+  await state.start();
+  const again = await chat.send(steps);
+  assert.deepEqual([asks(again), again.reply.view.recoverable], [['interrupted', 1, 1], false]);
+  // The repeat is carried over as well, and then its chance is used up.
+  const refound = chat.lookUp(steps), renewed = await chat.send(refound);
+  assert.deepEqual([asks(renewed), renewed.reply.view.recoverable, count(renewed.sent, harness.inspect)], [['gateway-loaded', 1, 1], false, 0]);
+  const last = await answer(chat, renewed, refound, 'SECOND');
+  assert.equal(notes(state), 0);
+  await state.start();
+  const quiet = await chat.send(last);
+  assert.deepEqual([asks(quiet), quiet.reply.blocks, saved(state).blocks.length], [['quiet', 0, 0], 0, 0]);
+});
+
+for (const harness of [piHarness('openai'), grokHarness, claudeHarness]) test('C18 other lookups and later messages do not keep a notice, ' + harness.label, async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const cases = { ...harness.misses, 'an unrelated tool': { name: 'read_log' }, 'a new request': { after: [user('换一个任务。')] }, 'a finished step': { after: [say('ok'), user('next')] } };
+  for (const [name, change] of Object.entries(cases)) {
+    const chat = client(state, harness, name);
+    await remind(chat);
+    const { reply, sent } = await chat.send(chat.lookUp(logChat, change));
+    assert.deepEqual([asks({ reply, sent }), reply.view.recoverable], [['quiet', 0, 0], false], name);
+  }
+  // Two calls at once leave open what the step was for.
+  const pair = client(state, harness, 'pair');
+  await remind(pair);
+  const [asked, found] = pair.lookUp(logChat).slice(logChat.length);
+  assert.deepEqual(asks(await pair.send([...logChat, toolCall('side', 'read_log'), asked, result('side', 'log'), found])), ['quiet', 0, 0]);
+  // A second lookup in a row has no notice of its own to keep.
+  const twice = client(state, harness, 'twice');
+  await remind(twice);
+  const once = twice.lookUp(logChat);
+  assert.deepEqual([asks(await twice.send(once)), asks(await twice.send(twice.lookUp(once)))], [['gateway-loaded', 1, 0], ['quiet', 0, 0]]);
+});
+
+for (const harness of [claudeHarness, piHarness('openai'), grokHarness]) test('C18 a lookup cannot take a notice to another history, route or choice, ' + harness.label, async t => {
+  const state = fixture(t, { config: wide }); await state.start();
+  const base = grow(logChat), edited = steps => steps.with(0, user('换一个开头。'));
+  const changes = {
+    nothing: chat => chat.send(chat.lookUp(base)),
+    choice: async chat => { await reselect(chat); return chat.send(chat.lookUp(base)); },
+    opening: chat => chat.send(chat.lookUp(edited(base))),
+    sibling: chat => chat.send(chat.lookUp(base.with(2, result('old', 'OTHER_731 ' + '新'.repeat(52000))))),
+    provider: chat => chat.send(chat.lookUp(base), { route: { providerId: 'two' } }),
+  };
+  for (const [name, run] of Object.entries(changes)) {
+    const chat = client(state, harness, name);
+    await answer(chat, await remind(chat), logChat, 'FIRST');
+    await state.start();
+    assert.deepEqual(asks(await chat.send(base)), ['interrupted', 1, 1], name);
+    const next = await run(chat);
+    assert.deepEqual([next.reply.engine, asks(next), next.reply.view.recoverable], ['local', name === 'nothing' ? ['gateway-loaded', 1, 1] : ['quiet', 0, 0], false], name);
+  }
+  // A normal notice does not outlive the choice of engine that gave it either.
+  const chosen = client(state, harness, 'chosen');
+  await remind(chosen); await reselect(chosen);
+  assert.deepEqual(asks(await chosen.send(chosen.lookUp(logChat))), ['quiet', 0, 0]);
+  // Only Claude refreshes its catalogue in front of the history. That request
+  // gets a normal offer of its own, see W01c.
+  const moved = client(state, harness, 'moved');
+  await remind(moved);
+  assert.deepEqual(asks(await moved.send(moved.lookUp(edited(logChat)))), harness === claudeHarness ? ['gateway-loaded', 1, 0] : ['quiet', 0, 0]);
 });

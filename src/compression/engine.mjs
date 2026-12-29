@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { decode, frameTokens, render, sizeOf } from './wire/index.mjs';
 import { analyse, prefixDigests } from './history.mjs';
 import { activeBlocks, blockRanges, createView, fromRanges, messageRanges } from './project.mjs';
+import { gatewayLookup } from './lookup.mjs';
 import { advance, afterFold, decide, effectiveTokens, freshCadence, resolvePolicy } from './policy.mjs';
 import { applySubmission, carriers, publicOutcome } from './fold.mjs';
 import { interruptedText, notice, outcomeText, reminder, remainderText, tagTexts, transportNote } from './prompt.mjs';
@@ -16,24 +17,6 @@ export const algorithmVersion = 1;
 const draftLife = 5000;
 const stripTags = text => text.replace(echoedTags, '') || text;
 
-// Claude Code may need a whole model step just to load the MCP gateway. The
-// previous notice lived in the outgoing copy and is absent from this request.
-// Only renew it for the matching lookup, never after a new user turn.
-function loadedGateway({ units }, name) {
-  if (!name) return false;
-  const resultAt = units.findLastIndex(unit => unit.kind === 'result');
-  if (resultAt < 0) return false;
-  const result = units[resultAt];
-  if (result.raw?.is_error || units.slice(resultAt + 1).some(unit =>
-      unit.item !== result.item && unit.role !== 'system' && !unit.injected)) return false;
-  const call = units.slice(0, resultAt).findLast(unit => unit.kind === 'call');
-  if (call?.name !== 'ToolSearch' || call.callId !== result.callId) return false;
-  // Some Claude transports return the schema as text, others use tool_reference.
-  // Only accept an exact selection or a matching structured reference.
-  const content = result.raw?.content;
-  return call.raw?.input?.query === 'select:' + name ||
-    (Array.isArray(content) && content.some(part => part?.type === 'tool_reference' && part.tool_name === name));
-}
 const emptyEconomics = () => ({ receipts: 0, priced: 0, gross: 0, replay: 0, summaries: 0, saved: 0, spent: 0, input: 0, cached: 0, output: 0 });
 
 export function createEngine({ store, settings = {}, epoch = randomUUID(), now = Date.now }) {
@@ -116,7 +99,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
   }
 
-  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, noticeResumed, compaction = false, trusted, route = '', selection = '' }) {
+  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '', selection = '' }) {
     const started = performance.now();
     const decoded = decode(request, { format, sdk });
     const receipt = describe(decoded);
@@ -133,19 +116,28 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     if (submissions) pending = session && submissions.find(batch => batch.binding === session.binding);
     const policy = resolvePolicy(settings, { trusted, maxOutput: decoded.maxOutput });
     const history = analyse(decoded.units, session?.known);
-    const loaded = format === 'anthropic' && loadedGateway(history, guide?.wireName);
-    if (loaded) guide = { ...guide, inspect: '' };
+    // What an earlier notice leaves behind is only good for the same route,
+    // settings and choice of engine, on top of the same complete history.
+    const applies = mark => mark?.selection === selection && session.route === route && session.policy === policy.version;
     // A notice was answered, but no confirmed request has settled that answer:
     // the plugin restarted, the view expired, or the fold was never confirmed.
     // Its text is gone. The same history under the same conditions may be asked
     // once more.
     const answered = session?.offer.recovery?.submitted ? session.offer.recovery : undefined;
-    const interrupted = answered && answered.selection === selection && session.route === route && session.policy === policy.version ? answered : undefined;
-    // A refreshed tool catalogue may invalidate the prefix. In that case only
-    // the reminder tier survives, and a new T1 offer must qualify independently.
-    // Never carry ranges, readback permissions or a summary into a new history.
-    const renewTier = loaded && !pending && !answered && (session ? session.route === route && session.offer.nudged &&
-      now() >= session.seen && now() - session.seen < 60000 && session.offer.renewTier : noticeTier === 1 && 1);
+    const interrupted = applies(answered) ? answered : undefined;
+    // The model spent the step after a notice on finding the gateway. While that
+    // view is valid, the notice is given once more, with ranges of this request.
+    const lookup = gatewayLookup(history, { format, wireName: guide?.wireName, since: session?.units });
+    const renewal = lookup && !pending && !answered && applies(session?.offer.renewal) &&
+      now() >= session.seen && now() - session.seen < 60000 ? session.offer.renewal : undefined;
+    // Claude's refreshed tool catalogue may invalidate the prefix. Then only the
+    // tier of a normal notice survives, and a new T1 offer must qualify by itself.
+    // Never carry ranges, readback permissions, a summary or the fact that one
+    // was lost into a new history.
+    const renewTier = renewal?.tier ?? (!session && lookup === 'ToolSearch' && !pending && noticeTier === 1 ? 1 : undefined);
+    // A lookup that no notice asked for leaves the instructions, and with them
+    // the cached prefix, as they are.
+    if (lookup && (renewTier || interrupted)) guide = { ...guide, inspect: '' };
     const generation = session?.generation ?? randomUUID();
     const binding = bindingOf(scope, generation);
     const standing = session ? activeBlocks(session.blocks).length : 0;
@@ -185,7 +177,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       if (renewTier && !decision.tier && ranges[renewTier]?.length && (session || decision.amount[1] >= policy.growth))
         decision = { ...decision, tier: renewTier, reason: 'gateway-loaded' };
       const asking = decision.tier !== null && policy.injectNudge;
-      const resumed = decision.reason === 'interrupted' || (decision.reason === 'gateway-loaded' && !!(session ? session.offer.resumed : noticeResumed));
+      const resumed = decision.reason === 'interrupted' || (decision.reason === 'gateway-loaded' && !!renewal?.resumed);
       const tail = notice([outcome && outcomeText(outcome), outcome && policy.remainder && !asking && created.length ? remainderText(ranges[1], history.units) : '',
         asking && resumed ? interruptedText : '', asking ? reminder({ decision, ranges: ranges[decision.tier], units: history.units, policy }) : '']);
       const sent = tail ? compose(decoded, history, blocks, policy, { guide, tail, verified: true }) : plain;
@@ -226,7 +218,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       session: {
         binding, scope, generation, revision: (session?.revision ?? 0) + 1, units: history.units.length, digest: digests.at(-1),
         nextBlock: (session?.nextBlock ?? 1) + created.length, confirmed: digest(requestId + token), format: decoded.format, policy: policy.version, route, cadence,
-        offer: { nudged, renewTier: nudged && !loaded ? decision.tier : undefined, resumed: resumed || undefined, recovery,
+        offer: { nudged, renewal: nudged && !lookup ? { tier: decision.tier, selection, resumed: resumed || undefined } : undefined, recovery,
           ranges: offered.map(({ tier, startRef, endRef, first, last }) => ({ tier, startRef, endRef, first, last })) },
         last: { request: requestId, estimate: sent.tokens, avoided: active.reduce((sum, block) => sum + block.originalTokens - block.carrierTokens, 0), cost },
         usage: session?.route === route ? session.usage : undefined, economics: session?.economics, context,
@@ -239,7 +231,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       nudgeOutcome: nudged ? 'injected' : asking ? 'skipped' : 'not-injected', growthThreshold: policy.growthFloor, reminderReason: decision.reason, context,
       outcome: outcome ? { content: [{ type: 'text', text: JSON.stringify(publicOutcome(outcome)) }], isError: false } : null,
       view: { epoch, revision: (session?.revision ?? 0) + 1, units: history.units.length, accepts: !policy.requireNudge || nudged,
-        noticeTier: nudged && !loaded ? decision.tier : undefined, resumed: resumed || undefined, recoverable: nudged && !resumed }, confirm: token, usageRequestId: requestId };
+        noticeTier: nudged && !lookup && !resumed ? decision.tier : undefined, recoverable: nudged && !resumed }, confirm: token, usageRequestId: requestId };
   }
 
   // The model has answered the notice of the confirmed view. Only this fact is

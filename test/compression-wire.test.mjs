@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { analyse } from '../src/compression/history.mjs';
+import { gatewayLookup } from '../src/compression/lookup.mjs';
+import { decode } from '../src/compression/wire/index.mjs';
 import { call, constraint, entry, filler, formats, gatewayName, history, image, itemsOf, loginChat, loginSummary, openEngine, outcomeOf, result, say, system, tailSteps, think, toRequest, user, wireRules } from './compression-fixtures.mjs';
 
 // Sends a chat, folds [from, to] and returns the request that carries the fold.
@@ -47,6 +50,55 @@ test('W01b a successful ToolSearch renews a missing reminder once for the same g
       assert.equal(third.nudgeOutcome, 'not-injected');
     } finally { host.close(); }
   }
+});
+
+test('C18 only one new, paired and successful lookup of the bound gateway counts', () => {
+  const schema = { type: 'object', properties: { ghost_id: { type: 'string' } } };
+  const run = (format, wireName, tail, change = request => request) => {
+    const request = change(toRequest(format, [user('Start'), ...tail]));
+    return gatewayLookup(analyse(decode(request, { format }).units), { format, wireName });
+  };
+  // Claude Code answers with a reference and adds a line of its own, or with
+  // plain text that has no error flag even if nothing was found.
+  const select = [think('load'), call('t', 'ToolSearch', { query: 'select:' + gatewayName }), result('t', 'Loaded.')];
+  const block = fields => request => { Object.assign(request.messages.at(-1).content[0], fields); return request; };
+  const claude = (tail, change) => run('anthropic', gatewayName, tail, change);
+  const reference = tool_name => block({ content: [{ type: 'tool_reference', tool_name }] });
+  assert.equal(claude(select), 'ToolSearch');
+  assert.equal(claude([...select, user('Tool loaded.')]), 'ToolSearch');
+  const keywords = [call('t', 'ToolSearch', { query: 'cindy ghost' }), result('t', '')];
+  assert.deepEqual([claude(keywords, reference(gatewayName)), claude(keywords, reference('other')), claude(keywords)], ['ToolSearch', undefined, undefined]);
+  for (const tail of [
+    [...select.slice(0, 2), result('t', 'No matching deferred tools found. Some MCP servers are still connecting: other')],
+    [...select, user('Do something else')], [...select, say('ok'), user('next')],
+    [call('a', 'read_log'), ...select.slice(1, 2), result('a', 'log'), select[2]], [...select.slice(0, 2), result('other', 'Loaded.')],
+  ]) assert.equal(claude(tail), undefined);
+  assert.equal(claude(select, block({ is_error: true })), undefined);
+  assert.equal(run('openai', gatewayName, select), undefined);
+
+  const args = { server: 'cindy', tool: 'ghost_call' }, entry = { server: 'cindy', name: 'ghost_call', description: 'Synthetic', inputSchema: schema };
+  const pi = (format, asked, reply, change) => run(format, 'cindy_mcp_call_tool', [say('Checking.'), call('p', 'cindy_mcp_list_tools', asked),
+    result('p', typeof reply === 'string' ? reply : JSON.stringify(reply), { name: 'cindy_mcp_list_tools' })], change);
+  for (const format of formats) {
+    assert.equal(pi(format, args, { ok: true, tools: [entry] }), 'cindy_mcp_list_tools', format);
+    assert.equal(pi(format, args, { ok: true, tools: [{ ...entry, server: 'Shown name', serverId: 'cindy' }] }), 'cindy_mcp_list_tools', format);
+    assert.equal(pi(format, { server: 'cindy', tool: 'call_tool' }, { ok: true, tools: [{ ...entry, name: 'call_tool' }] }), 'cindy_mcp_list_tools', format);
+    for (const [asked, reply] of [
+      [args, { ok: false, errorCode: 'UNKNOWN_TOOL', availableTools: ['ghost_call'] }], [args, 'ghost_call failed'],
+      [args, { ok: true, tools: [{ ...entry, inputSchema: undefined }] }], [args, { ok: true, tools: [{ ...entry, server: 'other' }] }], [args, { ok: true, tools: [entry, entry] }],
+      [{ ...args, server: 'other' }, { ok: true, tools: [entry] }], [{ ...args, tool: 'ghost_info' }, { ok: true, tools: [{ ...entry, name: 'ghost_info' }] }],
+      [{ server: 'cindy' }, { ok: true, tools: [entry] }],
+    ]) assert.equal(pi(format, asked, reply), undefined, format + JSON.stringify([asked, reply]));
+  }
+  const failed = request => { const part = request.contents.at(-1).parts[0].functionResponse; part.response = { error: part.response.output }; return request; };
+  assert.equal(pi('google', args, { ok: true, tools: [entry] }, failed), undefined);
+
+  const grok = (query, reply) => run('responses', 'use_tool', [call('g', 'search_tool', { query }), result('g', typeof reply === 'string' ? reply : JSON.stringify(reply))]);
+  const tool = { name: 'cindy__ghost_call', input_schema: schema }, other = { name: 'other__ghost_call', input_schema: schema };
+  for (const reply of [{ tools: [other, tool] }, [tool], tool]) assert.equal(grok('cindy__ghost_call', reply), 'search_tool');
+  for (const [query, reply] of [['ghost_call', { tools: [tool] }], ['cindy__ghost_info', { tools: [tool] }], ['cindy__ghost_call', { tools: [other] }],
+    ['cindy__ghost_call', { tools: [{ name: 'ghost_call', input_schema: schema }] }], ['cindy__ghost_call', { tools: [{ name: 'cindy__ghost_call' }] }], ['cindy__ghost_call', { error: 'offline', tools: [tool] }],
+    ['cindy__ghost_call', 'No tool matches cindy__ghost_call']]) assert.equal(grok(query, reply), undefined, JSON.stringify([query, reply]));
 });
 const withoutTags = value => JSON.parse(JSON.stringify(value).replace(/<acp(?: of=\\"earlier replies\\")?>[m\d ]+<\/acp>\\n/g, ''));
 

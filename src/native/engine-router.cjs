@@ -129,7 +129,7 @@ class EngineRouter {
       const current=submissions.filter(batch=>batch.view?.epoch===epoch).map(({view,binding,content})=>
         ({...view,epoch:engine.info.epoch,binding,content}));
       const result=await engine.call('prepare',{requestId:id,scope:this.scopeKey(sessionId,target,format),chat:{kind:target.kind,label},request,format,
-        ...(notice?.epoch===epoch&&{noticeTier:notice.tier,noticeResumed:notice.resumed}),selection:this.selection(sessionId,target),
+        noticeTier:notice?.epoch===epoch?notice.tier:undefined,selection:this.selection(sessionId,target),
         sdk:!!googleSdk,gateway:wireName?{wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}:undefined,submissions:current,compaction:!!compaction,trusted:contextLimit,route:JSON.stringify(route??null)});
       this.failures.delete(sessionId);
       if(result.view)result.view.epoch=epoch;

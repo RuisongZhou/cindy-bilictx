@@ -1915,7 +1915,7 @@ async function handle(msg, payload){
     const routeKey = local && JSON.stringify(routeInfo);
     const submissions = local && continuous ? localSubmissions(prior, routeKey, now, serialized.length) : [];
     const pending = continuous ? prior.pending : undefined;
-    const notice = continuous && !pending && prior.local?.noticeTier ? { tier: prior.local.noticeTier, epoch: prior.local.epoch, resumed: prior.local.resumed } : undefined;
+    const notice = continuous && !pending && prior.routeKey === routeKey && prior.local?.noticeTier ? { tier: prior.local.noticeTier, epoch: prior.local.epoch } : undefined;
     if (compaction || wireName || !match) views.delete(sessionId);
     const label = typeof target.label === 'string' ? target.label.slice(0, 96) : undefined;
     const contextLimit = await wait(windowLookup);

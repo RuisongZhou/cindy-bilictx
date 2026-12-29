@@ -576,3 +576,19 @@ test('C16 a refused summary has its result and is not asked for again', () => {
   assert.deepEqual([asked(later), later.view.recoverable], [['growth', 1, 0], true]);
   host.close();
 });
+
+test('C18 a repeated notice is carried over only while its view and conditions last', t => {
+  const options = { format, guide: { ...guide, wireName: gatewayName, inspect: 'First load with ToolSearch. ' } };
+  const lookup = [...longer, call('t1', 'ToolSearch', { query: 'select:' + gatewayName }), result('t1', 'Loaded the gateway.')];
+  for (const { wait = 0, change, settings, carried = false } of [{ wait: 59999, carried: true }, { wait: 60000 }, { change: { route: 'other' } }, { change: { selection: 'other' } }, { settings: { turnAligned: true } }]) {
+    let time = 1_000_000;
+    const file = temporary(t), now = () => time;
+    let { host } = answeredNotice({ file, now }, options);
+    assert.deepEqual(asked(host.send(chat(longer), options)), ['interrupted', 1, 1]);
+    time += wait;
+    if (settings) { host.close(); host = openEngine({ file, now, settings }); }
+    const reply = host.send(chat(lookup), { ...options, ...change });
+    assert.deepEqual([asked(reply), reply.view.recoverable], [carried ? ['gateway-loaded', 1, 1] : ['quiet', 0, 0], false], JSON.stringify({ wait, change, settings }));
+    host.close();
+  }
+});
