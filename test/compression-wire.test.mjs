@@ -15,6 +15,39 @@ const append = (format, request, ...steps) => {
   return { ...request, [key]: [...request[key], ...itemsOf(format, toRequest(format, steps)).slice(format === 'openai' ? 1 : 0)] };
 };
 const has = (value, text) => JSON.stringify(value).includes(text);
+
+test('W01b a successful ToolSearch renews a missing reminder once for the same gateway', () => {
+  const format = 'anthropic', wireName = gatewayName;
+  const request = toRequest(format, loginChat);
+  const lookup = (body, id, tool = wireName) => {
+    const next = append(format, body, think('inspect'), call(id, 'ToolSearch', { query: 'select:' + tool }), result(id, ''));
+    next.messages.at(-1).content[0].content = [{ type: 'tool_reference', tool_name: tool }];
+    return next;
+  };
+  const options = { format, guide: { wireName, inspect: 'First load with ToolSearch. ', tool: wireName, args: '{}', alternative: '' } };
+  for (const variant of ['loaded', 'unrelated', 'new-user', 'expired', 'different-route']) {
+    let time = 1000;
+    const host = openEngine({ settings: { modelContextLimit: 22500, nudgeGrowthTokens: 1000, requireNudge: true }, now: () => time });
+    try {
+      const first = host.send(request, options);
+      assert.equal(first.nudgeOutcome, 'injected');
+      let next = lookup(request, 'tool1', variant === 'unrelated' ? 'other' : wireName);
+      if (variant === 'new-user') next = append(format, next, say('ok'), user('next'));
+      if (variant === 'expired') time += 60000;
+      const second = host.send(next, { ...options, route: variant === 'different-route' ? 'changed' : '' });
+      if (variant !== 'loaded') {
+        assert.notEqual(second.reminderReason, 'gateway-loaded');
+        continue;
+      }
+      assert.equal(second.reminderReason, 'gateway-loaded');
+      assert.equal(second.view.accepts, true);
+      assert(has(second.request, '[Context notice,'));
+      assert(!has(second.request, 'First load with ToolSearch.'));
+      const third = host.send(lookup(next, 'tool2'), options);
+      assert.equal(third.nudgeOutcome, 'not-injected');
+    } finally { host.close(); }
+  }
+});
 const withoutTags = value => JSON.parse(JSON.stringify(value).replace(/<acp(?: of=\\"earlier replies\\")?>[m\d ]+<\/acp>\\n/g, ''));
 
 test('W01 Claude keeps signatures, IDs, images, cache markers and deferred tool loads', () => {

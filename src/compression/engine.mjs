@@ -15,6 +15,20 @@ export const engineKind = 'local';
 export const algorithmVersion = 1;
 const draftLife = 5000;
 const stripTags = text => text.replace(echoedTags, '') || text;
+
+// Claude Code may need a whole model step just to load the MCP gateway. The
+// previous notice lived in the outgoing copy and is absent from this request.
+// Only renew it for the matching lookup, never after a new user turn.
+function loadedGateway(history, session, name) {
+  if (!name || !session) return false;
+  const tail = history.units.slice(session.units);
+  const calls = tail.filter(unit => unit.kind === 'call');
+  if (calls.length !== 1 || calls[0].name !== 'ToolSearch' || tail.some(unit => unit.role === 'user' && !unit.injected)) return false;
+  const result = tail.find(unit => unit.kind === 'result' && unit.callId === calls[0].callId);
+  if (!result || result.raw?.is_error) return false;
+  const content = result.raw?.content;
+  return Array.isArray(content) && content.some(part => part?.type === 'tool_reference' && part.tool_name === name);
+}
 const emptyEconomics = () => ({ receipts: 0, priced: 0, gross: 0, replay: 0, summaries: 0, saved: 0, spent: 0, input: 0, cached: 0, output: 0 });
 
 export function createEngine({ store, settings = {}, epoch = randomUUID(), now = Date.now }) {
@@ -104,6 +118,10 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     const session = store.find(scope, digests);
     const policy = resolvePolicy(settings, { trusted, maxOutput: decoded.maxOutput });
     const history = analyse(decoded.units, session?.known);
+    const loaded = format === 'anthropic' && loadedGateway(history, session, guide?.wireName);
+    if (loaded) guide = { ...guide, inspect: '' };
+    const renewTier = loaded && !pending && session.route === route && session.offer.nudged &&
+      now() >= session.seen && now() - session.seen < 60000 && session.offer.renewTier;
     const generation = session?.generation ?? randomUUID();
     const binding = bindingOf(scope, generation);
     const standing = session ? activeBlocks(session.blocks).length : 0;
@@ -138,8 +156,9 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       const ranges = { 1: messageRanges(view, policy.minChars), 2: policy.tiers ? blockRanges(view, 1) : [], 3: policy.tiers ? blockRanges(view, 2) : [] };
       const standingTokens = tier => view.active.reduce((sum, block) => block.tier === tier ? sum + block.summaryTokens : sum, 0);
       const size = measure(session, route, plain.tokens);
-      const decision = decide(policy, cadence, { ...size, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
+      let decision = decide(policy, cadence, { ...size, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
         counts: { 2: view.active.filter(block => block.tier === 1).length, 3: view.active.filter(block => block.tier === 2).length } } });
+      if (renewTier && !decision.tier && ranges[renewTier]?.length) decision = { ...decision, tier: renewTier, reason: 'gateway-loaded' };
       const asking = decision.tier !== null && policy.injectNudge;
       const tail = notice([outcome && outcomeText(outcome), outcome && policy.remainder && !asking && created.length ? remainderText(ranges[1], history.units) : '',
         asking ? reminder({ decision, ranges: ranges[decision.tier], units: history.units, policy }) : '']);
@@ -176,7 +195,8 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       session: {
         binding, scope, generation, revision: (session?.revision ?? 0) + 1, units: history.units.length, digest: digests.at(-1),
         nextBlock: (session?.nextBlock ?? 1) + created.length, confirmed: digest(requestId + token), format: decoded.format, policy: policy.version, route, cadence,
-        offer: { nudged, ranges: offered.map(({ tier, startRef, endRef, first, last }) => ({ tier, startRef, endRef, first, last })) },
+        offer: { nudged, renewTier: nudged && !loaded ? decision.tier : undefined,
+          ranges: offered.map(({ tier, startRef, endRef, first, last }) => ({ tier, startRef, endRef, first, last })) },
         last: { request: requestId, estimate: sent.tokens, avoided: active.reduce((sum, block) => sum + block.originalTokens - block.carrierTokens, 0), cost },
         usage: session?.route === route ? session.usage : undefined, economics: session?.economics, context,
         requests: (session?.requests ?? 0) + 1, kind: chat.kind ?? 'task', label: chat.label, model: typeof request.model === 'string' ? request.model.slice(0, 96) : undefined,

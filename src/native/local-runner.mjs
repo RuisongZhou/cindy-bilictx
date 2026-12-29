@@ -24,7 +24,8 @@ function start() {
     ...engine,
     prepare({ gateway, ...input }) {
       const { request, ...reply } = engine.prepare({ ...input,
-        guide: gateway && gatewayGuide({ ...gateway, namespace, format: input.format, content: '<JSON array of ranges as a string>' }) });
+        guide: gateway && { wireName: gateway.wireName,
+          ...gatewayGuide({ ...gateway, namespace, format: input.format, content: '<JSON array of ranges as a string>' }) } });
       return request ? { ...reply, patch: patchOf(input.request, request) } : reply;
     },
   };
