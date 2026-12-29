@@ -19,15 +19,20 @@ const stripTags = text => text.replace(echoedTags, '') || text;
 // Claude Code may need a whole model step just to load the MCP gateway. The
 // previous notice lived in the outgoing copy and is absent from this request.
 // Only renew it for the matching lookup, never after a new user turn.
-function loadedGateway(history, session, name) {
-  if (!name || !session) return false;
-  const tail = history.units.slice(session.units);
-  const calls = tail.filter(unit => unit.kind === 'call');
-  if (calls.length !== 1 || calls[0].name !== 'ToolSearch' || tail.some(unit => unit.role === 'user' && !unit.injected)) return false;
-  const result = tail.find(unit => unit.kind === 'result' && unit.callId === calls[0].callId);
-  if (!result || result.raw?.is_error) return false;
+function loadedGateway({ units }, name) {
+  if (!name) return false;
+  const resultAt = units.findLastIndex(unit => unit.kind === 'result');
+  if (resultAt < 0) return false;
+  const result = units[resultAt];
+  if (result.raw?.is_error || units.slice(resultAt + 1).some(unit =>
+      unit.item !== result.item && unit.role !== 'system' && !unit.injected)) return false;
+  const call = units.slice(0, resultAt).findLast(unit => unit.kind === 'call');
+  if (call?.name !== 'ToolSearch' || call.callId !== result.callId) return false;
+  // Some Claude transports return the schema as text, others use tool_reference.
+  // Only accept an exact selection or a matching structured reference.
   const content = result.raw?.content;
-  return Array.isArray(content) && content.some(part => part?.type === 'tool_reference' && part.tool_name === name);
+  return call.raw?.input?.query === 'select:' + name ||
+    (Array.isArray(content) && content.some(part => part?.type === 'tool_reference' && part.tool_name === name));
 }
 const emptyEconomics = () => ({ receipts: 0, priced: 0, gross: 0, replay: 0, summaries: 0, saved: 0, spent: 0, input: 0, cached: 0, output: 0 });
 
@@ -104,7 +109,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
   }
 
-  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, compaction = false, trusted, route = '' }) {
+  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, noticeTier, compaction = false, trusted, route = '' }) {
     const started = performance.now();
     const decoded = decode(request, { format, sdk });
     const receipt = describe(decoded);
@@ -118,10 +123,13 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     const session = store.find(scope, digests);
     const policy = resolvePolicy(settings, { trusted, maxOutput: decoded.maxOutput });
     const history = analyse(decoded.units, session?.known);
-    const loaded = format === 'anthropic' && loadedGateway(history, session, guide?.wireName);
+    const loaded = format === 'anthropic' && loadedGateway(history, guide?.wireName);
     if (loaded) guide = { ...guide, inspect: '' };
-    const renewTier = loaded && !pending && session.route === route && session.offer.nudged &&
-      now() >= session.seen && now() - session.seen < 60000 && session.offer.renewTier;
+    // A refreshed tool catalogue may invalidate the prefix. In that case only
+    // the reminder tier survives, and a new T1 offer must qualify independently.
+    // Never carry ranges, readback permissions or a summary into a new history.
+    const renewTier = loaded && !pending && (session ? session.route === route && session.offer.nudged &&
+      now() >= session.seen && now() - session.seen < 60000 && session.offer.renewTier : noticeTier === 1 && 1);
     const generation = session?.generation ?? randomUUID();
     const binding = bindingOf(scope, generation);
     const standing = session ? activeBlocks(session.blocks).length : 0;
@@ -158,7 +166,8 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       const size = measure(session, route, plain.tokens);
       let decision = decide(policy, cadence, { ...size, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
         counts: { 2: view.active.filter(block => block.tier === 1).length, 3: view.active.filter(block => block.tier === 2).length } } });
-      if (renewTier && !decision.tier && ranges[renewTier]?.length) decision = { ...decision, tier: renewTier, reason: 'gateway-loaded' };
+      if (renewTier && !decision.tier && ranges[renewTier]?.length && (session || decision.amount[1] >= policy.growth))
+        decision = { ...decision, tier: renewTier, reason: 'gateway-loaded' };
       const asking = decision.tier !== null && policy.injectNudge;
       const tail = notice([outcome && outcomeText(outcome), outcome && policy.remainder && !asking && created.length ? remainderText(ranges[1], history.units) : '',
         asking ? reminder({ decision, ranges: ranges[decision.tier], units: history.units, policy }) : '']);
@@ -207,7 +216,8 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       ranges: offered.map(({ tier, startRef, endRef, count, tokens }) => ({ tier, startRef, endRef, count, tokens })),
       nudgeOutcome: nudged ? 'injected' : asking ? 'skipped' : 'not-injected', growthThreshold: policy.growthFloor, reminderReason: decision.reason, context,
       outcome: outcome ? { content: [{ type: 'text', text: JSON.stringify(publicOutcome(outcome)) }], isError: false } : null,
-      view: { epoch, revision: (session?.revision ?? 0) + 1, units: history.units.length, accepts: !policy.requireNudge || nudged }, confirm: token, usageRequestId: requestId };
+      view: { epoch, revision: (session?.revision ?? 0) + 1, units: history.units.length, accepts: !policy.requireNudge || nudged,
+        noticeTier: nudged && !loaded ? decision.tier : undefined }, confirm: token, usageRequestId: requestId };
   }
 
   // This confirms our local rewrite, not delivery to the model provider.

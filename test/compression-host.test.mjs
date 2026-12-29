@@ -496,3 +496,25 @@ test('W03b Codex transforms advertise the registered local readback tool', async
   assert.equal(verdict.readbackTool, 'decompress');
   assert.equal((await chat.call('search_context', { query: 'before' })).status, 'ok');
 });
+
+test('W01c a refreshed Claude catalogue and a plain ToolSearch response get new ranges, never an old binding', async t => {
+  const state = fixture(t, { config: { modelContextLimit: 200000, nudgeGrowthTokens: 1000, requireNudge: true } });
+  await state.start();
+  const chat = state.chat(), route = { agentKind: 'cc', providerId: 'synthetic' };
+  await local(chat);
+  // Grow beyond the normal reminder interval but stay below first sight.
+  await chat.send(loginChat, { route });
+  const steps = [...loginChat, say('First part done.'), user('新'.repeat(23000))];
+  const first = await chat.send(steps, { route });
+  assert.equal(first.reply.nudgeOutcome, 'injected');
+  const loaded = toRequest('anthropic', [...steps, toolCall('lookup', 'ToolSearch', { query: 'select:mcp__cindy__ghost_call' }),
+    result('lookup', 'Loaded the gateway.')]);
+  loaded.messages.unshift({ role: 'system', content: 'Updated catalogue.' });
+  const next = await chat.send(loaded, { route });
+  assert.notEqual(next.reply.nativeSessionId, first.reply.nativeSessionId);
+  assert.equal(next.reply.reminderReason, 'gateway-loaded');
+  assert.equal(next.reply.view.accepts, true);
+  assert.equal(next.reply.view.noticeTier, undefined);
+  assert.equal(next.reply.blocks, 0);
+  assert.equal(count(next.sent, '[Context notice,'), 1);
+});

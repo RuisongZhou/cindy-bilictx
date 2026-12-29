@@ -1870,15 +1870,17 @@ async function handle(msg, payload){
     // Bili stands aside while the harness writes its own summary, whether the
     // user requested it here or the harness started it near its limit.
     const compaction = isCompacting(sessionId) || isSummaryRequest(request);
-    const pending = !compaction && wireName && match && prior.format === format && Date.now()-prior.created < 60000
-      ? prior.pending : undefined;
+    const continuous = !compaction && wireName && match && prior.format === format &&
+      Date.now() >= prior.created && Date.now()-prior.created < 60000;
+    const pending = continuous ? prior.pending : undefined;
+    const notice = continuous && !pending && prior.local?.noticeTier ? { tier: prior.local.noticeTier, epoch: prior.local.epoch } : undefined;
     if (compaction || wireName || !match) views.delete(sessionId);
     const label = typeof target.label === 'string' ? target.label.slice(0, 96) : undefined;
     const contextLimit = await wait(windowLookup);
     const id = crypto.randomUUID();
     const metadata = JSON.stringify({sessionId,contextLimit,target:{kind:target.kind,id:target.id,label},wireName,
       wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,pending,compaction,
-      ...(local && {format,route:[route?.model??request.model,route?.providerId,route?.agentKind,route?.agentDeviceId]})});
+      ...(local && {format,notice,route:[route?.model??request.model,route?.providerId,route?.agentKind,route?.agentDeviceId]})});
     // Both fragments are JSON.stringify output. Reuse the size-checked body.
     const text = metadata.slice(0,-1) + ',"request":' + serialized + '}';
     for(let offset=0;offset<text.length;offset+=16000){
