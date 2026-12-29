@@ -1693,6 +1693,29 @@ function selectEngine({ reqId, id: sessionId, query }) {
   return next;
 }
 
+// A tool call only identifies the Cindy session. Keep readback scoped to its
+// latest view. Only already-submitted batches may wait for a different history
+// to return. They live on that view so every invalidation drops them too.
+function localSubmissions(prior, routeKey, now, bodyLength) {
+  if (prior.routeKey !== routeKey) return [];
+  const batches = [];
+  // Reserve space for the other fields under the 1,100,000 character bridge
+  // limit. Also bound retained content when JSON escaping expands a batch.
+  let room = 1085000 - bodyLength, remaining = 128000;
+  const waiting = prior.waiting ?? [];
+  for (const batch of prior.pending ? [{ ...prior.pending, created: prior.created }, ...waiting] : waiting) {
+    if (now < batch.created || now - batch.created >= 60000) continue;
+    if (batch.content.length > remaining) continue;
+    const size = JSON.stringify(batch).length;
+    if (size > room) continue;
+    room -= size;
+    remaining -= batch.content.length;
+    batches.push(batch);
+    if (batches.length === 4) break;
+  }
+  return batches;
+}
+
 // Models may send numbers as strings. Anything outside these fields is dropped.
 function retrievalArguments(tool, args) {
   const number = value => value === undefined || value === null || value === '' ? undefined : Number(value);
@@ -1787,9 +1810,11 @@ async function handle(msg, payload){
     if (msg.tool !== 'compress' || !fresh ||
         typeof msg.args?.content !== 'string' || msg.args.content.length > 128000)
       return answer(msg,{status:'unavailable',applied:false,message:'No fresh authorized Bili view for this conversation. Continue normally.'});
-    const queued = () => answer(msg,{status:'pending',applied:false,message:view.local
-      ? 'Queued only. The next request folds these ranges if the earlier conversation is unchanged. Continue normally; do not repeat this call.'
-      : 'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.'});
+    const queued = () => answer(msg, { status: 'pending', applied: false,
+      ...(view.pending.view?.receipt && { receipt: view.pending.view.receipt }),
+      message: view.local
+        ? 'Queued only. The next request folds these ranges if the earlier conversation is unchanged. Continue normally; do not repeat this call.'
+        : 'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.' });
     // One view takes one batch. Sending it again changes nothing, and another
     // batch cannot replace the first.
     if (view.local && view.pending) return view.pending.content === msg.args.content ? queued()
@@ -1798,7 +1823,11 @@ async function handle(msg, payload){
       return answer(msg,{status:'refused',applied:false,message:'The user only allows folding after a context notice. Continue normally.'});
     stages.submitted++;
     saveActivity();
-    view.pending={content:msg.args.content,binding:view.binding,count:view.count,view:view.local};
+    // After a history switch this could be a late call from the former view.
+    // Only the calling history will receive the matching tool result.
+    const offered = view.local && view.overlapUntil > Date.now()
+      ? { ...view.local, receipt: crypto.randomUUID() } : view.local;
+    view.pending={content:msg.args.content,binding:view.binding,count:view.count,view:offered};
     return queued();
   }
   if (msg.type !== 'event') return;
@@ -1870,8 +1899,12 @@ async function handle(msg, payload){
     // Bili stands aside while the harness writes its own summary, whether the
     // user requested it here or the harness started it near its limit.
     const compaction = isCompacting(sessionId) || isSummaryRequest(request);
+    const now = Date.now();
     const continuous = !compaction && wireName && match && prior.format === format &&
-      Date.now() >= prior.created && Date.now()-prior.created < 60000;
+      now >= prior.created && now-prior.created < 60000;
+    const routeInfo = local && [route?.model??request.model,route?.providerId,route?.agentKind,route?.agentDeviceId];
+    const routeKey = local && JSON.stringify(routeInfo);
+    const submissions = local && continuous ? localSubmissions(prior, routeKey, now, serialized.length) : [];
     const pending = continuous ? prior.pending : undefined;
     const notice = continuous && !pending && prior.local?.noticeTier ? { tier: prior.local.noticeTier, epoch: prior.local.epoch } : undefined;
     if (compaction || wireName || !match) views.delete(sessionId);
@@ -1879,8 +1912,8 @@ async function handle(msg, payload){
     const contextLimit = await wait(windowLookup);
     const id = crypto.randomUUID();
     const metadata = JSON.stringify({sessionId,contextLimit,target:{kind:target.kind,id:target.id,label},wireName,
-      wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,pending,compaction,
-      ...(local && {format,notice,route:[route?.model??request.model,route?.providerId,route?.agentKind,route?.agentDeviceId]})});
+      wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,compaction,
+      ...(local ? {format,notice,route:routeInfo,submissions} : {pending})});
     // Both fragments are JSON.stringify output. Reuse the size-checked body.
     const text = metadata.slice(0,-1) + ',"request":' + serialized + '}';
     for(let offset=0;offset<text.length;offset+=16000){
@@ -1935,6 +1968,11 @@ async function handle(msg, payload){
           for (const [key,view] of views) if (Date.now()-view.created >= 60000) views.delete(key);
           views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:sent,route,
             binding:result.nativeSessionId,count:history.length,local:result.view,
+            ...(result.view && { routeKey,
+              overlapUntil: continuous && prior.local?.epoch === result.view.epoch
+                ? (prior.binding === result.nativeSessionId ? prior.overlapUntil : prior.created + 60000) : undefined,
+              waiting: submissions.filter(batch =>
+                batch.view.epoch === result.view.epoch && batch.binding !== result.nativeSessionId) }),
             rewrite: result.view && { format, blocks: result.blocks, inputChars: serialized.length,
               outputChars: JSON.stringify(result.request).length, source: 'plugin-verdict' }});
         }

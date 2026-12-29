@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createHost, payloadEvent, root, startWorker } from './harness.mjs';
-import { constraint, entry, filler, formats, itemsOf, loginChat, loginSummary, result, call as toolCall, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
+import { constraint, entry, filler, formats, gatewayName, itemsOf, loginChat, loginSummary, result, call as toolCall, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
 
 const tuning = { turnAligned: true };
 const biliTuning = { nudgeGrowthTokens: 1000, preserveRecentMessages: 2, preserveRecentTokens: 200, minCompressRangeChars: 1000, messageTimestamps: false };
@@ -484,6 +484,99 @@ test('C07b losing the session target invalidates pending writes and readback', a
   assert.equal((await chat.submit([loginEntry()])).status, 'unavailable');
   state.target = resolve;
   assert.equal((await chat.call('search_context', { query: 'ERR_A_4711' })).status, 'unavailable');
+});
+
+// Cindy can reuse one session ID for independent full histories. Model the
+// interleaving without inventing a thread identifier on either hook.
+const sibling = name => loginChat.with(3, result('call_a', name + ' ' + filler('sibling log', 9000)));
+const answered = (steps, content, reply, name = gatewayName) => [...steps,
+  toolCall('fold', name, { ghost_id: 'billion-candy', namespace: 'local', tool: 'compress', args: { content } }),
+  result('fold', JSON.stringify({ ok: true, result: reply }), { name }), say('ok'), user('next')];
+for (const format of formats) test('C10 interleaved submissions stay with their full history, ' + format, async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(format), other = sibling('OTHER_731');
+  await local(chat);
+  const a = await chat.send(loginChat);
+  assert.equal((await chat.submit([loginEntry(format, 'FIRST ' + loginSummary)])).status, 'pending');
+  const b = await chat.send(other);
+  assert.notEqual(a.reply.nativeSessionId, b.reply.nativeSessionId);
+  assert.equal(b.reply.outcome, null);
+  assert.deepEqual([b.reply.blocks, count(b.sent, 'FIRST '), count(b.sent, 'ERR_A_4711')], [0, 0, 0]);
+  const content = JSON.stringify([loginEntry(format, 'SECOND ' + loginSummary)]);
+  const ack = await chat.submit(content);
+  assert.equal(ack.status, 'pending');
+  assert.ok(ack.receipt);
+  assert.equal((await chat.submit(content)).receipt, ack.receipt);
+  for (const [steps, own, foreign, original, hidden, copies] of [
+    [grow(loginChat), 'FIRST ', 'SECOND ', 'ERR_A_4711', 'OTHER_731', 1],
+    // The original tool arguments remain visible alongside the new summary.
+    [answered(other, content, ack), 'SECOND ', 'FIRST ', 'OTHER_731', 'ERR_A_4711', 2],
+  ]) {
+    const { reply, sent } = await chat.send(steps);
+    assert.deepEqual([reply.blocks, count(sent, own), count(sent, foreign), count(sent, original)], [1, copies, 0, 0]);
+    const page = await chat.call('decompress', { blockId: 'b1', find: original });
+    assert.ok(page.text.includes(original) && !page.text.includes(hidden));
+    assert.equal(count(await chat.call('search_context', { query: hidden }), hidden), 0);
+  }
+  const again = await chat.send(grow(loginChat, 2));
+  assert.equal(again.reply.outcome, null);
+  assert.equal(count(again.sent, 'FIRST '), 1);
+  assert.equal((await stages(state)).applied, 2);
+});
+
+test('C10 a late call cannot fold the current sibling without its own gateway result', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(), other = sibling('OTHER_LATE');
+  await local(chat); await chat.send(loginChat); await chat.send(other);
+  // The call is from A, but only B is current. Never reassign it to A based
+  // on the caller's refs, or apply it to B because both have the same refs.
+  const content = JSON.stringify([loginEntry('anthropic', 'LATE_SUMMARY ' + loginSummary)]);
+  const ack = await chat.submit(content);
+  assert.ok(ack.receipt);
+  assert.equal((await chat.send(answered(loginChat, content, ack))).reply.blocks, 0);
+  const fake = answered(other, 'unrelated', ack, 'other_tool');
+  fake[fake.length - 1] = user('Copied receipt ' + ack.receipt);
+  const { sent, reply } = await chat.send(fake);
+  assert.deepEqual([reply.blocks, count(sent, 'OTHER_LATE'), count(sent, 'LATE_SUMMARY')], [0, 1, 0]);
+  assert.equal((await stages(state)).applied, 0);
+});
+
+for (const boundary of ['expiry', 'engine', 'provider', 'target', 'restart']) test('C10 invalidates waiting submissions on ' + boundary, async t => {
+  let time = Date.now();
+  const state = fixture(t, { now: () => time }); await state.start();
+  const chat = state.chat(), other = sibling('OTHER');
+  const send = (steps, providerId = 'one') => chat.send(steps, { route: { providerId } });
+  await local(chat); await send(loginChat);
+  assert.equal((await chat.submit([loginEntry()])).status, 'pending');
+  state.clock = 30000; time += 30000;
+  await send(other);
+  if (boundary === 'expiry') { state.clock += 30000; time += 30000; }
+  if (boundary === 'engine') { await chat.select('bili'); await chat.select('local'); }
+  if (boundary === 'provider') await send(grow(other), 'two');
+  if (boundary === 'target') {
+    const restore = state.target;
+    state.target = () => undefined;
+    assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'unavailable');
+    state.target = restore;
+  }
+  if (boundary === 'restart') await state.start();
+  const { sent, reply } = await send(grow(loginChat));
+  assert.deepEqual([reply.engine, reply.blocks, count(sent, 'ERR_A_4711')], ['local', 0, 1]);
+});
+
+test('C10 bounds pending histories without evicting a newer submission', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(); await local(chat);
+  const histories = Array.from({ length: 5 }, (_, index) => sibling('LINE_' + index));
+  const content = JSON.stringify([loginEntry()]);
+  let latest;
+  for (const steps of histories) {
+    assert.equal((await chat.send(steps)).reply.blocks, 0);
+    latest = await chat.submit(content);
+    assert.equal(latest.status, 'pending');
+  }
+  assert.equal((await chat.send(grow(histories[0]))).reply.blocks, 0);
+  assert.equal((await chat.send(answered(histories[4], content, latest))).reply.blocks, 1);
 });
 
 test('W03b Codex transforms advertise the registered local readback tool', async t => {

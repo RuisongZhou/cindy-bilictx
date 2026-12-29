@@ -90,10 +90,17 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
   }
 
   // Reads the summary written for the last confirmed view, and nothing else.
-  function consume({ pending, session, decoded, history, policy, binding, route }) {
+  function consume({ pending, session, decoded, history, policy, binding, route, wireName }) {
     if (!pending) return;
     if (pending.epoch !== epoch || pending.binding !== binding || !session || pending.revision !== session.revision ||
         pending.units !== session.units || route !== session.route)
+      return { status: 'refused', created: [], rejected: [{ reason: 'stale-view' }] };
+    // A late call can arrive with only the shared session ID. A receipt is
+    // evidence only in a newly appended, paired result of the actual gateway.
+    // User text and results from other tools cannot stand in for it.
+    if (pending.receipt && !history.pairs.some(({ calls, results }) =>
+        calls.length === 1 && results.length === 1 && calls[0] >= session.units &&
+        history.units[calls[0]].name === wireName && history.units[results[0]].text.includes(pending.receipt)))
       return { status: 'refused', created: [], rejected: [{ reason: 'stale-view' }] };
     const entries = parseSubmission(pending.content);
     const key = entries && submissionKey({ binding, revision: session.revision, epoch }, entries);
@@ -109,7 +116,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
   }
 
-  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, noticeTier, compaction = false, trusted, route = '' }) {
+  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '' }) {
     const started = performance.now();
     const decoded = decode(request, { format, sdk });
     const receipt = describe(decoded);
@@ -121,6 +128,9 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
 
     const digests = prefixDigests(decoded.units);
     const session = store.find(scope, digests);
+    // Only a complete prefix match can select a submitted batch. Never report
+    // another history's refusal here. consume still checks revision and route.
+    if (submissions) pending = session && submissions.find(batch => batch.binding === session.binding);
     const policy = resolvePolicy(settings, { trusted, maxOutput: decoded.maxOutput });
     const history = analyse(decoded.units, session?.known);
     const loaded = format === 'anthropic' && loadedGateway(history, guide?.wireName);
@@ -141,7 +151,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       return { ...passed('folded'), request: view.request, blocks: standing, ranges: [], nudgeOutcome: 'not-injected', nativeSessionId: compaction ? binding : undefined, outcome: null };
     }
 
-    let outcome = consume({ pending, session, decoded, history, policy, binding, route });
+    let outcome = consume({ pending, session, decoded, history, policy, binding, route, wireName: guide?.wireName });
     let blocks = outcome?.blocks ?? session?.blocks ?? [];
     let plain;
     try { plain = compose(decoded, history, blocks, policy, { guide }); } catch (error) {
