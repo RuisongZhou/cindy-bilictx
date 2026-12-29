@@ -24,7 +24,7 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 | 缺少模型请求钩子的连接 | 原样放行 | 连接只有在向插件提供请求正文时才能压缩 |
 | 普通任务、伙伴委派任务 | 独立授权 | 普通任务在「任务插件」中逐项启用。伙伴可在「委派任务插件」中授权其委派任务。 |
 
-> 当前仅绑定原生 `compress` 工具，未接入 `decompress`、`search_context` 与 `acp_status`。详细插件说明见 [plugin/README.zh-CN.md](plugin/README.zh-CN.md) 与 [plugin/README.md](plugin/README.md)。
+> 已绑定原生 `compress`、`search_context` 和 `decompress`，未接入 `acp_status`。详细插件说明见 [plugin/README.zh-CN.md](plugin/README.zh-CN.md) 与 [plugin/README.md](plugin/README.md)。
 
 ### 上下文用量与压缩能力
 
@@ -42,11 +42,21 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 - **结果判断**：Claude Code 的 `/compact` 只返回已受理，插件等回合结束后再读一次用量，用量下降才显示「已压缩」。此时的读数不含系统提示和工具声明，0.3.7 起不再显示为压缩后的用量。
 - **远程压缩**：0.3.13 起，在 Cindy 0.1.212-beta 或更新版本中，可以从另一台电脑的小窗压缩。请求经 `control_session` 发往执行端，每次确认只发送一次。没有收到执行端的明确答复时记为 `unconfirmed`，不自动重发。0.3.14 起，执行端连续约 1 分钟没有任何响应也按此处理，不再等满 Cindy 的 11 分钟上限。压缩后的用量以压缩前最后一条用户消息为界，等更新的消息出现才恢复显示，只比较执行端自己的时间。压缩期间排队的消息开始执行，即视为压缩已结束。更早版本的 Cindy 请在执行端操作，或在对话中发送 `/new`。
 
+### 找回折叠内容
+
+0.3.15 起，模型可以用 `search_context` 搜索已折叠的内容，再用 `decompress` 读取某个压缩块的原文。两者直接调用 Bili 原生实现，插件只负责授权、会话绑定和长度限制（[#5](https://github.com/RuisongZhou/cindy-bilictx/issues/5)）。
+
+- **仅限当前会话**：会话 ID 由 Cindy 提供。Node 进程根据账号、伙伴或任务、协议和历史代次重新推导 Bili 会话，与请求时的绑定不一致就拒绝。需要 60 秒内有一次已授权的模型请求。
+- **参数白名单**：只接受 `query`、`limit`、`blockId`、`find` 和 `offset`。Bili 原生支持的跨会话 ID、`toFile` 和 `imageRef` 不会传入。
+- **长度限制**：搜索最多返回 10 个摘要命中和 10 个原文命中，共 8,000 字符。原文每页最多 10,000 字符，用 `nextOffset` 续读，用 `find` 定位。
+- **不改变折叠**：长原文经插件私有目录中的临时文件读取，随后删除。压缩块保持折叠，取回的内容作为普通工具结果追加在对话末尾，之后可以再次压缩。
+- **范围**：宿主压缩、历史修订或切换协议后会新建 Bili 会话，此前的折叠不能再查询。
+
 ### 消息标签
 
 Bili 在历史消息开头加上 `<acp …>mNNNNN</acp>`，供模型选择压缩范围。模型看到自己的历史回复都以标签开头，偶尔会照着写进新回复。Bili 自带的代理会在回复中过滤，Cindy 的 `will-model-request` 只能修改请求，插件无法过滤已显示的回复。0.3.7 起，发给模型的助手历史不再带标签，已抄写的也一并去掉。0.3.11 起，模型自造的写法（如 `<acp ref="m00004" />`）在 Bili 处理后去掉，已有折叠不受影响。这些引用移到下一条用户消息开头，标为 `of="earlier reply"`，仍可用于压缩。
 
-Bili 的提示要求在切换模型后先调用 `acp_status`，而 Cindy 只提供 `compress`。每次请求都会重新生成引用，插件因此在提示中说明可直接使用当前请求里的引用。
+Bili 的提示要求在切换模型后先调用 `acp_status`，而插件没有接入该工具。每次请求都会重新生成引用，插件因此在提示中说明可直接使用当前请求里的引用。
 
 ### 模型由另一台电脑提供
 

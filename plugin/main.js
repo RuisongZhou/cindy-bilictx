@@ -1610,6 +1610,26 @@ async function recentCompanions() {
   }));
 }
 
+// Models may send numbers as strings. Anything outside these fields is dropped.
+function retrievalArguments(tool, args) {
+  const number = value => value === undefined || value === null || value === '' ? undefined : Number(value);
+  const text = value => typeof value === 'string' && value.trim() ? value : undefined;
+  if (tool === 'search_context') {
+    const query = text(args?.query)?.trim();
+    if (!query || query.length > 500) return { error: 'query must be 1 to 500 characters of keywords.' };
+    const limit = number(args.limit) ?? 5;
+    if (!Number.isFinite(limit)) return { error: 'limit must be a number from 1 to 10.' };
+    return { query, limit: Math.min(10, Math.max(1, Math.floor(limit))) };
+  }
+  const blockId = text(args?.blockId)?.trim().toLowerCase();
+  if (!/^b\d{1,9}$/.test(blockId ?? '')) return { error: 'blockId must be a block ID such as b1. Use search_context to find it.' };
+  const offset = number(args.offset) ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) return { error: 'offset must be 0 or the nextOffset of the previous page.' };
+  const find = text(args.find);
+  if (find?.length > 500) return { error: 'find must be at most 500 characters.' };
+  return { blockId, offset, find };
+}
+
 async function handle(msg, payload){
   if(msg.type==='tool-call'){
     if (msg.tool === 'status') {
@@ -1661,8 +1681,20 @@ async function handle(msg, payload){
     }
     const sessionId = msg.args?.session_context?.session_id;
     const view = views.get(sessionId);
-    if (msg.tool !== 'compress' || !view || Date.now() - view.created > 60000 ||
-        (view.target.kind === 'bot' && compressionDetails(sessionId).state !== 'available') ||
+    const fresh = view && Date.now() - view.created <= 60000 &&
+      (view.target.kind !== 'bot' || compressionDetails(sessionId).state === 'available');
+    if (msg.tool === 'search_context' || msg.tool === 'decompress') {
+      const args = retrievalArguments(msg.tool, msg.args);
+      if (args.error) return answer(msg, { status: 'invalid', message: args.error });
+      const unavailable = { status: 'unavailable',
+        message: 'No fresh authorized Bili view for this conversation. Retry once in your next step. If it still fails, continue without it.' };
+      if (!fresh) return answer(msg, unavailable);
+      const { target, format, binding } = view;
+      try {
+        return answer(msg, await rpc('bridge/retrieve', { sessionId, target, format, binding, tool: msg.tool, args }));
+      } catch { return answer(msg, unavailable); }
+    }
+    if (msg.tool !== 'compress' || !fresh ||
         typeof msg.args?.content !== 'string' || msg.args.content.length > 128000)
       return answer(msg,{status:'unavailable',applied:false,message:'No fresh authorized Bili view for this conversation. Continue normally.'});
     stages.submitted++;

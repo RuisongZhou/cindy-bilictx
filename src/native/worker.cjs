@@ -398,6 +398,59 @@ function restoreGoogleCalls(body, wireName, original) {
     throw Error('Cannot restore Gemini tool response');
   }
 }
+// Bili's own search and restore tools, limited to the conversation this request
+// belongs to. Only these arguments pass: Bili's versions can also read other
+// sessions, write to a chosen path and return image files.
+const pageSize=10000, searchSize=8000, findLead=500;
+// Bili puts its message ref between the role line and the original text.
+const storedRefs=/^(\[(?:user|assistant|tool|system)[^\n]*\]\n)(?:<acp\b[^<>]*>m\d{5,}<\/acp>\n?)+/gm;
+const splitsPair=(text,at)=>at>0&&at<text.length&&/[\ud800-\udbff]/.test(text[at-1])&&/[\udc00-\udfff]/.test(text[at]);
+function page(text,{offset=0,find}) {
+  let start=Math.min(offset,text.length);
+  if(find!==undefined) {
+    let hit=text.indexOf(find,start);
+    if(hit<0) {
+      const lower=text.toLowerCase();
+      if(lower.length===text.length)hit=lower.indexOf(find.toLowerCase(),start);
+    }
+    if(hit<0)return {status:'not-found',totalChars:text.length,message:'That text does not occur in this block from the given offset. Check the wording, or omit find to read from the start.'};
+    start=Math.max(start,hit-findLead);
+  }
+  if(splitsPair(text,start))start--;
+  let end=Math.min(text.length,start+pageSize);
+  if(splitsPair(text,end))end--;
+  return {status:'ok',text:text.slice(start,end),offset:start,totalChars:text.length,...(end<text.length?{nextOffset:end}:{})};
+}
+async function retrieve({sessionId,target,format,binding,tool,args}) {
+  if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
+    (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
+  // Derive the engine session again instead of trusting the one passed in.
+  const scope=scopeKey(sessionId,target,format);
+  const generation=read(path.join(manager.dataRoot,'anchors',scope+'.json'))?.generation;
+  if(!generation||binding!=='cindy-'+hash(JSON.stringify([scope,generation])))throw Error('Stale conversation binding');
+  const run=async input=>{
+    const reply=await api.rpc('tools/call',{name:tool,arguments:input},binding);
+    const value=JSON.parse(reply.content[0].text);
+    if(reply.isError||typeof value.result!=='string')throw Error('Native tool rejected');
+    return value;
+  };
+  if(tool==='search_context') {
+    const {result}=await run({query:args.query,limit:args.limit});
+    const end=splitsPair(result,searchSize)?searchSize-1:searchSize;
+    return {status:'ok',text:result.slice(0,end),...(result.length>end?{truncated:true}:{})};
+  }
+  if(tool!=='decompress')throw Error('Unknown retrieval tool');
+  // Bili writes long blocks to a file the model cannot reach. Always take the
+  // file, read it here and return one page. This also leaves the block folded.
+  const file=path.join(manager.dataRoot,'tmp','restore-'+randomUUID()+'.txt');
+  try {
+    const {outcome,result}=await run({blockId:args.blockId,full:true,toFile:file});
+    if(result.includes('could not write export'))throw Error('Restore file unavailable');
+    if(outcome==='failure'||!fs.existsSync(file))
+      return {status:'not-found',message:'This conversation has no restorable block '+args.blockId+'. Use search_context to find the current block IDs.'};
+    return {blockId:args.blockId,...page(fs.readFileSync(file,'utf8').replace(storedRefs,'$1'),args)};
+  } finally {fs.rmSync(file,{force:true});}
+}
 async function dispatch(method,params){
   if(method==='initialize')return {protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'billion-candy',version:__CANDY_PLUGIN_VERSION__}};
   if(method==='tools/list')return {tools:[]};
@@ -435,6 +488,7 @@ async function dispatch(method,params){
     const upload=uploads.get(params.id);if(!upload||upload.text.length!==params.offset||upload.text.length+params.text.length>1100000)throw Error('Invalid upload sequence');
     upload.text+=params.text;return true;
   }
+  if(method==='bridge/retrieve')return retrieve(params);
   if(method!=='bridge/prepare')throw Error('Unknown method');
   const upload=uploads.get(params.id);uploads.delete(params.id);if(!upload)throw Error('Missing upload');
   const {sessionId,target,wireName:offeredName,wireNamespace,wireCustom,wireToolSummary,deferredGateway,googleSdk,request,pending,compaction,contextLimit}=JSON.parse(upload.text);
@@ -527,7 +581,7 @@ async function dispatch(method,params){
   const alternative=codex?' If tools.mcp__cindy__ghost_call is missing but tools.mcp__cindy__call_tool is available, use '+execCall('call_tool')+' in exec instead.':
     pi||grok||agy?' If the Cindy server lists call_tool but not ghost_call, name call_tool instead and pass {name:"ghost_call",args:<the ghost_call arguments>}.':'';
   const note=inspect+
-    'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress.'+alternative+' The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Only compress is available through this adapter; acp_status, search_context and decompress are not. This replaces every instruction to call acp_status before compressing: each request is prepared afresh, so the message refs visible in it are current, also after a model or engine switch. Choose ranges directly from those refs; a ref that does not resolve is rejected without changing the conversation. The <acp> tags are added to user messages automatically. A tag marked of="earlier reply" gives the ref of your reply before that message. Never write an <acp> element in a reply, in any form.'+
+    'Cindy transport: all instructions to call compress refer only to this gateway. Use the already registered tool '+(wireNamespace?wireNamespace+'.':'')+wireName+' with '+args+' for native Bili compress.'+alternative+' The current model writes the summary. This tool returns pending, not success; the next freshly authorized unchanged-history request commits it. Do not repeat a pending call. Two read-only tools use the same gateway, ghost_id and namespace, and answer immediately: tool:"search_context" with args:{query:"keywords"} finds folded parts of this conversation and their block IDs, and tool:"decompress" with args:{blockId:"b1"} returns the original text of one block in pages. When a summary lacks an exact detail you need, search first, then restore only that block. acp_status is not available through this adapter. This replaces every instruction to call acp_status before compressing: each request is prepared afresh, so the message refs visible in it are current, also after a model or engine switch. Choose ranges directly from those refs; a ref that does not resolve is rejected without changing the conversation. The <acp> tags are added to user messages automatically. A tag marked of="earlier reply" gives the ref of your reply before that message. Never write an <acp> element in a reply, in any form.'+
     (outcome?'\nNative compression outcome: '+JSON.stringify(outcome):'');
   const transport=compaction?undefined:{tools:nativeRequest.tools,note};
   if(!compaction&&responses)body.instructions=[body.instructions,note].filter(Boolean).join('\n\n');

@@ -1,7 +1,7 @@
 {
   "name": "billion-context",
   "description": "为已授权的伙伴主对话和单独启用的任务提供原生 Bili 上下文压缩。保留完整聊天记录，无需额外摘要模型。",
-  "whenToUse": "在当前已授权的会话中提交原生 Bili 压缩摘要，或查看 billion-context 压缩状态。",
+  "whenToUse": "在当前已授权的会话中提交原生 Bili 压缩摘要、搜索或恢复已折叠的原文，或查看 billion-context 压缩状态。",
   "tools": {
     "compress": {
       "description": "使用当前提供的 Bili 消息引用提交由模型撰写的原生上下文压缩摘要。调用先暂存为 pending，在同一会话下一次仍获授权且历史未变更的请求中生效。",
@@ -9,6 +9,36 @@
         "/properties/content": {
           "title": "压缩摘要内容",
           "description": "引用当前 Bili 消息 ID 的摘要 JSON 字符串。"
+        }
+      }
+    },
+    "search_context": {
+      "description": "在当前会话已被 Bili 折叠的内容中搜索，范围包括摘要和原文。返回压缩块编号和简短片段。只读，且仅限当前会话。",
+      "parameters": {
+        "/properties/query": {
+          "title": "关键词",
+          "description": "要查找的关键词，最多 500 个字符。报错码、文件名等准确字符串效果最好。"
+        },
+        "/properties/limit": {
+          "title": "最多结果数",
+          "description": "1 到 10，默认 5。"
+        }
+      }
+    },
+    "decompress": {
+      "description": "读取当前会话中一个已折叠压缩块的原文，每次最多 10,000 个字符。压缩块保持折叠。用 search_context 查找压缩块编号。",
+      "parameters": {
+        "/properties/blockId": {
+          "title": "压缩块编号",
+          "description": "search_context 返回的压缩块编号，例如 b1。"
+        },
+        "/properties/find": {
+          "title": "要定位的文字",
+          "description": "可选。从 offset 起第一次出现这段文字之前不远处开始返回。"
+        },
+        "/properties/offset": {
+          "title": "起始位置",
+          "description": "可选。传入上一页的 nextOffset 继续读取。"
         }
       }
     },

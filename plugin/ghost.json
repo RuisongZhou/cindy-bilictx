@@ -3,8 +3,8 @@
   "id": "billion-candy",
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
-  "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.14",
+  "whenToUse": "Submit native Bili compression summaries, search or restore folded original text in the current authorized conversation, or check billion-context compression status.",
+  "version": "0.3.15",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "修复查看另一台电脑的伙伴时的几个显示问题：\n压缩后，上下文用量不再提前显示偏低的数字，会等下一条消息再更新。两台电脑时间不一致时也能正常更新。\n压缩途中如果断开连接，约 1 分钟后提示结果未确认，不再长时间停在「压缩中」。\n压缩时发送的新消息不再算进压缩过程，得到回复后用量会正常更新。\n网络偶尔出错时，上下文用量和「压缩上下文」按钮不再消失。「会话累计」读取失败也不影响上下文用量。",
+  "releaseNotes": "压缩后，模型现在可以自己找回之前的准确细节，例如报错原文、参数或当时的决定，不用再请你翻聊天记录。\n新增「搜索已折叠内容」和「恢复原文」两个工具，只能查询当前会话，不改变已有的压缩结果。恢复的原文每次最多返回 1 万字符，较长时分页读取。\n支持范围与自动压缩相同：伙伴主对话授权后可用，独立任务需在「任务插件」中选中。Cindy 压缩过对话，或切换到使用不同接口格式的模型后，只能查询之后新折叠的内容。",
   "mcpApps": {
     "ui": {
       "resources": [
@@ -125,6 +125,55 @@
         },
         "required": [
           "content"
+        ]
+      }
+    },
+    {
+      "name": "search_context",
+      "description": "Search the parts of the current conversation that Bili has folded, in both the summaries and the original text. Returns block IDs and short excerpts. Read-only and limited to this conversation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "title": "Keywords",
+            "description": "Keywords to look for, at most 500 characters. Exact strings such as an error code or file name work best."
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Maximum results",
+            "description": "1 to 10. Defaults to 5."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "decompress",
+      "description": "Read the original text of one folded block in the current conversation, up to 10,000 characters per call. The block stays folded. Find block IDs with search_context.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "blockId": {
+            "type": "string",
+            "title": "Block ID",
+            "description": "A block ID returned by search_context, such as b1."
+          },
+          "find": {
+            "type": "string",
+            "title": "Text to locate",
+            "description": "Optional. Start the page just before the first occurrence of this text at or after offset."
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Start position",
+            "description": "Optional. Pass nextOffset from the previous page to continue reading."
+          }
+        },
+        "required": [
+          "blockId"
         ]
       }
     },
