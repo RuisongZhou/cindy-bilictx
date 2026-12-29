@@ -13,6 +13,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
   const child = spawn(process.execPath, [entry], {
     stdio: ['pipe', 'pipe', 'pipe'], env,
   });
+  let stopped = false;
   const waiting = new Map();
   const notifications = new Set();
   let sequence = 0;
@@ -28,6 +29,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
   return {
     onNotification(listener){notifications.add(listener);return()=>notifications.delete(listener);},
     request(method, params) {
+      if (stopped) return Promise.resolve({error:{message:'Worker stopped'}});
       const id = ++sequence;
       return new Promise(resolve => {
         const done = message => { clearTimeout(timer); waiting.delete(id); resolve(message); };
@@ -37,6 +39,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
       });
     },
     async stop() {
+      stopped = true;
       if (child.exitCode !== null || child.signalCode !== null) return;
       await new Promise(resolve => { child.once('exit', resolve); child.kill(); });
     },
@@ -44,10 +47,12 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
 }
 
 export function createHost({ kv = {}, resolveSession = () => { throw Error('Unavailable target'); }, worker,
-  latestRelease = () => ({ tag_name: 'v9.9.9' }), contextStatus = false, modelCatalog = [], chatHistory, now = Date.now } = {}) {
+  latestRelease = () => ({ tag_name: 'v9.9.9' }), releaseReply, contextStatus = false, modelCatalog = [], chatHistory, capabilities, now = Date.now,
+  instanceId = '_ns__local__billion-candy' } = {}) {
   let listener, channel;
   const host = { kv: { ...kv }, verdicts: [], nodeCalls: [], nodeReplies: [], summaries: [], posts: [] };
   const cindy = {
+    ping: async () => ({ok:true,id:instanceId}),
     onHostMessage(fn) { listener = fn; },
     async send(message) {
       if (message.type === 'cindy-request') { host.summaries.push(message); throw Error('Unexpected model request'); }
@@ -61,18 +66,22 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
       host.nodeReplies.push({ method, reply });
       return reply.error ? { ok: false } : { ok: true, result: reply.result };
     } },
-    fetch: async () => ({ ok: true, status: 200, body: JSON.stringify(latestRelease()) }),
+    fetch: async () => releaseReply ?? ({ ok: true, status: 200, body: JSON.stringify(latestRelease()) }),
   };
-  if (chatHistory) cindy.host = { call: chatHistory };
+  if (chatHistory) cindy.host = { call: chatHistory, capabilities };
   if (contextStatus) {
     host.contributions = new Map();
     host.usageContributions = new Map();
+    host.remoteContributions = [];
     cindy.ping = async () => ({
+      ok: true, id: instanceId,
       nativeUiConsumers: ['bili-context', 'bili-usage'].map(id => ({ id, sessionId: 'canonical' })),
     });
     cindy.request = async () => ({ context: { locale: 'zh-CN' } });
     cindy.ui = {
-      async updateContribution(id, build, { sessionId }) {
+      async updateContribution(id, build, target) {
+        const { sessionId } = target;
+        if (target.deviceId) return void host.remoteContributions.push({ id, target, ...build() });
         const output = id === 'bili-usage' ? host.usageContributions : host.contributions;
         output.set(sessionId, build());
       },
@@ -85,7 +94,7 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
   vm.runInNewContext(readFileSync(path.join(root, 'plugin/main.js'), 'utf8'), {
     cindy, crypto: webcrypto, BroadcastChannel: Channel,
     Date: class extends Date { static now() { return now(); } },
-    setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
+    clearTimeout, setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
     fetch: async (url, options) => {
       if (url === '/agent-models') return { json: async () => ({ ok: true, models: modelCatalog }) };
       if (url === '/kv') {

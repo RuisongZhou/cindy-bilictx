@@ -1,4 +1,5 @@
 // Unmodified upstream prepare/tool APIs; no provider forwarding or summary model calls.
+import { beforeReceipt, stampPrice, settleEconomics, receiptTotals, readEconomics } from './economics.mjs';
 import { countSystemAndToolsTokens, createEngineContext } from '../../upstream/billion-context/src/server.ts';
 import { loadOptions } from '../../upstream/billion-context/src/config.ts';
 import { estimateCoreMessages } from '../../upstream/billion-context/src/preflight.ts';
@@ -8,7 +9,11 @@ import { buildContextView } from '../../upstream/billion-context/src/context-vie
 import { buildOverview, buildSessionDetail, buildSessionList } from '../../upstream/billion-context/src/web/sessions-data.ts';
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig } from '../../upstream/billion-context/src/compress-settings.ts';
 import { prepareAnthropic } from '../../upstream/billion-context/src/server/prepare-anthropic.ts';
-import { handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
+import { prepareResponses } from '../../upstream/billion-context/src/server/prepare-responses.ts';
+import { prepareGoogle } from '../../upstream/billion-context/src/server/prepare-google.ts';
+import { prepareOpenai } from '../../upstream/billion-context/src/server/prepare-openai.ts';
+import { hasCompactionPrompt, hasCompactionTrigger } from '../../upstream/billion-context/src/codex-compact.ts';
+import { applyUsageSample, handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
 import { flushAllSessions, getSessionAsync, listSessions, markDirty, storeEffectiveConfig, withSessionLock } from '../../upstream/billion-context/src/session.ts';
 import { detectWireFormat, anthropicToCore, openaiToCore, responsesToCore, googleToCore, extractSystem } from 'acp-kernel/wire';
 
@@ -49,36 +54,80 @@ export async function createNativeEngine() {
           + countSystemAndToolsTokens(decoded.systemParts.join('\n'), request.tools ?? [])
           + countLoadedToolTokens(request)
         : undefined;
-      return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens};
+      const canPrepareResponses = format === 'responses' && Array.isArray(request.input) &&
+        !request.previous_response_id && !request.conversation &&
+        !hasCompactionTrigger(request.input) && !hasCompactionPrompt(request.input);
+      const canPrepareOpenAIChat = format === 'openai' && Array.isArray(request.messages);
+      const canPrepareGoogle = format === 'google' && !request.cachedContent &&
+        typeof request.model === 'string' && request.model.length > 0 &&
+        !(Number.isFinite(request.generationConfig?.maxOutputTokens) && request.generationConfig.maxOutputTokens <= 200);
+      return {received:true,format,messageCount:decoded.msgs.length,nativeParser:'acp-kernel/wire',applied:false,inputTokens,
+        canPrepareResponses,canPrepareOpenAIChat,canPrepareGoogle};
     },
-    async prepare({ sessionId, request, transport, label }) {
+    async prepare({ sessionId, request, transport, label, format = 'anthropic', compaction = false, contextLimit }) {
       const parsed = structuredClone(request);
+      // The harness is asking for its own summary. Serve existing folds, but
+      // keep Bili's compression prompt and nudges out of that request.
+      const opts = compaction
+        ? { ...engine.opts, compress: { ...engine.opts.compress, injectNudge: false, injectTool: false } } : engine.opts;
       const model = parsed.model;
       const settings = resolveCompress(engine.opts.routes, undefined, model, engine.opts.compress);
-      const config = resolveRequestConfig(engine.config, engine.opts.routes, undefined, model, undefined, engine.opts.compress, engine.opts.namedProviders);
+      // Cindy knows the window of the model behind this chat. Bili otherwise
+      // assumes 200K, which is a safe basis for folding but not a fact to show.
+      const native = Number.isSafeInteger(contextLimit) && contextLimit > 0 ? contextLimit : undefined;
+      const resolved = resolveRequestConfig(engine.config, engine.opts.routes, undefined, model, native, engine.opts.compress, engine.opts.namedProviders);
+      // Near the limit Bili cuts the middle out of long older messages. Without
+      // a billed sample it judges that from an upper-bound estimate, far too
+      // early, and the harness compacts before the real limit anyway. Leave
+      // the text whole unless the user set this threshold themselves.
+      const config = settings.emergencyThresholdPercent === undefined
+        ? { ...resolved, truncate: { ...resolved.truncate, threshold: Number.MAX_SAFE_INTEGER } } : resolved;
+      const windowLimit = native !== undefined || typeof settings.modelContextLimit === 'number' ? config.modelContextLimit : undefined;
       const surface = resolveCompressSurfaceDetailed(settings);
-      const session = await getSessionAsync(sessionId, { protocol: 'anthropic', label: 'Cindy authorized companion' });
+      const session = await getSessionAsync(sessionId, { protocol: format, label: 'Cindy authorized companion' });
       session.metadata.pluginAgent = 'cindy';
       recordPluginSession(sessionId, sessionId);
       const metadata = preparePluginWireMetadata(Buffer.from(JSON.stringify(request)), request);
       const view = await withSessionLock(session, async () => {
         if (label) session.meta.label = label;
         storeEffectiveConfig(session, config);
-        const result = await prepareAnthropic(parsed, { headers: { 'x-bili-plugin': 'cindy' } }, engine.opts, engine.core, config,
-          resolveCompressPrompts(settings), surface.surface, engine.log, session, true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
+        const headers = { headers: { 'x-bili-plugin': 'cindy' } };
+        const prompts = resolveCompressPrompts(settings);
+        let result;
+        switch (format) {
+          case 'google':
+            result = await prepareGoogle(parsed, opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              true, config.modelContextLimit, model, true, settings.visibilityMarkers ?? true, 'https://upstream.invalid', headers);
+            break;
+          case 'responses':
+            result = await prepareResponses(parsed, headers, opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              { value: sessionId, source: 'header', clientProvided: false }, true, 'https://upstream.invalid',
+              config.modelContextLimit, settings.reasoning, settings.visibilityMarkers ?? true);
+            break;
+          case 'openai':
+            result = await prepareOpenai(parsed, headers, opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              true, 'https://upstream.invalid', config.modelContextLimit, settings.reasoning, settings.visibilityMarkers ?? true);
+            break;
+          default:
+            result = await prepareAnthropic(parsed, headers, opts, engine.core, config, prompts, surface.surface, engine.log, session,
+              true, 'https://upstream.invalid', settings.reasoning, settings.visibilityMarkers ?? true);
+        }
         rememberPluginMessages(session.id, result.processedMessages, result.originalMessages, result.nudge, metadata);
-        const outgoing = JSON.parse(result.body);
+        const outgoing = result.parsedBody ?? JSON.parse(result.body);
         let context;
         const estimate = session.stats.lastLocalTextEstimate;
         if (transport && result.parsedBody && Number.isFinite(estimate)) {
           // Keep Bili's post-fold estimate, including its image reserve. The
           // adapter swaps the injected tool definition and appends a system note.
-          const system = extractSystem(outgoing.system);
+          const system = format === 'responses' ? responsesToCore(outgoing).systemParts.join('\n')
+            : format === 'openai' ? openaiToCore(outgoing).systemText
+              : format === 'google' ? googleToCore(outgoing).systemText : extractSystem(outgoing.system);
           const before = countSystemAndToolsTokens(system, outgoing.tools);
-          const after = countSystemAndToolsTokens(system + '\n\n' + transport.note, transport.tools);
+          const servedSystem = format === 'anthropic' ? system + '\n\n' + transport.note : system;
+          const after = countSystemAndToolsTokens(servedSystem, transport.tools);
           context = {
             windowTokens: Math.max(0, estimate - before + after),
-            windowLimit: config.modelContextLimit,
+            windowLimit,
             compressedTokens: session.state.stats.tokensCompressed,
           };
           try {
@@ -97,7 +146,8 @@ export async function createNativeEngine() {
               at, originalTokens: s, summaryTokens: sigma,
             }));
             if (typeof model === 'string' && model) session.metadata.lastModel = model;
-            session.metadata.effectiveContextLimit = config.modelContextLimit;
+            if (windowLimit) session.metadata.effectiveContextLimit = windowLimit;
+            else delete session.metadata.effectiveContextLimit;
             recordContextObservation(session, context.windowTokens, 'estimate');
           } catch {
             // A ledger or breakdown failure leaves the original request and
@@ -106,6 +156,8 @@ export async function createNativeEngine() {
         }
         markDirty(session);
         return { request: outgoing, ranges: result.nudge?.compressibleRanges ?? [],
+          nudgeOutcome: result.nudgeOutcome ?? 'not-injected',
+          growthThreshold: result.nudge?.breakdown?.effectiveThreshold,
           blocks: session.state.blocks.filter(block => block.active).length, context };
       });
       active.add(sessionId);
@@ -124,6 +176,29 @@ export async function createNativeEngine() {
         { core: engine.core, config: globalConfig, log: engine.log, inlineLane: true });
       return { content: [{ type: 'text', text: JSON.stringify(res.value) }], isError: res.statusCode >= 400 || res.value.ok === false };
     },
+    async settleUsage(sessionId, format, receipt, counts, price) {
+      // Only the resident writer may settle the most recently prepared request.
+      const session = listSessions().find(s => s.id === sessionId);
+      if (!active.has(sessionId) || !session || session.restored || session.meta.protocol !== format) return false;
+      const { input, cached, created = 0, output } = counts;
+      const total = input + cached + created;
+      if (![input, cached, created, output, total].every(n => Number.isSafeInteger(n) && n >= 0) || !total) return false;
+      return withSessionLock(session, async () => {
+        if (session.metadata.cindyReceipt === receipt) return false;
+        const before = beforeReceipt(session);
+        const profile = stampPrice(session,price,created);
+        // Cindy reports uncached reads separately. Responses, Chat and Google
+        // include cached tokens in wire input, Anthropic bills separate segments.
+        applyUsageSample(session, {
+          inputTokens: format === 'anthropic' ? input : total,
+          cachedTokens: cached, creationTokens: created, outputTokens: output,
+        }, format);
+        session.metadata.cindyReceipt = receipt;
+        settleEconomics(session,before,profile);
+        markDirty(session);
+        return true;
+      });
+    },
     async flush() {
       await flushAllSessions();
       return listSessions().filter(session => !session.restored).map(session => session.id);
@@ -141,13 +216,12 @@ export function createDiagnostics() {
       return {
         sessions: o.sessions, live: sessions.filter(session => live.has(session.id)).length,
         requests: o.requests, blocks: o.blocks, foldsTotal: o.foldsTotal,
-        grossSavedTotal: o.grossSavedTotal, savedEstimated: o.savedEstimated, netSavedTotal: o.netSavedTotal,
-        hasFoldData: o.hasFoldData, repayTotal: o.repayTotal, summaryCostTotal: o.summaryCostTotal,
+        grossSavedTotal: o.grossSavedTotal, savedEstimated: o.savedEstimated,
+        ...await receiptTotals(sessions),
         hitPct: o.hitPct, inputTokens: o.inputTokens, cachedTokens: o.cachedTokens, outputTokens: o.outputTokens,
         missNewTotal: o.missNewTotal, missCompTotal: o.missCompTotal, missTtlTotal: o.missTtlTotal,
         missInputTotal: o.missInputTotal, missSplitUsdTotal: o.missSplitUsdTotal,
         costUsdTotal: o.costUsdTotal, costUsdSplitTotal: o.costUsdSplitTotal,
-        savedUsdTotal: o.savedUsdTotal, savedUsdGrossTotal: o.savedUsdGrossTotal, paybackUsdTotal: o.paybackUsdTotal,
         byProtocol: o.byProtocol,
       };
     },
@@ -165,9 +239,13 @@ export function createDiagnostics() {
     async sessionDetail(liveIds, id) {
       const detail = await buildSessionDetail(id);
       if (!detail) return null;
-      const { inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, netSaved, costUsd, storageMode } = detail;
+      const { inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, costUsd, storageMode } = detail;
+      const economics = await readEconomics(detail);
       return {
-        ...sessionSummary(detail, liveIds.includes(id)), inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, netSaved,
+        ...sessionSummary(detail, liveIds.includes(id)), inputTokens, cachedTokens, outputTokens, cacheHitPct,
+        grossSaved:economics?.gross ?? grossSaved,
+        netSaved:economics ? economics.gross-economics.replay-economics.summaries : undefined,
+        paybackUsd:economics?.priced && economics.priced===economics.receipts ? economics.saved-economics.spent : undefined,
         costUsd: costUsd?.total, storageMode,
         folds: (detail.ledger?.folds ?? []).slice(-20).reverse()
           .map(({ seq, at, S, sigma, savedSoFar }) => ({ seq, at, originalTokens: S, summaryTokens: sigma, savedSoFar })),

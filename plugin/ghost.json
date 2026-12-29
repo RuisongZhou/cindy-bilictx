@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.1.6",
+  "version": "0.3.14",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,14 +32,15 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "伙伴主对话用量读取 Cindy 已保存的实测 Token 和缓存记录，小窗打开时会自动更新。对已确认只有一次模型请求的 Codex 回复，可以按实测用量和模型窗口估算上下文占用。",
+  "releaseNotes": "修复查看另一台电脑的伙伴时的几个显示问题：\n压缩后，上下文用量不再提前显示偏低的数字，会等下一条消息再更新。两台电脑时间不一致时也能正常更新。\n压缩途中如果断开连接，约 1 分钟后提示结果未确认，不再长时间停在「压缩中」。\n压缩时发送的新消息不再算进压缩过程，得到回复后用量会正常更新。\n网络偶尔出错时，上下文用量和「压缩上下文」按钮不再消失。「会话累计」读取失败也不影响上下文用量。",
   "mcpApps": {
     "ui": {
       "resources": [
         { "uri": "ui://bili-turn-usage", "file": "ui/usage.html", "initialHeight": 260 }
       ],
       "tools": {
-        "read_turn_usage": { "visibility": ["app"] }
+        "read_turn_usage": { "visibility": ["app"] },
+        "compact_context": { "visibility": ["app"] }
       }
     },
     "host": {
@@ -55,6 +56,7 @@
           "title": "Token usage",
           "view": "turn-usage",
           "presentation": "popover",
+          "remoteSessions": true,
           "visible": false
         },
         {
@@ -65,6 +67,15 @@
           "view": "context-window",
           "arguments": { "view": "context" },
           "presentation": "popover",
+          "remoteSessions": true,
+          "visible": false
+        },
+        {
+          "id": "bili-context-remote",
+          "position": "statusbar",
+          "kind": "status",
+          "title": "Context window",
+          "remoteSessions": true,
           "visible": false
         }
       ]
@@ -74,7 +85,7 @@
   "agent": {
     "tasks": true,
     "targets": true,
-    "hostTools": ["history"]
+    "hostTools": ["history", "control"]
   },
   "node": {
     "entry": "node/worker.cjs",
@@ -89,6 +100,14 @@
       "parameters": {
         "type": "object",
         "properties": { "view": { "type": "string", "enum": ["context", "history"] } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "compact_context",
+      "description": "Ask the current engine to run its own context compaction for the companion chat bound to this popover, after the user confirms.",
+      "parameters": {
+        "type": "object",
         "additionalProperties": false
       }
     },
@@ -111,7 +130,7 @@
     },
     {
       "name": "status",
-      "description": "Read billion-context compression counters and native integration status, without chat text or credentials.",
+      "description": "Read instance counters, the current companion chat’s compression status and any available context reading with its source. Without a current chat, for example when called from another computer, list the recent companions on this computer by name. Excludes chat text and credentials.",
       "parameters": {
         "type": "object",
         "additionalProperties": false

@@ -5,7 +5,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {createHost,startWorker,payloadEvent} from './harness.mjs';
-import {compressionTuning,textConversation} from './fixtures.mjs';
+import {compressionTuning,invokeGhost,piMcpTools,textConversation} from './fixtures.mjs';
 
 test('formal package: native folding in main chats and individually selected tasks',async()=>{
   const directory=fs.mkdtempSync(path.join(tmpdir(),'billion-candy-test-'));
@@ -52,15 +52,16 @@ test('formal package: native folding in main chats and individually selected tas
     const range=prepared.ranges[0];
     assert(range,'Native range not offered');
     assert(prepared.context.windowTokens>0);
-    assert(prepared.context.windowLimit>0);
+    // Cindy did not report a window here, so none may be shown.
+    assert.equal(prepared.context.windowLimit,undefined);
     assert.equal(prepared.context.compressedTokens,0);
     assert.deepEqual(prepared.context.recentFolds,[]);
     const initialStatus=host.contributions.get('canonical');
     assert.equal(initialStatus.visible,true);
-    assert.match(initialStatus.title,/^上下文 \d+%$/);
+    assert.match(initialStatus.title,/^上下文 ≈[\d.]+K tok$/);
     const initialContext = (await readUsage(host)).context;
     assert.equal(initialContext.used, prepared.context.windowTokens);
-    assert.equal(initialContext.limit, prepared.context.windowLimit);
+    assert.equal(initialContext.limit, undefined);
     assert.equal(initialContext.compressed, 0);
     const content=JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'FORMAL_NATIVE_SUMMARY: Artificial modules were reviewed and their generated checks completed. Preserve the latest exchange and continue.'}]);
     const before=host.nodeCalls.length;
@@ -91,7 +92,7 @@ test('formal package: native folding in main chats and individually selected tas
     assert(!JSON.stringify(liveOverview).includes('FORMAL_NATIVE_SUMMARY'));
     const foldedStatus=host.contributions.get('canonical');
     const foldedMetrics = (await readUsage(host)).context;
-    assert.equal(foldedStatus.title, `上下文 ${foldedMetrics.percent}%`);
+    assert.match(foldedStatus.title, /^上下文 ≈[\d.]+K tok/);
     assert.equal(foldedMetrics.processingMs, prepared.processingMs + foldedReply.processingMs);
     assert.equal(foldedMetrics.compressed, foldedContext.compressedTokens);
     assert.deepEqual(foldedMetrics.recentFolds, [fold]);
@@ -99,7 +100,7 @@ test('formal package: native folding in main chats and individually selected tas
     await host.emit(endTurn(usage,'another-chat'));
     assert.equal(host.contributions.get('canonical'),foldedStatus);
     await host.emit(endTurn(usage));
-    assert.equal(host.usageContributions.get('canonical').title,'20.7K tok · 缓存命中 39.6%');
+    assert.equal(host.usageContributions.get('canonical').title,'20.7K tok · 缓存命中率 39.6%');
     const measuredTurn = {input:12000,output:450,cached:8000,created:200,total:20650,hitPct:100*8000/20200};
     assert.deepEqual((await readUsage(host)).turn,measuredTurn);
     assert.deepEqual((await readUsage(host)).history,{ ...measuredTurn, turns: 1, cacheTurns: 1 });
@@ -107,7 +108,7 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal((await readUsage(host)).history.turns,1);
     assert.deepEqual(await readUsage(host,'another-chat'),{});
     await host.emit(startTurn());
-    assert.equal((await readUsage(host)).context.processingMs,undefined);
+    assert.equal((await readUsage(host)).context?.processingMs,undefined);
     await host.emit({type:'ui-consumers',consumers:[{id:'bili-context',sessionId:'canonical'},{id:'bili-context',sessionId:'another-chat'},{id:'bili-context',sessionId:'selected-task'}]});
     assert.equal(host.contributions.get('another-chat').visible,false);
 
@@ -136,6 +137,8 @@ test('formal package: native folding in main chats and individually selected tas
     assert.deepEqual(Array.from(dashboard.sessions, item=>item.id),['selected-task','canonical']);
     assert.equal(dashboard.sessions[1].context.foldCount,1);
     assert.equal(dashboard.stats.transforms,4);
+    assert.equal(dashboard.stats.stages.submitted,2);
+    assert.equal(dashboard.stats.stages.applied,2);
     assert.equal(dashboard.stats.inputTokens,12000);
     assert.equal(dashboard.stats.cacheReadTokens,8000);
     assert.equal(dashboard.protocols[0].requests,4);
@@ -145,13 +148,19 @@ test('formal package: native folding in main chats and individually selected tas
     assert(dashboard.events.some(event=>event.state==='folded' && event.sessionId==='canonical'));
     assert(!JSON.stringify(dashboard).includes('FORMAL_NATIVE_SUMMARY'));
     assert(!JSON.stringify(dashboard).includes(raw.messages[1].content));
-    assert.equal(host.nodeCalls.length,beforeDisabled);
+    assert(host.nodeCalls.slice(beforeDisabled).every(call=>call.method==='runtime/activity'));
     // A new worker and browser instance must restore only this owner's lineage.
     await worker.stop();worker=startWorker(env);
     const restored=createHost({worker,kv:host.kv,resolveSession,contextStatus:true,modelCatalog:[
-      {id:'synthetic',agent:'codex',providerId:'fixture-a',contextWindow:500000},
+      {id:'synthetic',agent:'codex',providerId:'fixture-a',contextWindow:272000},
       {id:'synthetic',agent:'codex',providerId:'fixture-b',contextWindow:270000},
     ]});
+    const savedDashboard=(await restored.fromSettings({type:'dashboard',reqId:'saved'}))[0];
+    assert.deepEqual(JSON.parse(JSON.stringify(savedDashboard.stats.stages)),JSON.parse(JSON.stringify(dashboard.stats.stages)));
+    assert.equal(savedDashboard.stats.inputTokens,12000);
+    assert.equal(savedDashboard.stats.requests,dashboard.stats.requests);
+    assert.equal(JSON.stringify(savedDashboard.events),JSON.stringify(dashboard.events));
+    assert.equal(JSON.stringify(savedDashboard.sessions),JSON.stringify(dashboard.sessions));
     const restoredUsage = await readUsage(restored);
     assert.equal(restoredUsage.turn,undefined);
     assert.deepEqual(restoredUsage.history,{ ...measuredTurn, turns: 1, cacheTurns: 1 });
@@ -195,7 +204,7 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal((await readUsage(restored)).context.compressed,0);
     assert.deepEqual((await readUsage(restored)).context.recentFolds,[]);
     await restored.emit(endTurn(usage,'canonical',1));
-    assert.equal((await readUsage(restored)).context.processingMs,undefined);
+    assert.equal((await readUsage(restored)).context?.processingMs,undefined);
     assert.equal((await readUsage(restored)).history.turns,1);
     // Other protocols really enter the native decoder, but never masquerade as folding.
     const responses={model:'synthetic',input:[{role:'user',content:[{type:'input_text',text:'Synthetic Responses receipt'}]}]};
@@ -206,10 +215,13 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal((await restored.emit(responsesEvent))[0].action,'allow');
     await new Promise(setImmediate);
     assert.equal(JSON.stringify(responses),originalResponses);
-    assert.equal(restored.contributions.get('canonical').title,'上下文 —');
-    assert.equal((await readUsage(restored)).context.limit,500000);
-    assert.equal((await readUsage(restored)).context.percent,undefined);
-    assert.match(restored.usageContributions.get('canonical').title,/^输入 ≈[1-9]\d* tok$/);
+    const fallback=(await readUsage(restored)).context;
+    assert.equal(fallback.limit,undefined);
+    assert.equal(fallback.source,'request-input');
+    assert.ok(fallback.used>0);
+    assert.equal(fallback.percent,undefined);
+    assert.match(restored.contributions.get('canonical').title,/^上下文 ≈[1-9]\d* tok$/);
+    assert.match(restored.usageContributions.get('canonical').title,/^请求输入估算 ≈[1-9]\d* tok$/);
     await restored.emit(endTurn({ inputTokens:500, outputTokens:20 }));
     assert.deepEqual((await readUsage(restored)).turn,{input:500,output:20});
     assert.deepEqual((await readUsage(restored)).history,{
@@ -254,6 +266,354 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal(imageDetail.context.tokens,imageReply.context.windowTokens);
   }finally{await worker.stop();fs.rmSync(directory,{recursive:true,force:true});}
 });
+
+const instances = [
+  { instanceId: '_ns__local__billion-candy', wireTarget: /namespace"?:"local"/, historyNamespace: false },
+  { instanceId: '_root__billion-candy', wireTarget: /namespace"?:null/, historyNamespace: 'local' },
+];
+const assertWireTarget = (history, expected) => assert.match(JSON.stringify(history).replaceAll('\\', ''), expected);
+
+for (const {instanceId, wireTarget, historyNamespace} of instances) for (const onDemand of [false, true]) {
+  test(`${instanceId}: Anthropic preserves historical Cindy calls while targeting the running instance${onDemand ? ' through call_tool' : ''}`, async t => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-anthropic-'));
+    const config = path.join(directory, 'config');
+    fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+    const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+      BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+    t.after(async () => { await worker.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
+    const gateway = onDemand ? 'mcp__cindy__call_tool' : 'mcp__cindy__ghost_call';
+    const request = { ...textConversation(), tools: [{ name: gateway, input_schema: {
+      type: 'object', properties: onDemand ? { name: { type: 'string' }, args: { type: 'object' } } : { ghost_id: { type: 'string' }, tool: { type: 'string' } },
+    } }] };
+    const host = createHost({worker,instanceId,resolveSession:id=>({kind:'task',id})});
+    const send = async body => (await host.emit(payloadEvent('anthropic-task',body,{deadlineMs:5000})))[0];
+    const first = await send(request);
+    assert.equal(first.action,'transform');
+    assertWireTarget(first.request.system,wireTarget);
+    const [range] = host.nodeReplies.at(-1).reply.result.ranges;
+    const content = JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'NAMESPACE_FOLD checks passed.'}]);
+    await host.emit({type:'tool-call',tool:'compress',callId:randomUUID(),args:{content,session_context:{session_id:'anthropic-task'}}});
+    const historical = {type:'tool_use',id:'toolu_history',name:gateway,
+      input:onDemand?{name:'ghost_call',args:invokeGhost(content,false,historyNamespace)}:invokeGhost(content,false,historyNamespace)};
+    const folded = await send({...request,messages:[...request.messages,
+      {role:'assistant',content:[historical]},
+      {role:'user',content:[{type:'tool_result',tool_use_id:historical.id,content:'Pending'}]},
+    ]});
+    assert.equal(folded.action,'transform');
+    assert.match(JSON.stringify(folded.request.messages),/NAMESPACE_FOLD/);
+    assert.deepEqual(folded.request.messages.flatMap(message=>message.content).find(part=>part?.id===historical.id),historical);
+  });
+}
+
+for (const {instanceId, wireTarget, historyNamespace} of instances)
+for (const onDemand of [false, true])
+for (const { namespace, pi, grok, exec } of [{}, { namespace: 'mcp__cindy' }, { pi: true }, { grok: true }, { exec: true }]) test(`${instanceId}: Responses folds ${grok ? 'Grok' : pi ? 'Pi' : 'Codex'} history with ${exec ? 'exec' : namespace ? 'a namespaced gateway' : 'a flat gateway'}${onDemand ? ' through call_tool' : ''}`, async () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-responses-'));
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+  const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+    BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+  const host = createHost({ worker, instanceId, resolveSession: () => ({ kind: 'bot', id: 'codex-bot' }) });
+  const { model, messages } = textConversation(35);
+  const cindyTool = onDemand ? 'call_tool' : 'ghost_call';
+  const gateway = exec ? 'exec' : grok ? 'use_tool' : pi ? 'cindy_mcp_call_tool' : namespace ? cindyTool : 'mcp__cindy__' + cindyTool;
+  const gatewayTool = { type: 'function', name: gateway, parameters: { type: 'object', properties: {
+    ...(onDemand ? { name: { type: 'string' } } : { ghost_id: { type: 'string' }, tool: { type: 'string' } }), args: { type: 'object' },
+  } } };
+  const grokTools = [
+    { type: 'function', name: 'search_tool', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+    { type: 'function', name: 'use_tool', parameters: { type: 'object', properties: { tool_name: { type: 'string' }, tool_input: { type: 'object' } } } },
+  ];
+  const execTools = [
+    { type: 'function', name: 'exec', parameters: { type: 'object', properties: { input: { type: 'string' } } } },
+    { type: 'function', name: 'wait', parameters: { type: 'object' } },
+  ];
+  const tools = [
+    ...(exec ? execTools : grok ? grokTools : pi ? piMcpTools.map(tool => ({ ...tool, type: 'function' })) : [namespace ? { type: 'namespace', name: namespace, tools: [gatewayTool] } : gatewayTool]),
+    { type: 'function', name: 'fixture_tool', parameters: { type: 'object' } },
+  ];
+  const request = { ...(exec ? { type: 'response.create' } : { stream: true }), model,
+    instructions: 'Keep these fixture instructions.', tools, store: false,
+    input: messages.map(({ role, content }) => ({ type: 'message', role, content: [{
+      type: role === 'assistant' ? 'output_text' : 'input_text', text: content,
+    }] })) };
+  const send = async (body, { harnessId = '_root__grok-acp:grok' } = {}) => {
+    const event = payloadEvent('codex-main', body, { deadlineMs: 5000 });
+    event.data.route = { agentKind: grok ? 'acp' : pi ? 'pi' : 'codex', ...(grok && { harnessId }), model, providerId: 'fixture' };
+    return (await host.emit(event))[0];
+  };
+  try {
+    assert.equal((await send({ ...request, previous_response_id: 'resp_fixture' })).action, 'allow');
+    assert.equal((await send({ ...request, previous_response_id: 'resp_fixture', input: undefined })).action, 'allow');
+    assert.equal(host.nodeCalls.length, 0);
+    if (grok) assert.equal((await send(request, { harnessId: 'fixture:unknown' })).action, 'allow');
+    const first = await send(request);
+    assert.equal(first.action, 'transform');
+    assert.deepEqual(first.request.tools, tools);
+    assert.equal(first.request.store, false);
+    assert.equal(first.request.stream, request.stream);
+    assert.match(JSON.stringify(first.request.input), /Keep these fixture instructions/);
+    assert.match(JSON.stringify(first.request.input), /Cindy transport/);
+    assertWireTarget(first.request.input,wireTarget);
+    const prepared = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
+    const range = prepared.ranges[0];
+    assert(range, 'Native Responses compression range not offered');
+    const content = JSON.stringify([{ startId: range.startRef, endId: range.endRef, summary: 'RESPONSES_NATIVE_FOLD: Earlier synthetic work was completed and verified.' }]);
+    const pending = (await host.emit({ type: 'tool-call', tool: 'compress', callId: randomUUID(),
+      args: { content, session_context: { session_id: 'codex-main' } } }))[0];
+    assert.equal(pending.result.status, 'pending');
+    if (grok) assert.equal((await send({ ...request, tools: [] })).action, 'allow');
+    const ghost = invokeGhost(content, false, historyNamespace);
+    const target = onDemand ? { name: 'ghost_call', args: ghost } : ghost;
+    const args = exec ? { input: `text(await tools.mcp__cindy__${cindyTool}(${JSON.stringify(target)}));` }
+      : grok ? { tool_name: 'cindy__' + cindyTool, tool_input: target } : pi ? { server: 'cindy', tool: cindyTool, args: target } : target;
+    const other = { type: 'function_call', name: 'exec', call_id: 'call_other', arguments: JSON.stringify({input:'text("other fixture")'}) };
+    const output = { type: 'function_call_output', call_id: 'call_fixture', output: JSON.stringify(pending.result) };
+    if (exec) {
+      const workerCalls = host.nodeCalls.length;
+      const warmup = await send({ ...request, generate: false, input: [] });
+      assert.equal(warmup.action, 'allow');
+      assert.equal(host.nodeCalls.length, workerCalls);
+    }
+    const beforeDelta = host.nodeCalls.length;
+    for (const continuation of [{ previous_response_id: 'resp_fixture' }, { conversation: 'conv_fixture' }]) {
+      const delta = { ...request, ...continuation, input: [output] };
+      const originalDelta = JSON.stringify(delta);
+      const decision = await send(delta);
+      assert.equal(decision.action, 'allow');
+      assert.equal(decision.request, undefined);
+      assert.equal(JSON.stringify(delta), originalDelta);
+    }
+    assert.equal(host.nodeCalls.length, beforeDelta);
+    const folded = await send({ ...request, input: [...request.input,
+      ...(exec ? [other, { type: 'function_call_output', call_id: other.call_id, output:'other fixture' }] : []),
+      { type: 'function_call', name: gateway, ...(namespace && { namespace }), call_id: 'call_fixture', arguments: JSON.stringify(args) },
+      output,
+    ] });
+    assert.equal(folded.action, 'transform');
+    if (exec) assert.equal(folded.request.type, 'response.create');
+    assert.match(JSON.stringify(folded.request.input), /RESPONSES_NATIVE_FOLD/);
+    assert(!JSON.stringify(folded.request.input).includes(messages[1].content));
+    const call = folded.request.input.find(item => item.type === 'function_call' && item.call_id === 'call_fixture');
+    assert.equal(call?.name, gateway);
+    assert.equal(call?.namespace, namespace);
+    assert.deepEqual(JSON.parse(call.arguments), args);
+    if (exec) assert.deepEqual(folded.request.input.find(item => item.call_id === other.call_id && item.type==='function_call'), other);
+    assert(folded.request.input.some(item => item.type === 'function_call_output' && item.call_id === call.call_id));
+    assert.equal(request.input.length, messages.length);
+    assert.equal(host.summaries.length, 0);
+  } finally {
+    await worker.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Claude ToolSearch can offer compression before the Cindy gateway is loaded', async () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-claude-deferred-'));
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+  const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+    BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+  const host = createHost({ worker, resolveSession: () => ({ kind: 'bot', id: 'claude-bot' }) });
+  const body = textConversation();
+  const reminder = gateway => ({ role: 'user', content: [{ type: 'text', text: `<system-reminder>\nThe following deferred tools are now available via ToolSearch.\n\n${gateway}\n</system-reminder>` }] });
+  // Captured from Claude Code 2.1.355, shortened.
+  const listing = gateway => 'You are powered by the model fixture.\n\nThe following deferred tools are now available via ToolSearch. ' +
+    'Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query "select:<name>[,<name>...]" to load tool schemas before calling them:\n' +
+    `CronCreate\n${gateway}\nmcp__cindy__ghost_info\n\nAvailable agent types for the Agent tool:\n- claude: Catch-all.`;
+  const inventory = reminder('mcp__cindy__ghost_call');
+  const search = { name: 'ToolSearch', input_schema: { type: 'object', properties: { query: { type: 'string' } } } };
+  const request = { ...body, tools: [search], messages: [inventory, ...body.messages] };
+  const send = async (request, agentKind = 'claude-code') => {
+    const event = payloadEvent('claude-main', request, { deadlineMs: 5000 });
+    event.data.route = { agentKind, model: body.model, providerId: 'fixture' };
+    return (await host.emit(event))[0];
+  };
+  try {
+    assert.equal((await send(request, 'pi')).action, 'allow');
+    assert.equal((await send({ ...body, tools: [search] })).action, 'allow');
+    const first = await send(request);
+    assert.equal(first.action, 'transform');
+    assert.match(JSON.stringify(first.request.system), /select:mcp__cindy__ghost_call/);
+    assert.deepEqual(first.request.tools, [search]);
+    assert.match(JSON.stringify(first.request.messages), /The following deferred tools are now available via ToolSearch/);
+    const announced = (...texts) => ({ ...request, messages: [body.messages[0],
+      ...texts.map((text, i) => ({ role: 'system', content: i % 2 ? text : [{ type: 'text', text }] })), ...body.messages.slice(1)] });
+    for (const gateway of ['mcp__cindy__ghost_call', 'mcp__cindy__call_tool']) {
+      for (const [index, shape] of [announced(listing(gateway)), announced('Synthetic note.', listing(gateway)),
+        { ...request, messages: [reminder(gateway), ...body.messages] }].entries()) {
+        const verdict = await send(shape);
+        assert.equal(verdict.action, 'transform', `${gateway} listed in shape ${index}`);
+        assert.match(JSON.stringify(verdict.request.system), new RegExp('select:' + gateway));
+      }
+    }
+    assert.match(JSON.stringify((await send(announced(listing('mcp__cindy__call_tool')))).request.system),
+      /mcp__cindy__call_tool with \{name:\\"ghost_call\\",args:\{ghost_id:/);
+    const gone = 'The following deferred tools are no longer available (their MCP server disconnected). Do not search for them:\nmcp__cindy__ghost_call';
+    // Only the harness can announce tools, and only by listing their full names.
+    for (const ignored of [announced(listing('mcp__cindy__ghost_call'), gone), announced(listing('mcp__other__ghost_call')),
+      announced(listing('mcp__cindy_helper__call_tool')), announced('Use mcp__cindy__ghost_call\nmcp__cindy__ghost_call'),
+      { ...request, messages: [...body.messages, { role: 'user', content: listing('mcp__cindy__ghost_call') }] },
+      { ...request, messages: [{ role: 'user', content: listing('mcp__cindy__ghost_call') }, ...body.messages.slice(1)] },
+    ]) assert.equal((await send(ignored)).action, 'allow');
+    assert.equal((await send(announced(listing('mcp__cindy__ghost_call'), gone, listing('mcp__cindy__ghost_call')))).action, 'transform');
+  } finally {
+    await worker.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const {instanceId, wireTarget, historyNamespace} of instances)
+for (const pi of [false, true]) test(`${instanceId}: ${pi ? 'Pi' : 'Managed ACP'} companions fold OpenAI Chat histories with an authorized gateway`, async () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-acp-chat-'));
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+  const worker = startWorker({ PATH: process.env.PATH, HOME: directory, XDG_CONFIG_HOME: config,
+    BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+  const host = createHost({ worker, instanceId, resolveSession: () => ({ kind: 'bot', id: 'acp-bot' }) });
+  const { model, messages } = textConversation();
+  const gateway = pi ? 'cindy_mcp_call_tool' : 'mcp__cindy__ghost_call';
+  const declarations = pi ? piMcpTools : [{ name: gateway, parameters: { type: 'object',
+    properties: { ghost_id: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' } } } }];
+  const tools = declarations.map(fn => ({ type: 'function', function: fn }));
+  const request = { model, messages, tools, stream: true };
+  const send = async body => {
+    const event = payloadEvent('acp-main', body, { deadlineMs: 5000 });
+    event.data.route = { agentKind: pi ? 'pi' : 'acp', harnessId: 'fixture:engine', model, providerId: 'fixture' };
+    return (await host.emit(event))[0];
+  };
+  try {
+    const first = await send(request);
+    assert.equal(first.action, 'transform');
+    assert.match(JSON.stringify(first.request.messages), /Cindy transport/);
+    assertWireTarget(first.request.messages,wireTarget);
+    assert.deepEqual(first.request.tools, tools);
+    const prepared = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
+    const range = prepared.ranges[0];
+    assert(range, 'Native Chat compression range not offered');
+    const content = JSON.stringify([{ startId: range.startRef, endId: range.endRef, summary: 'CHAT_NATIVE_FOLD: Earlier synthetic changes were checked and verified.' }]);
+    const pending = (await host.emit({ type: 'tool-call', tool: 'compress', callId: randomUUID(),
+      args: { content, session_context: { session_id: 'acp-main' } } }))[0];
+    assert.equal(pending.result.status, 'pending');
+    const folded = await send({ ...request, messages: [...messages,
+      { role: 'assistant', content: null, tool_calls: [{ id: 'chat_fixture', type: 'function',
+        function: { name: gateway, arguments: JSON.stringify(invokeGhost(content, pi, historyNamespace)) } }] },
+      { role: 'tool', tool_call_id: 'chat_fixture', content: JSON.stringify(pending.result) },
+    ] });
+    assert.equal(folded.action, 'transform');
+    assert.match(JSON.stringify(folded.request.messages), /CHAT_NATIVE_FOLD/);
+    assert(!JSON.stringify(folded.request.messages).includes(messages[1].content));
+    const call = folded.request.messages.flatMap(message => message.tool_calls ?? []).find(call => call.id === 'chat_fixture');
+    assert.equal(call?.function.name, gateway);
+    assert.deepEqual(JSON.parse(call.function.arguments), invokeGhost(content, pi, historyNamespace));
+    assert(folded.request.messages.some(message => message.role === 'tool' && message.tool_call_id === 'chat_fixture'));
+    assert.equal(host.summaries.length, 0);
+  } finally {
+    await worker.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const {instanceId, wireTarget, historyNamespace} of instances)
+for (const { withIds, pi, agy } of [{ withIds: false }, { withIds: true }, { withIds: true, pi: true }, { withIds: true, agy: true }]) {
+  test(`${instanceId}: Gemini folds an authorized ${pi ? 'Pi SDK' : agy ? 'Antigravity lazy MCP' : 'ACP'} request with ${withIds ? 'explicit' : 'implicit'} tool pairing`, async () => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'billion-candy-acp-gemini-'));
+    const config = path.join(directory, 'config');
+    fs.mkdirSync(path.join(config, 'billion-candy'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'billion-candy/compress.jsonc'), JSON.stringify(compressionTuning));
+    const worker = startWorker({ PATH: process.env.PATH, XDG_CONFIG_HOME: config,
+      BILLION_CANDY_TEST_ROOT: path.join(directory, 'data') });
+    const host = createHost({ worker, instanceId, resolveSession: () => ({ kind: 'bot', id: 'gemini-bot' }) });
+    const { messages } = textConversation();
+    const model = 'gemini-fixture';
+    const gateway = pi ? 'cindy_mcp_call_tool' : agy ? 'call_mcp_tool' : 'mcp_cindy_ghost_call';
+    const tools = [{ functionDeclarations: pi ? piMcpTools.map(({name,parameters}) => ({name,parametersJsonSchema:parameters})) : [{ name: gateway, parametersJsonSchema: agy ? {
+      type: 'object', required: ['ServerName', 'ToolName', 'Arguments'], properties: {
+        ServerName: { type: 'string' }, ToolName: { type: 'string' }, Arguments: {},
+      },
+    } : {
+      type: 'object', required: ['ghost_id', 'tool', 'toolSummary'], properties: {
+        ghost_id: { type: 'string' }, namespace: { type: 'string' }, tool: { type: 'string' },
+        args: { type: 'object' }, toolSummary: { type: 'string' },
+      },
+    } }] }];
+    const generationConfig = { maxOutputTokens: 8192, thinkingConfig: { includeThoughts: true } };
+    const systemInstruction = 'Keep the Gemini fixture instructions.';
+    const contents = messages.map(({ role, content }) => ({ role: role === 'assistant' ? 'model' : 'user', parts: [{ text: content }] }));
+    const sdkConfig = { ...generationConfig, tools, systemInstruction, toolConfig: { functionCallingConfig: { mode: 'AUTO' } } };
+    const request = pi ? { model, contents, config: sdkConfig }
+      : { model, contents, tools, generationConfig, systemInstruction: { parts: [{ text: systemInstruction }] } };
+    const send = async (body, harnessId = '_root__cindy-antigravity-acp:agy') => {
+      const event = payloadEvent('gemini-main', body, { deadlineMs: 5000 });
+      event.data.route = { agentKind: pi ? 'pi' : 'acp', harnessId, model, providerId: 'fixture' };
+      return (await host.emit(event))[0];
+    };
+    try {
+      assert.equal((await send(pi ? { ...request, config: { ...sdkConfig, cachedContent: 'cachedContents/fixture' } }
+        : { ...request, cachedContent: 'cachedContents/fixture' })).action, 'allow');
+      assert.equal((await send(pi ? { ...request, config: { ...sdkConfig, maxOutputTokens: 60 } }
+        : { ...request, generationConfig: { maxOutputTokens: 60 } })).action, 'allow');
+      if (agy) assert.equal((await send(request, 'fixture:other')).action, 'allow');
+      const first = await send(request);
+      assert.equal(first.action, 'transform');
+      const system = pi ? first.request.config.systemInstruction : first.request.systemInstruction;
+      assert.match(JSON.stringify(system), /Keep the Gemini fixture instructions/);
+      assertWireTarget(system,wireTarget);
+      assert.match(JSON.stringify(system), pi ? /cindy_mcp_list_tools/ : agy ? /call_mcp_tool.*ServerName/ : /toolSummary/);
+      if (pi) {
+        assert.deepEqual({ ...first.request.config, systemInstruction }, sdkConfig);
+        assert.equal(first.request.tools, undefined);
+      } else {
+        assert.deepEqual(first.request.tools, tools);
+        assert.deepEqual(first.request.generationConfig, generationConfig);
+      }
+      const preparation = host.nodeReplies.filter(r => r.method === 'bridge/prepare').at(-1).reply.result;
+      const range = preparation.ranges[0];
+      assert(range, 'Native Gemini compression range not offered');
+      const content = JSON.stringify([{ startId: range.startRef, endId: range.endRef,
+        summary: 'GEMINI_NATIVE_FOLD: Earlier synthetic work was completed and verified.' }]);
+      const pending = (await host.emit({ type: 'tool-call', tool: 'compress', callId: randomUUID(),
+        args: { content, session_context: { session_id: 'gemini-main' } } }))[0];
+      assert.equal(pending.result.status, 'pending');
+      const compressArgs = agy ? { ServerName: 'cindy', ToolName: 'ghost_call', Arguments: JSON.stringify(invokeGhost(content,null,historyNamespace)) }
+        : { ...invokeGhost(content, pi,historyNamespace), ...(!pi && { toolSummary: 'Compact fixture context' }) };
+      const otherCall = { name: gateway, ...(withIds && { id: 'gemini-other' }),
+        args: agy ? { ...compressArgs, ServerName: 'another-server' }
+          : { ghost_id: 'another-plugin', namespace: 'local', tool: 'report', toolSummary: 'Read fixture metadata' } };
+      const otherResponse = { name: gateway, ...(withIds && { id: 'gemini-other' }), response: { output: 'fixture response' } };
+      const after = await send({ ...request, contents: [...request.contents,
+        { role: 'model', parts: [
+          { functionCall: otherCall, thoughtSignature: 'signed-fixture-unrelated' },
+          { functionCall: { name: gateway, ...(withIds && { id: 'gemini-fold' }), args: compressArgs } },
+        ] },
+        { role: 'user', parts: [
+          { functionResponse: otherResponse },
+          { functionResponse: { name: gateway, ...(withIds && { id: 'gemini-fold' }), response: { output: JSON.stringify(pending.result) } } },
+        ] },
+      ] });
+      assert.equal(after.action, 'transform');
+      assert.match(JSON.stringify(after.request.contents), /GEMINI_NATIVE_FOLD/);
+      assert(!JSON.stringify(after.request.contents).includes(messages[1].content));
+      const parts = after.request.contents.flatMap(item => item.parts);
+      assert.deepEqual(parts.find(part => part.thoughtSignature === 'signed-fixture-unrelated')?.functionCall, otherCall);
+      assert.deepEqual(parts.find(part => part.functionResponse?.response?.output === 'fixture response')?.functionResponse, otherResponse);
+      const restored = parts.find(part => part.functionCall?.id === 'gemini-fold' ||
+        (pi ? part.functionCall?.args?.args : part.functionCall?.args)?.tool === 'compress');
+      if (restored) assert.deepEqual(restored.functionCall.args, compressArgs);
+      assert(!parts.some(part => part.functionCall?.name === 'mcp__bili__compress' ||
+        part.functionResponse?.name === 'mcp__bili__compress'));
+      assert.equal(request.contents.length, messages.length);
+      assert.equal(host.summaries.length, 0);
+    } finally {
+      await worker.stop();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
 
 test('companion popovers use saved Cindy usage without a turn-end event', async () => {
   let now = Date.now();
@@ -309,15 +669,15 @@ test('companion popovers use saved Cindy usage without a turn-end event', async 
   assert.equal(settled.turn.total,96771);
   assert.equal(settled.turn.cached,96512);
   assert.equal(settled.turn.hitPct,100*96512/96765);
-  assert.equal(host.usageContributions.get('canonical').title,'96.8K tok · 缓存命中 99.7%');
-  assert.deepEqual(settled.context,{limit:500000,used:96771,percent:19,source:'last-request'});
-  assert.equal(host.contributions.get('canonical').title,'上下文 ≈19%');
+  assert.equal(host.usageContributions.get('canonical').title,'96.8K tok · 缓存命中率 99.7%');
+  assert.deepEqual(settled.context,{used:96771,source:'last-request'});
+  assert.equal(host.contributions.get('canonical').title,'上下文 ≈96.8K tok');
+  assert.equal((await read('context')).compression.state,'waiting','saved history alone cannot diagnose hook delivery');
   recent = [second,message('r2','u2'),...recent];
   now += 3500;
   const history = await read('history');
   assert.equal(history.turn.total,1620);
-  assert.equal(history.context.limit,500000);
-  assert.equal(history.context.percent,undefined);
+  assert.equal(history.context,undefined);
   assert.deepEqual(history.history,{
     total:98391,turns:2,cacheTurns:2,input:1053,output:406,cached:96912,created:20,hitPct:100*96912/97985,
   });
@@ -342,15 +702,19 @@ test('the native worker never opens the standalone Bili config or its credential
   const configHome = path.join(directory, 'config');
   const legacyConfig = path.join(configHome, 'billion-context', 'billion-context.json');
   const credentialFile = `${legacyConfig}.summary-credentials.json`;
+  const standaloneData = path.join(directory, '.local/share/billion-context');
+  const standaloneState = path.join(standaloneData, 'sessions', 'legacy-session.json');
   const compressionFile = path.join(configHome, 'billion-candy', 'compress.jsonc');
   fs.mkdirSync(path.dirname(legacyConfig), { recursive: true });
   fs.mkdirSync(path.dirname(compressionFile), { recursive: true });
+  fs.mkdirSync(path.dirname(standaloneState), { recursive: true });
   const withProvider = JSON.stringify({
     providers: { synthetic: { apiKey: 'synthetic-provider-credential' } },
     compress: { injectTool: false },
   });
   fs.writeFileSync(legacyConfig, withProvider);
   fs.writeFileSync(credentialFile, JSON.stringify({ synthetic: 'synthetic-summary-credential' }));
+  fs.writeFileSync(standaloneState, '{"source":"standalone fixture"}');
 
   // A real file-access tripwire for the bundled worker and a conflicting
   // environment override to exercise isolation of the engine isolate.
@@ -358,8 +722,8 @@ test('the native worker never opens the standalone Bili config or its credential
   const attempts = path.join(directory, 'credential-config-opens');
   fs.writeFileSync(guard, `
     const fs = require('node:fs');
-    const forbidden = new Set(${JSON.stringify([legacyConfig, credentialFile])});
-    for (const method of ['openSync', 'readFileSync']) {
+    const forbidden = new Set(${JSON.stringify([legacyConfig, credentialFile, standaloneData, standaloneState])});
+    for (const method of ['openSync', 'readFileSync', 'readdirSync', 'writeFileSync']) {
       const original = fs[method];
       fs[method] = (file, ...args) => {
         if (forbidden.has(file)) {
@@ -403,6 +767,7 @@ test('the native worker never opens the standalone Bili config or its credential
   const opened = await open();
   assert.equal(opened.result?.ready, true, JSON.stringify(opened.error));
   assert.equal(fs.existsSync(attempts), false);
+  assert.equal(fs.readFileSync(standaloneState,'utf8'),'{"source":"standalone fixture"}');
   const isolated = JSON.parse(fs.readFileSync(path.join(dataRoot, ownerKey, 'native-config.json'), 'utf8'));
   assert.deepEqual(isolated, {
     compress: {}, providers: {}, storage: { unified: 'legacy', sqliteAutoDownload: false },

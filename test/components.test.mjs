@@ -7,6 +7,7 @@ import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
+import * as tar from 'tar';
 import {buildComponent} from '../scripts/component.mjs';
 import {createHost,startWorker,payloadEvent,root} from './harness.mjs';
 import {compressionTuning,textConversation} from './fixtures.mjs';
@@ -33,26 +34,38 @@ function editComponent(directory, edit, editManifest = () => {}) {
 
 // Two REAL upstream releases. No patched version exports, marker-only engines,
 // fake compress receipts, network or external credentials in the positive path.
-async function fixture() {
+async function fixture(targetTag='v0.1.218') {
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'bili-components-'));
   try {
     const repository=path.join(root,'upstream/billion-context');
     async function component(tag,out) {
       const upstream=path.join(directory,'source-'+tag);fs.mkdirSync(upstream);
       const commit=execFileSync('git',['-C',repository,'rev-parse',tag+'^{commit}'],{encoding:'utf8'}).trim();
-      const archive=execFileSync('git',['-C',repository,'archive',tag],{maxBuffer:64*1024*1024});
-      execFileSync('tar',['-xf','-','-C',upstream],{input:archive});
+      const archive=path.join(directory,tag+'.tar');
+      execFileSync('git',['-C',repository,'archive','-o',archive,tag]);
+      await tar.extract({file:archive,cwd:upstream});
+      fs.unlinkSync(archive);
       await buildComponent({upstream,out,commit,tag});
     }
     const bundled=path.join(directory,'runtime/components/bundled');
     const current=path.join(directory,'new-component');
     await component('v0.1.216',bundled);
-    await component('v0.1.218',current);
+    await component(targetTag,current);
     for(const name of ['worker.cjs','engine-runner.cjs'])fs.copyFileSync(path.join(root,'plugin/node',name),path.join(directory,'runtime',name));
     fs.mkdirSync(path.join(directory,'config/billion-candy'),{recursive:true});
     fs.writeFileSync(path.join(directory,'config/billion-candy/compress.jsonc'),JSON.stringify(compressionTuning));
     return {directory,bundled,current,entry:path.join(directory,'runtime/worker.cjs'),env:{PATH:process.env.PATH,HOME:directory,XDG_CONFIG_HOME:path.join(directory,'config'),BILLION_CANDY_TEST_ROOT:path.join(directory,'owners')}};
   } catch(error) {fs.rmSync(directory,{recursive:true,force:true});throw error;}
+}
+function releaseOf(directory) {
+  const {version, adapterVersion} = JSON.parse(fs.readFileSync(path.join(directory, 'component.json'), 'utf8'));
+  return version + '+' + (adapterVersion ?? 0);
+}
+function decline(ownerRoot, release) {
+  for (const name of ['selection.json', 'selection-recovery.json']) {
+    const file = path.join(ownerRoot, 'components', name);
+    atomic(file, {...read(file), declined:[release]});
+  }
 }
 function request() {
   const raw=textConversation(35);
@@ -108,6 +121,70 @@ test('independent components: real 0.1.216 -> 0.1.218 folding, fresh authorizati
     assert(JSON.stringify((await emit(next)).request).includes('REAL_COMPONENT_HISTORY'));
     assert.equal(JSON.stringify(raw),original);assert.equal(host.summaries.length,0);
   } finally {await worker.stop();fs.rmSync(f.directory,{recursive:true,force:true});}
+});
+
+test('Bili v0.1.219 keeps historical statistics and imports sessions written to its dev directory', async () => {
+  const f = await fixture('v0.1.219');
+  const ownerKey = randomUUID();
+  let worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+  const hostFor = () => createHost({worker, kv:{_nativeOwnerKey:ownerKey}, resolveSession:id=>({kind:'task',id})});
+  let host = hostFor();
+  async function send(id) {
+    const [reply] = await host.emit(payloadEvent(id, request(), {deadlineMs:10000}));
+    assert.equal(reply.action,'transform');
+    return host.nodeReplies.filter(r=>r.method==='bridge/prepare').at(-1).reply.result.nativeSessionId;
+  }
+  async function overview() {
+    const [reply] = await host.fromSettings({type:'native-overview', reqId:randomUUID()});
+    assert.equal(reply.ok,true);
+    return {sessions:reply.overview.sessions, requests:reply.overview.requests};
+  }
+  try {
+    const legacyId = await send('legacy');
+    await send('legacy');
+    const activated = (await worker.request('component/activate',{directory:f.current,manifestSha256:expected(f.current)})).result;
+    assert.equal(activated.state,'activated');
+    assert.equal(activated.version,'0.1.219');
+    assert.deepEqual(await overview(),{sessions:1, requests:2});
+
+    const data = path.join(f.env.BILLION_CANDY_TEST_ROOT,ownerKey,'components','states',activated.generation,'data');
+    const sessions = path.join(data,'billion-context','sessions');
+    const devSessions = path.join(data,'billion-context-dev','sessions');
+    function snapshot(id) {
+      return fs.readdirSync(sessions,{recursive:true}).find(relative=>relative.endsWith('.json')
+        && JSON.parse(fs.readFileSync(path.join(sessions,relative),'utf8')).id===id);
+    }
+    const legacyFile = snapshot(legacyId);
+    assert(legacyFile);
+    const original = fs.readFileSync(path.join(sessions,legacyFile));
+    await send('legacy');
+    const devId = await send('while-on-unfixed-component');
+    const devFile = snapshot(devId);
+    assert(devFile);
+    await worker.stop();
+
+    // Model the disk layout left by 0.2.0: a newer version of one session
+    // and a brand new session both exist in the dev channel.
+    fs.mkdirSync(path.dirname(path.join(devSessions,legacyFile)),{recursive:true});
+    fs.renameSync(path.join(sessions,legacyFile),path.join(devSessions,legacyFile));
+    fs.renameSync(path.join(sessions,devFile),path.join(devSessions,devFile));
+    fs.writeFileSync(path.join(sessions,legacyFile),original);
+    fs.utimesSync(path.join(sessions,legacyFile),new Date(0),new Date(0));
+    worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+    host = hostFor();
+    assert.deepEqual(await overview(),{sessions:2, requests:4});
+    assert.equal(fs.existsSync(devSessions),false);
+    assert.equal(fs.readdirSync(path.dirname(devSessions)).filter(name=>name.startsWith('sessions-backup-')).length,1);
+    await worker.stop();
+
+    fs.unlinkSync(path.join(sessions,devFile));
+    worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+    host = hostFor();
+    assert.deepEqual(await overview(),{sessions:1, requests:3});
+  } finally {
+    await worker.stop();
+    fs.rmSync(f.directory,{recursive:true,force:true});
+  }
 });
 
 test('component failures: reject invalid identities before loading; real thread crash and interrupted commit recover',async()=>{
@@ -181,7 +258,7 @@ test('component failures: reject invalid identities before loading; real thread 
   } finally {await manager?.close();fs.rmSync(f.directory,{recursive:true,force:true});}
 });
 
-test('plugin updates preserve local Bili and fresh installs use the included engine',async()=>{
+test('a declined release stays off across plugin updates and fresh installs use the included engine',async()=>{
   const f=await fixture();
   const ownerKey=randomUUID();
   const env=f.env;
@@ -191,6 +268,8 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
   try {
     const original=await worker.request('runtime/open',{ownerKey});
     assert.equal(original.result.component.version,'0.1.216');
+    const initialPackage=path.join(env.BILLION_CANDY_TEST_ROOT,ownerKey,'components/packages',original.result.component.componentId);
+    assert.equal(expected(initialPackage),expected(f.bundled),'first start must durably cache the bundled build');
     await worker.stop();
     // Repacking the Cindy adapter alone must leave the local Bili release selected.
     const manifestPath=path.join(f.bundled,'component.json');
@@ -205,7 +284,7 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     assert.equal(first.result.component.version,original.result.component.version);
     assert.equal(first.result.component.componentId,original.result.component.componentId);
     assert.equal(first.result.component.generation,original.result.component.generation);
-    assert.equal(first.result.component.bundled,false);
+    assert.equal(first.result.component.bundled,true,'repacking the same adapter is still the included release');
     const sameVersion=await worker.request('component/activate-bundled',{tag:'v0.1.216'});
     assert.equal(sameVersion.result.state,'current');
     const cachedPath=path.join(env.BILLION_CANDY_TEST_ROOT,ownerKey,'components/packages');
@@ -226,7 +305,7 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     const checkpointPath=path.join(ownerRoot,'components/states',checkpoint.state);
     fs.mkdirSync(checkpointPath,{recursive:true});
     // Even a duplicate build must survive while it backs a checkpoint.
-    atomic(selectionPath,{...read(selectionPath),previous:checkpoint});
+    atomic(selectionPath,{...read(selectionPath),previous:checkpoint,declined:[releaseOf(f.current)]});
     const duplicateManifest=JSON.stringify({...manifest,cacheFixture:'unreferenced'});
     const duplicateId=digest(duplicateManifest);
     fs.cpSync(f.bundled,path.join(cachedPath,duplicateId),{recursive:true});
@@ -240,6 +319,7 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
     assert.equal(updated.maintenance.component.version,'0.1.216');
     assert.equal(updated.maintenance.component.componentId,first.result.component.componentId);
     assert.equal(updated.maintenance.component.generation,first.result.component.generation);
+    assert.equal(updated.maintenance.component.bundledUpdate,true);
     assert(!fs.existsSync(path.join(cachedPath,duplicateId)),'initialization should prune idle same-release copies');
     assert(fs.existsSync(path.join(cachedPath,staleId)));
     assert(updated.maintenance.versions.find(item=>item.id===staleId).restorable);
@@ -304,6 +384,155 @@ test('plugin updates preserve local Bili and fresh installs use the included eng
   } finally {await worker.stop();fs.rmSync(f.directory,{recursive:true,force:true});}
 });
 
+test('a damaged bundle or selection sidecar cannot displace a working private Bili', async t => {
+  const f=await fixture();
+  const ownerRoot=path.join(f.directory,'preserve-private');
+  let manager;
+  const open=async bundled=>{
+    await manager?.close();
+    manager=new ComponentManager({root:ownerRoot,bundled,runner,config});
+    return manager.open();
+  };
+  t.after(async()=>{await manager?.close();fs.rmSync(f.directory,{recursive:true,force:true});});
+  const original=await open(f.bundled);
+  const selectionFile=path.join(ownerRoot,'components/selection.json');
+  const originalSelection=read(selectionFile);
+  const legacyAnchor=path.join(ownerRoot,'anchors','marker');
+  fs.writeFileSync(legacyAnchor,'untouched old state');
+  fs.rmSync(selectionFile);
+  fs.rmSync(path.join(ownerRoot,'components/selection-recovery.json'));
+  const orphanedSelection=await open(f.current);
+  assert.equal(orphanedSelection.componentId,original.componentId);
+  assert.equal(orphanedSelection.bundledUpdate,true,'the only verified legacy cache takes precedence over a new bundle');
+  atomic(selectionFile,{...originalSelection,previous:{broken:true}});
+  fs.appendFileSync(path.join(f.current,'engine.cjs'),'invalid bundled build');
+  const intact=await open(f.current);
+  assert.equal(intact.componentId,original.componentId);
+  assert.equal(intact.bundledUpdate,false);
+  const cached=path.join(ownerRoot,'components/packages',original.componentId,'engine.cjs');
+  fs.appendFileSync(cached,'invalid cached build');
+  const repaired=await open(f.bundled);
+  assert.equal(repaired.componentId,original.componentId);
+  assert.equal(repaired.generation,original.generation);
+  assert.equal(digest(fs.readFileSync(cached)),digest(fs.readFileSync(path.join(f.bundled,'engine.cjs'))));
+  fs.writeFileSync(selectionFile,'truncated selection');
+  const recovered=await open(f.current);
+  assert.equal(recovered.componentId,original.componentId);
+  assert.equal(recovered.lastRollback,'SELECTION_CORRUPT');
+  assert.equal(fs.readFileSync(legacyAnchor,'utf8'),'untouched old state');
+});
+
+test('account-scoped migration preserves the selected Bili, rollback, folding lineage and ledger', async t => {
+  const f=await fixture('v0.1.219');
+  const children=[];
+  t.after(async()=>{await Promise.all(children.map(worker=>worker.stop()));fs.rmSync(f.directory,{recursive:true,force:true});});
+  const oldOwner=randomUUID(), otherOwner=randomUUID(), hostRoot=path.join(f.directory,'desktop');
+  const accountA='a'.repeat(20), accountB='b'.repeat(20);
+  const sourceDirectory=path.join(f.env.BILLION_CANDY_TEST_ROOT,oldOwner);
+  const start=(account, channel, bundled, kv)=>{
+    const entry=path.join(hostRoot,'owners',account,'cindy-brain','_ns',channel,'billion-candy/node/worker.cjs');
+    if(!fs.existsSync(entry)){
+      const node=path.dirname(entry);
+      fs.mkdirSync(path.join(node,'components'),{recursive:true});
+      for(const name of ['worker.cjs','engine-runner.cjs'])fs.copyFileSync(path.join(path.dirname(f.entry),name),path.join(node,name));
+      fs.cpSync(bundled,path.join(node,'components/bundled'),{recursive:true});
+    }
+    const worker=startWorker(f.env,{entry,timeoutMs:15000});
+    children.push(worker);
+    return {worker,host:createHost({worker,kv,instanceId:channel==='local'?'_ns__local__billion-candy':'_root__billion-candy',
+      resolveSession:()=>({kind:'bot',id:'synthetic-bot'})})};
+  };
+  const local=start(accountA,'local',f.bundled,{_nativeOwnerKey:oldOwner});
+  const otherLocal=start(accountB,'local',f.bundled,{_nativeOwnerKey:otherOwner});
+  const market=start(accountA,'_root',f.current,{});
+  const otherMarket=start(accountB,'_root',f.current,{});
+  const ask=async(instance,type,id)=>{
+    const replies=await instance.host.fromSettings({type,reqId:randomUUID(),id});
+    return replies.at(-1);
+  };
+  const send=async(instance,body)=>(await instance.host.emit(payloadEvent('canonical',body,{deadlineMs:10000})))[0];
+  const prepared=instance=>instance.host.nodeReplies.filter(r=>r.method==='bridge/prepare').at(-1).reply.result;
+  const raw=request();
+  assert.equal((await send(local,raw)).action,'transform');
+  const first=prepared(local);
+  const [range]=first.ranges;
+  const content=JSON.stringify([{startId:range.startRef,endId:range.endRef,summary:'MIGRATED_FOLD: The synthetic migration fixture was verified.'}]);
+  await local.host.emit({type:'tool-call',tool:'compress',callId:randomUUID(),args:{content,session_context:{session_id:'canonical'}}});
+  const next=structuredClone(raw);
+  next.messages.push({role:'user',content:'Continue the migration test.'});
+  assert.match(JSON.stringify((await send(local,next)).request),/MIGRATED_FOLD/);
+  assert.equal((await local.worker.request('component/activate',{directory:f.current,manifestSha256:expected(f.current)})).result.state,'activated');
+  const active=(await local.worker.request('component/rollback',{})).result;
+  assert.equal(active.version,'0.1.216');
+  assert.equal(active.previousVersion,'0.1.219');
+  const ledgerParams={ownerKey:oldOwner,namespace:'local',sessionId:'canonical',sample:{input:40,cached:10,output:5}};
+  const usage=(await local.worker.request('runtime/companion-usage',ledgerParams)).result;
+  await ask(otherLocal,'maintenance-status');
+  fs.writeFileSync(path.join(f.env.BILLION_CANDY_TEST_ROOT,otherOwner,'anchors','unrelated'),'different Cindy account');
+  const readState=()=>{
+    const entries=['components/selection.json','components/selection-recovery.json','anchors','companion-usage','data'];
+    const result={};
+    const visit=relative=>{
+      const file=path.join(sourceDirectory,relative);
+      if(fs.statSync(file).isDirectory())for(const name of fs.readdirSync(file))visit(path.join(relative,name));
+      else result[relative]=digest(fs.readFileSync(file));
+    };
+    entries.forEach(visit);
+    return result;
+  };
+  const oldState=readState();
+  assert.equal((await ask(market,'maintenance-status')).maintenance.migration,'import-waiting');
+  assert.equal((await ask(local,'export-local-state')).maintenance.migration,'exported');
+  assert.equal((await ask(local,'export-local-state')).maintenance.migration,'exported');
+  assert.deepEqual(readState(),oldState);
+  assert.equal((await ask(otherMarket,'maintenance-status')).maintenance.migration,'import-waiting');
+  assert.equal((await ask(otherMarket,'import-local-state')).ok,false);
+  assert.equal((await ask(otherMarket,'maintenance-status')).maintenance.component.version,'0.1.219');
+  assert.equal((await ask(market,'maintenance-status')).maintenance.migration,'import-ready');
+  const usedMarket=start(accountA,'_root',f.current,{});
+  assert.equal((await send(usedMarket,raw)).action,'transform');
+  const retained=(await ask(usedMarket,'import-local-state')).maintenance;
+  assert.equal(retained.migration,'in-use');
+  assert.equal(retained.component.version,'0.1.219');
+  const marketOwner=market.host.kv._nativeOwnerKey;
+  assert.notEqual(marketOwner,oldOwner);
+  const transfers=path.join(f.env.BILLION_CANDY_TEST_ROOT,'.transfers');
+  const [scope]=fs.readdirSync(transfers);
+  const snapshot=path.join(transfers,scope,'local-state');
+  const cached=path.join(snapshot,'components/packages',active.componentId,'engine.cjs');
+  const intact=fs.readFileSync(cached);
+  fs.appendFileSync(cached,'damaged snapshot');
+  const failed=await ask(market,'import-local-state');
+  assert.equal(failed.ok,false);
+  assert.equal(failed.maintenance.component.version,'0.1.219');
+  assert(!fs.existsSync(path.join(f.env.BILLION_CANDY_TEST_ROOT,marketOwner,'imported')));
+  assert(!fs.readdirSync(path.join(f.env.BILLION_CANDY_TEST_ROOT,marketOwner)).some(name=>name.startsWith('.import-')));
+  fs.writeFileSync(cached,intact);
+  const imported=await ask(market,'import-local-state');
+  assert.equal(imported.ok,true);
+  assert.equal(imported.maintenance.migration,'imported');
+  assert.equal(imported.maintenance.component.version,'0.1.216');
+  assert.equal(imported.maintenance.component.componentId,active.componentId);
+  assert.equal(imported.maintenance.component.bundledUpdate,true);
+  assert(imported.maintenance.versions.some(version=>version.version==='0.1.219'&&version.restorable));
+  assert.deepEqual(readState(),oldState);
+  assert.equal((await ask(market,'import-local-state')).maintenance.migration,'imported');
+  assert(!fs.existsSync(snapshot));
+  await market.worker.stop();
+  const restarted=start(accountA,'_root',f.current,market.host.kv);
+  assert.match(JSON.stringify((await send(restarted,next)).request),/MIGRATED_FOLD/);
+  assert.equal(prepared(restarted).nativeSessionId,first.nativeSessionId);
+  const marketUsage={ownerKey:marketOwner,namespace:null,sessionId:'canonical'};
+  assert.deepEqual((await restarted.worker.request('runtime/companion-usage',marketUsage)).result,usage);
+  await restarted.worker.request('runtime/companion-usage',{...marketUsage,sample:{input:10}});
+  assert.deepEqual((await local.worker.request('runtime/companion-usage',{...ledgerParams,sample:undefined})).result,usage);
+  assert.deepEqual(readState(),oldState);
+  const upgraded=await ask(restarted,'update-component','v0.1.219');
+  assert.equal(upgraded.maintenance.component.version,'0.1.219');
+  const restored=await ask(restarted,'rollback-component',active.componentId);
+  assert.equal(restored.maintenance.component.version,'0.1.216');
+});
+
 test('same-source adapter upgrade preserves the rollback checkpoint and isolates slow diagnostics', async () => {
   const f = await fixture();
   const ownerKey = randomUUID();
@@ -311,7 +540,10 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
   const runner = path.join(path.dirname(f.entry), 'engine-runner.cjs');
   const revised = path.join(f.directory, 'revised');
   fs.cpSync(f.bundled, revised, {recursive:true});
-  editComponent(f.bundled, code => code.replace('adapterVersion: 1, ', ''),
+  const adapterVersion = JSON.parse(fs.readFileSync(path.join(revised, 'component.json'), 'utf8')).adapterVersion;
+  editComponent(f.bundled, code => code.replace(`adapterVersion: ${adapterVersion}, `, '')
+    .replace('  createDiagnostics: () => createDiagnostics,\n', '')
+    .replace(/\n    async flush\(\) \{[^}]+\},/, '\n    flush: flushAllSessions,'),
     manifest => { delete manifest.adapterVersion; });
   let worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
   const hostFor = () => createHost({
@@ -323,6 +555,7 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
     assert.equal(legacy.diagnostics,false);
     assert.equal((await hostFor().emit(payloadEvent('task',raw)))[0].action,'transform');
     await worker.stop();
+    decline(path.join(f.env.BILLION_CANDY_TEST_ROOT, ownerKey), releaseOf(revised));
 
     fs.cpSync(revised, f.bundled, {recursive:true});
     const code = fs.readFileSync(runner,'utf8');
@@ -339,11 +572,8 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
     const state = (await host.fromSettings({type:'maintenance-status',reqId:'local-status'})).at(-1).maintenance;
     assert.equal(state.component.componentId,legacy.componentId);
     assert.equal(state.component.bundledUpdate,true);
-    const upgraded = (await host.fromSettings({type:'update-component',reqId:'refresh-adapter',id:'v0.1.216'})).at(-1);
-    assert.equal(upgraded.ok,true);
-    assert.equal(upgraded.maintenance.component.adapterVersion,1);
-    assert.equal(upgraded.maintenance.component.bundledUpdate,false);
-    assert.notEqual(upgraded.maintenance.component.generation,legacy.generation);
+    assert.equal(state.component.adapterVersion,0);
+    assert.equal(state.component.diagnostics,true);
 
     const pending = host.fromSettings({type:'native-overview',reqId:'slow-overview'});
     for (let i=0; i<200 && !fs.existsSync(marker); i++) await delay(10);
@@ -352,14 +582,209 @@ test('same-source adapter upgrade preserves the rollback checkpoint and isolates
     const overview = (await pending).find(message=>message.reqId==='slow-overview');
     assert.equal(overview.ok,true);
     assert.equal(overview.overview.sessions,1);
+    const [sessions] = await host.fromSettings({type:'native-sessions',reqId:'local-sessions',query:{state:'live'}});
+    assert.equal(sessions.ok,true);
+    assert.equal(sessions.result.sessions.length,1);
+    const id = sessions.result.sessions[0].id;
+    const [detail] = await host.fromSettings({type:'native-session-detail',reqId:'local-detail',id});
+    assert.equal(detail.ok,true);
+    assert.equal(detail.result.id,id);
+    const local = (await worker.request('component/status',{})).result;
+    assert.equal(local.componentId,legacy.componentId);
+    assert.equal(local.generation,legacy.generation);
+
+    const upgraded = (await host.fromSettings({type:'update-component',reqId:'refresh-adapter',id:'v0.1.216'})).at(-1);
+    assert.equal(upgraded.ok,true);
+    assert.equal(upgraded.maintenance.component.adapterVersion,adapterVersion);
+    assert.equal(upgraded.maintenance.component.bundledUpdate,false);
+    assert.notEqual(upgraded.maintenance.component.generation,legacy.generation);
 
     assert.equal((await worker.request('component/rollback',{})).result.componentId,legacy.componentId);
-    assert.equal((await worker.request('runtime/overview',{})).result,null);
+    assert.equal((await worker.request('runtime/overview',{})).result.sessions,1);
     const current = (await worker.request('component/status',{})).result;
     assert.equal(current.generation,legacy.generation);
     assert.equal(current.bundledUpdate,true);
+
+    await worker.stop();
+    fs.cpSync(f.current,f.bundled,{recursive:true});
+    worker = startWorker(f.env,{entry:f.entry,timeoutMs:15000});
+    const differentRelease = (await worker.request('runtime/open',{ownerKey})).result.component;
+    assert.equal(differentRelease.componentId,legacy.componentId);
+    assert.equal(differentRelease.diagnostics,false);
+    assert.equal((await worker.request('runtime/overview',{})).result,null);
   } finally {
     await worker.stop();
     fs.rmSync(f.directory,{recursive:true,force:true});
   }
+});
+
+test('an older adapter leaves the harness summary request untouched', async () => {
+  const f = await fixture();
+  const { adapterVersion } = JSON.parse(fs.readFileSync(path.join(f.bundled,'component.json'),'utf8'));
+  editComponent(f.bundled, code => code.replace(`adapterVersion: ${adapterVersion}, `,'adapterVersion: 7, '),
+    manifest => { manifest.adapterVersion = 7; });
+  const worker = startWorker(f.env,{entry:f.entry,timeoutMs:15000});
+  try {
+    const host = createHost({worker,resolveSession:id=>({kind:'task',id})});
+    const raw = request();
+    assert.equal((await host.emit(payloadEvent('task',raw,{deadlineMs:8000})))[0].action,'transform');
+    // It reports an assumed 200K, which must not be shown as the model's window.
+    const {context} = host.nodeReplies.find(entry => entry.method === 'bridge/prepare').reply.result;
+    assert(context.windowTokens > 0);
+    assert.equal(context.windowLimit,undefined);
+    const compact = structuredClone(raw);
+    compact.messages.push({role:'user',content:'Your task is to create a detailed summary of the conversation so far.'});
+    assert.equal((await host.emit(payloadEvent('task',compact,{deadlineMs:8000})))[0].action,'allow');
+    assert.equal((await worker.request('component/status',{})).result.adapterVersion,7);
+    assert.equal((await host.emit(payloadEvent('task',raw,{deadlineMs:8000})))[0].action,'transform');
+  } finally {
+    await worker.stop();
+    fs.rmSync(f.directory,{recursive:true,force:true});
+  }
+});
+
+async function followFixture(t) {
+  const f = await fixture();
+  const ownerKey = randomUUID();
+  const kv = {_nativeOwnerKey:ownerKey};
+  const selectionFile = path.join(f.env.BILLION_CANDY_TEST_ROOT, ownerKey, 'components/selection.json');
+  let worker;
+  t.after(async () => { await worker?.stop(); fs.rmSync(f.directory, {recursive:true, force:true}); });
+  const start = async () => {
+    await worker?.stop();
+    worker = startWorker(f.env, {entry:f.entry, timeoutMs:15000});
+    const host = createHost({worker, kv, resolveSession:id => ({kind:'task', id})});
+    const status = async () => (await worker.request('component/status', {})).result;
+    return {
+      host, worker, status,
+      send: async body => (await host.emit(payloadEvent('task', body, {deadlineMs:10000})))[0],
+      prepared: () => host.nodeReplies.filter(entry => entry.method === 'bridge/prepare').at(-1).reply.result,
+      // The switch runs behind the request that noticed it.
+      settled: async () => {
+        for (let i = 0; i < 500; i++) {
+          await delay(10);
+          const last = host.posts.at(-1);
+          if (last?.type === 'maintenance-state' && !last.maintenance.active) return last.maintenance;
+        }
+        throw Error('No automatic switch');
+      },
+      idle: async () => { await delay(400); assert(!host.nodeCalls.some(call => call.method === 'component/activate-bundled')); },
+    };
+  };
+  const update = () => fs.cpSync(f.current, f.bundled, {recursive:true});
+  return {...f, selectionFile, start, update};
+}
+
+test('a plugin update switches to its engine after the current request and keeps folds', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  const first = app.prepared(), [range] = first.ranges;
+  await app.host.emit({type:'tool-call', tool:'compress', callId:randomUUID(), args:{session_context:{session_id:'task'},
+    content:JSON.stringify([{startId:range.startRef, endId:range.endRef, summary:'FOLLOWED_FOLD: the synthetic fixture was verified.'}])}});
+  raw.messages.push({role:'user', content:'Continue.'});
+  assert.match(JSON.stringify((await app.send(raw)).request), /FOLLOWED_FOLD/);
+  await app.idle();
+
+  f.update();
+  app = await f.start();
+  assert.match(JSON.stringify((await app.send(raw)).request), /FOLLOWED_FOLD/, 'the request that notices the update is still served');
+  const maintenance = await app.settled();
+  assert.equal(maintenance.error, null);
+  assert.equal(maintenance.phase, 'updated');
+  const {version, bundled, bundledUpdate, autoUpdate, previousVersion} = maintenance.component;
+  assert.deepEqual({version, bundled, bundledUpdate, autoUpdate, previousVersion},
+    {version:'0.1.218', bundled:true, bundledUpdate:false, autoUpdate:false, previousVersion:'0.1.216'});
+  assert.match(JSON.stringify((await app.send(raw)).request), /FOLLOWED_FOLD/);
+  assert.equal(app.prepared().nativeSessionId, first.nativeSessionId);
+
+  // Going back is the user's decision, on this start and the next.
+  const old = maintenance.versions.find(item => item.version === '0.1.216');
+  assert.equal((await app.host.fromSettings({type:'rollback-component', reqId:'back', id:old.id})).at(-1).ok, true);
+  assert.equal((await app.send(raw)).action, 'transform');
+  assert.deepEqual([(await app.status()).version, (await app.status()).bundledUpdate, (await app.status()).autoUpdate], ['0.1.216', true, false]);
+  // Earlier plugin versions saved a manual rollback without naming the release.
+  const {declined, ...legacy} = read(f.selectionFile);
+  assert.deepEqual(declined, [releaseOf(f.current)]);
+  atomic(f.selectionFile, legacy);
+  app = await f.start();
+  await app.send(raw);
+  await app.idle();
+  assert.equal((await app.status()).version, '0.1.216');
+
+  const again = (await app.host.fromSettings({type:'update-component', reqId:'again', id:'v0.1.218'})).at(-1);
+  assert.equal(again.maintenance.component.version, '0.1.218');
+  assert.deepEqual(read(f.selectionFile).declined, []);
+});
+
+test('an engine that fails its check leaves the old one working and is not retried by itself', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  f.update();
+  editComponent(f.bundled, code => 'throw Error("broken engine");\n' + code);
+  app = await f.start();
+  const [opened] = await app.host.fromSettings({type:'maintenance-status', reqId:'open-settings'});
+  assert.equal(opened.maintenance.component.autoUpdate, true);
+  const maintenance = await app.settled();
+  assert.equal(maintenance.error, null, 'nobody asked for this switch');
+  assert.equal(maintenance.component.version, '0.1.216');
+  assert.equal(maintenance.component.bundledUpdate, true, 'the button stays available');
+  assert.equal(maintenance.component.autoUpdate, false);
+  assert.equal((await app.send(raw)).action, 'transform');
+  app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  await app.idle();
+  // The next plugin update brings another release and gets its own attempt.
+  f.update();
+  editComponent(f.bundled, code => code.replace(/adapterVersion: (\d+), /, (_, n) => `adapterVersion: ${Number(n) + 1}, `), manifest => { manifest.adapterVersion++; });
+  app = await f.start();
+  await app.send(raw);
+  assert.equal((await app.settled()).component.version, '0.1.218');
+});
+
+test('a request the engine cannot read leaves the updated engine and its folds in place', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  await app.send(raw);
+  f.update();
+  app = await f.start();
+  await app.send(raw);
+  assert.equal((await app.settled()).component.previousVersion, '0.1.216');
+  await app.send(raw);
+  const before = await app.status();
+  const unreadable = structuredClone(raw);
+  unreadable.messages[2].content = null;
+  for (const body of [{model:'fixture', input:'plain text', tools:[]}, unreadable])
+    assert.equal((await app.send(body)).action, 'allow');
+  const {version, runtimeId, lastRollback} = await app.status();
+  assert.deepEqual({version, runtimeId, lastRollback}, {version:'0.1.218', runtimeId:before.runtimeId, lastRollback:null});
+  assert.equal((await app.send(raw)).action, 'transform');
+});
+
+test('an updated engine that stops loading is not reactivated from an older checkpoint', async t => {
+  const f = await followFixture(t);
+  const raw = request();
+  let app = await f.start();
+  await app.send(raw);
+  f.update();
+  app = await f.start();
+  await app.send(raw);
+  await app.settled();
+  const newest = read(f.selectionFile).current;
+  await app.worker.stop();
+  // The package is intact but its isolate cannot start this time.
+  const states = path.join(path.dirname(f.selectionFile), 'states', newest.state);
+  fs.renameSync(states, states + '-away');
+  app = await f.start();
+  assert.equal((await app.send(raw)).action, 'transform');
+  await app.idle();
+  const status = await app.status();
+  assert.deepEqual([status.version, status.autoUpdate, status.bundledUpdate], ['0.1.216', false, true]);
+  fs.renameSync(states + '-away', states);
+  const listed = (await app.host.fromSettings({type:'maintenance-status', reqId:'versions'}))[0].maintenance.versions;
+  assert.equal(listed.find(item => item.id === newest.id).restorable, true, 'its folds can still be restored');
 });

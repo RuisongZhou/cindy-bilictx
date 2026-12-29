@@ -18,3 +18,18 @@ test('unrelated/unknown sessions, unsupported routes and unavailable workers pre
   assert.equal((await host.fromSettings({ type: 'check-upstream', reqId: 'version' }))[0].tag, 'v9.9.9');
   assert.equal(JSON.stringify(host.kv), before);
 });
+
+test('an exhausted GitHub allowance reports when to retry, other refusals stay plain failures', async () => {
+  const now = () => 1_798_005_982_000;
+  const check = async (status, headers) => (await createHost({ now, releaseReply: { ok: true, status, headers, body: '{}' } })
+    .fromSettings({ type: 'check-upstream', reqId: 'limited' })).at(-1);
+  const spent = await check(403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1798006770' });
+  assert.equal(spent.ok, false);
+  assert.equal(spent.limited, true);
+  assert.equal(spent.retryAt, 1_798_006_770_000);
+  assert.equal((await check(429, { 'retry-after': '60' })).retryAt, now() + 60_000);
+  assert.equal((await check(429)).retryAt, undefined);
+  const refused = await check(403, { 'x-ratelimit-remaining': '12' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.limited, undefined);
+});
