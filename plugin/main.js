@@ -1626,8 +1626,6 @@ async function recentCompanions() {
   }));
 }
 
-// The local engine answers with what changed. Everything else is the request
-// that Cindy delivered.
 const requestLimit = 4_194_304;
 const reservedHandle = /__cindy_retained__:[a-f0-9]{16}/;
 
@@ -1659,6 +1657,7 @@ async function completeRequest(data, wait, deadline) {
     }
     return value;
   });
+  const readStarted = Date.now();
   const jobs = [];
   for (const [token, field] of fields) {
     if (!field.uses) invalid();
@@ -1674,24 +1673,37 @@ async function completeRequest(data, wait, deadline) {
       const reply = await wait(cindy.host.call('lifecycle','original',{ token, offset, limit:20000 }));
       if (reply.isError) invalid();
       const page = JSON.parse(reply.content[0].text);
-      const end = Math.min(offset + 20000, field.chars);
+      // Cindy expands a page on either side to avoid splitting UTF-16
+      // pairs. Adjacent fixed-offset reads may therefore share one scalar.
+      const end = page.nextOffset ?? field.chars;
+      const nominal = Math.min(offset + 20000, field.chars);
       if (page.ok !== true || page.chars !== field.chars || typeof page.text !== 'string' ||
-          page.text.length !== end-offset || page.nextOffset !== (end === field.chars ? null : end)) invalid();
-      field.pages[offset/20000] = page.text;
+          !Number.isInteger(end) || end > field.chars || (end !== nominal && end !== nominal+1) ||
+          (end === field.chars) !== (page.nextOffset === null)) invalid();
+      const start = end - page.text.length;
+      if (start !== offset && start !== offset-1) invalid();
+      field.pages[offset/20000] = {start,text:page.text};
     }
   }
   try { await Promise.all(Array.from({length: Math.min(6, jobs.length)}, reader)); }
   catch (error) { if (error?.message === 'Deadline') throw error; invalid(); }
   finally { stopped = true; }
   for (const field of fields.values()) {
-    field.text = field.pages.join('');
+    field.text = '';
+    for (const {start,text} of field.pages) {
+      const overlap = field.text.length - start;
+      if (overlap !== 0 && !(overlap === 2 && /^[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text) &&
+          field.text.endsWith(text.slice(0,2)))) invalid();
+      field.text += text.slice(overlap);
+    }
+    if (field.text.length !== field.chars) invalid();
     if (!field.text.startsWith(field.preview) || reservedHandle.test(field.text)) invalid();
     length += (JSON.stringify(field.text).length - 2 - field.chars) * field.uses;
     if (length > requestLimit) throw Error('oversized');
   }
   const serialized = JSON.stringify(request, (_, value) => typeof value === 'string' && reservedHandle.test(value)
     ? fields.get(value.slice(-16)).text : value);
-  return { request: JSON.parse(serialized), serialized };
+  return { request: JSON.parse(serialized), serialized, readback: {fields:fields.size, pages:jobs.length, ms:Date.now()-readStarted} };
 }
 
 async function preparedReply(id, wait, deadline) {
@@ -1707,6 +1719,8 @@ async function preparedReply(id, wait, deadline) {
   return JSON.parse(text);
 }
 
+// The local engine answers with what changed. Everything else is the request
+// that Cindy delivered.
 function applyPatch(request, { list, items, fields }) {
   return { ...request, ...fields, [list]: items.flatMap(item => Array.isArray(item) ? request[list].slice(...item) : [item.item]) };
 }
@@ -2005,8 +2019,8 @@ async function handle(msg, payload){
     target=await wait(cindy.targets.resolve({session:sessionId}));
     if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
     if(!target?.id||(target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId))) { noteStage('target'); return allow(msg.hookId); }
-    let serialized;
-    ({request, serialized} = await completeRequest(msg.data, wait, msg.deadline));
+    let serialized, readback;
+    ({request, serialized, readback} = await completeRequest(msg.data, wait, msg.deadline));
     if (msg.data.retained?.length && !await wait(sameTarget({sessionId,target}))) throw Error('retained');
     const windowLookup=modelWindow(sessionId,route);
     const cfg=await wait(settings());
@@ -2139,7 +2153,9 @@ async function handle(msg, payload){
               waiting: submissions.filter(batch =>
                 batch.view.epoch === result.view.epoch && batch.binding !== result.nativeSessionId) }),
             rewrite: result.view && { format, blocks: result.blocks, inputChars: serialized.length,
-              outputChars: JSON.stringify(result.request).length, source: 'plugin-verdict' }});
+              outputChars: JSON.stringify(result.request).length, source: 'plugin-verdict',
+              ...(readback && {readback, elapsedMs:sent-started, budgetMs:msg.deadline-started}),
+              ...(result.mediaCheck && {mediaCheck:result.mediaCheck}) }});
         }
         if (result.request && result.usageRequestId && cindy.host?.call) {
           const candidate = {sessionId,target,model:request.model,requestId:result.usageRequestId,at:started,

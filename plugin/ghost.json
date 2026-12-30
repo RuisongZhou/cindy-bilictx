@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Summarizes earlier messages so long chats send less to the model. Works in authorized companion main chats and individually enabled tasks, and keeps your original history.",
   "whenToUse": "Submit context compression summaries after a notice in the request, search or restore folded original text in the current authorized conversation, or check billion-context compression status.",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -27,7 +27,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "已授权的新伙伴主对话默认使用本地压缩引擎。可在插件设置的「会话」页更改新主对话的默认引擎。已有会话保留原选择。手动从 Bili 切到本地时，可沿用已核实的旧摘要并搜索、恢复对应原文。普通任务和委派任务仍默认使用 Bili。无法确认是首轮对话或本地引擎启动检查失败时使用 Bili。设置页移除「版本」页签和上游更新检查，不再申请访问 GitHub 的联网权限。开发版数据迁移移至「总览」。",
+  "releaseNotes": "修复长对话加入大截图后已有摘要暂时失效、提醒和新摘要中断的问题。本地和 Bili 引擎在授权、时限和大小允许时读回完整请求并继续压缩。本地引擎可将旧工具截图随调用一起折叠，恢复时返回随附文字，图片请在原对话查看。无法完整读回、超时或超过限制时照常发送原请求，状态中可查看原因。",
   "mcpApps": {
     "ui": {
       "resources": [

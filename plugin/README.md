@@ -4,6 +4,8 @@ The longer a chat gets, the more is sent to the model each time. As a chat grows
 
 New authorized companion main chats use the [local engine](#local-engine) by default. Regular and delegated tasks default to native Bili.
 
+Starting with 0.4.3, the plugin reads large fields held by Cindy in pages within the current authorization. Incomplete reads, timeouts and inputs or outputs above 4,194,304 JSON characters leave the request unchanged. The local engine can fold older inline tool screenshots together with the corresponding calls. Restore returns accompanying text. View the images in the original chat.
+
 ## Getting Started
 
 1. Install and enable **billion-context**.

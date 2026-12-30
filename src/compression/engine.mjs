@@ -40,7 +40,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
   function verify(decoded, units, hidden, request) {
     const after = decode(request, { format: decoded.format, sdk: decoded.sdk, prints: false });
     if (after.unsupported) return false;
-    const linked = entry => ['call', 'result', 'reasoning'].includes(entry.kind);
+    const linked = entry => entry.media || ['call', 'result', 'reasoning'].includes(entry.kind);
     const kept = units.filter((entry, index) => !hidden.has(index) && linked(entry));
     const seen = analyse(after.units, [], { measure: false }).units.filter(linked);
     return kept.length === seen.length && kept.every((entry, index) => {
@@ -230,6 +230,18 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       plan = planView(blocks, plain, outcome);
     }
     const { ranges, size, decision, asking, resumed, sent, nudged, cadence } = plan;
+    // Compare final wire values as well as pairing. Only counts leave the
+    // worker, never image data, hashes, filenames or retention handles.
+    let mediaCheck;
+    if (history.units.some(entry => entry.media)) {
+      if (!verify(decoded,history.units,sent.hidden,sent.request)) throw fault('unsafe-view');
+      mediaCheck = { unchanged:0, foldedToolResults:0 };
+      history.units.forEach((entry,index) => {
+        if (!entry.media) return;
+        if (!sent.hidden.has(index)) mediaCheck.unchanged++;
+        else if (entry.kind === 'result') mediaCheck.foldedToolResults++;
+      });
+    }
     if (inherited && sent.tokens >= compose(decoded, history, [], policy, {guide,verified:true}).tokens) return refused();
     const created = inherited ?? plan.created;
     // A notice of its own cause can be repeated once if its answer gets lost. A
@@ -268,7 +280,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
         created: session?.created ?? at, seen: at,
       },
     });
-    return { ...passed(active.length ? 'folded' : 'prepared'), request: sent.request, blocks: active.length, nativeSessionId: binding,
+    return { ...passed(active.length ? 'folded' : 'prepared'), request: sent.request, blocks: active.length, nativeSessionId: binding, ...(mediaCheck && {mediaCheck}),
       ranges: offered.map(({ tier, startRef, endRef, count, tokens }) => ({ tier, startRef, endRef, count, tokens })),
       nudgeOutcome: nudged ? 'injected' : asking ? 'skipped' : 'not-injected', growthThreshold: policy.growthFloor, reminderReason: decision.reason, context,
       outcome: outcome ? { content: [{ type: 'text', text: JSON.stringify(publicOutcome(outcome)) }], isError: false } : null,

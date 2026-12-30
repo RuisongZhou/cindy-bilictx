@@ -1516,7 +1516,9 @@ function synthetic() {
     async chatHistory(scope, op, args) {
       if(scope !== 'lifecycle' || op !== 'original') return {isError:true};
       const { token, offset, limit } = args, original = originals.get(token) ?? '';
-      const text = original.slice(offset,offset+limit), end = offset + text.length;
+      const from = /[\uDC00-\uDFFF]/.test(original[offset] ?? '') ? offset-1 : offset;
+      const end = Math.min(original.length,offset+limit+Number(/[\uD800-\uDBFF]/.test(original[offset+limit-1] ?? '')));
+      const text = original.slice(from,end);
       return {content:[{text:JSON.stringify({ok:true,text,chars:original.length,nextOffset:end < original.length ? end : null})}]};
     },
   };
@@ -1578,11 +1580,15 @@ test('W05 notice and accepted summary with retained screenshot, signed exchange 
   const first = await largeEvent(state,sim,chat,raw);
   assert.equal(count(first.sent,'[Context notice,'),1);
   assert.equal(count(first.sent,'sig:先看日志'),1);
+  const info = (await chat.status()).localRewrite;
+  assert(info.readback.pages>=60 && info.readback.ms<=info.elapsedMs && info.elapsedMs<info.budgetMs);
+  assert.equal(info.mediaCheck.unchanged,1);
   assert.equal((await chat.submit(logEntries(first.reply,'W05'))).status,'pending');
   const next = await largeEvent(state,sim,chat,raw);
   assert.equal(count(next.sent,'[Folded section b1'),1);
   for(const key of ['sig:先看日志','B'.repeat(1024),'tool_use_id','OLD_LOG_6120']) assert.equal(count(next.sent,key),0,key.slice(0,20));
   assert.equal(count(next.sent,'ephemeral'),1);
+  assert.equal((await chat.status()).localRewrite.mediaCheck.foldedToolResults,1);
   const restored = await chat.call('decompress',{blockId:'b1',find:'Tool image unavailable'});
   assert.match(restored.text,/Tool image unavailable/);
   assert.match((await chat.call('decompress',{blockId:'b1',find:'OLD_LOG_6120'})).text,/OLD_LOG_6120/);
