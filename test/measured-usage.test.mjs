@@ -37,7 +37,7 @@ function setup(t) {
         {id:'unbound',companion:{id:target.id,role:'canonical'}},
       ]}};
       assert.equal(tool,'get_chat_history');
-      state.historyCalls.push(args.session_ids[0]);
+      state.historyCalls.push([args.session_ids[0],args.order,args.limit]);
       if(state.denied)return {isError:true,structuredContent:{errorCode:'PERMISSION_DENIED'}};
       return {structuredContent:{ok:true,messages:state.messages}};
     }});
@@ -93,7 +93,8 @@ test('multi-request turns are weighted by input and deduplicated, never settled 
   assert.deepEqual({...usage},{turns:2,chats:1,cacheInput:20000,cacheHits:7500,cacheWrites:2000,cacheTurns:2,output:400,outputTurns:2,pricedTurns:2,costUsd:0.2});
   assert.deepEqual(await measured(),usage);
   assert.equal((await overview()).inputTokens,0);
-  assert.deepEqual(state.historyCalls,[sid,sid]);
+  // One first-turn probe, then exactly two usage reads (one per overview).
+  assert.deepEqual(state.historyCalls,[[sid,'asc',1],[sid,'desc',50],[sid,'desc',50]]);
   state.denied=true;
   assert.equal(await measured(),null);
 });

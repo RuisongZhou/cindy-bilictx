@@ -105,8 +105,12 @@
     </section>
 
     <section id="sessions" class="pane" role="tabpanel" aria-labelledby="tab-sessions" tabindex="0" hidden>
-      <section id="engine-choice" class="card" aria-labelledby="engine-choice-title" hidden>
+      <section id="engine-choice" class="card" aria-labelledby="engine-choice-title">
         <h3 id="engine-choice-title" class="card-title" data-label="engineTitle"></h3>
+        <label class="engine-default">
+          <span data-label="companionDefault"></span>
+          <select id="companion-default" class="filter filter-select" disabled></select>
+        </label>
         <p class="info-hint" data-label="engineHint"></p>
         <p id="engine-notice" class="notice engine-notice" role="status" hidden></p>
         <ul id="engine-list" class="engine-list"></ul>

@@ -156,8 +156,8 @@ for (const [locale, limited, plain] of [['zh-CN',/查询次数暂时用完.*在 
 
 const engineChat={id:'chat-1',label:'Synthetic companion',kind:'bot',model:'fixture',requests:3,at:1_798_000_000_000};
 for (const [locale,names,switched,failed,fallback] of [
-  ['zh-CN',['Bili（默认）','本地引擎'],/已改用本地引擎，发送下一条消息后生效/,/没能切换.*启动检查没有通过.*仍在使用原来的引擎/,/已恢复使用 Bili。.*无法读写数据/],
-  ['en',['Bili (default)','Local engine'],/now uses the local engine, starting with your next message/,/could not be switched.*startup check failed.*previous engine stays/i,/back on Bili.*cannot read or write/],
+  ['zh-CN',['Bili','本地引擎'],/已改用本地引擎，发送下一条消息后生效/,/没能切换.*启动检查没有通过.*仍在使用原来的引擎/,/已恢复使用 Bili。.*无法读写数据/],
+  ['en',['Bili','Local engine'],/now uses the local engine, starting with your next message/,/could not be switched.*startup check failed.*previous engine stays/i,/back on Bili.*cannot read or write/],
 ]) {
   test(locale+' settings switch one session at a time and explain a failure or a fallback',async()=>{
     const answer={ok:true,engine:'local'};
@@ -218,4 +218,19 @@ test('both languages define the same settings texts',()=>{
     const names=[...language.matchAll(/^    (\w+):/gm)].map(match=>match[1]);
     assert.deepEqual(names.filter((name,index)=>names.indexOf(name)!==index),[]);
   }
+});
+
+for (const locale of ['zh-CN','en']) test(locale+' new main chat default is editable before any chat and rolls back a failed save',async()=>{
+  const response={ok:true,engine:'bili'};
+  const find=await openSettings(locale,{},undefined,undefined,{engines:{sessions:{}},companionDefault:'local'},{'companion-default':response});
+  const select=find('#companion-default');
+  assert.equal(find('#engine-choice').hidden,false);
+  assert.deepEqual([select.disabled,select.value],[false,'local']);
+  assert.equal(select.children[0].textContent,locale==='en'?'Local engine':'本地引擎');
+  select.value='bili';await select.change();
+  assert.equal(find('#engine-notice').dataset.tone,'success');
+  response.ok=false;
+  select.value='local';await select.change();
+  assert.equal(select.value,'bili');
+  assert.equal(find('#engine-notice').dataset.tone,'error');
 });

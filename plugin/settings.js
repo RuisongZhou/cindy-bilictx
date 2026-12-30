@@ -109,8 +109,11 @@ const strings = {
       'compaction-failed': '引擎压缩未完成', 'compaction-unconfirmed': '引擎压缩结果未确认',
     },
     engineTitle: '压缩引擎',
-    engineHint: '默认使用 Bili。可以为单个会话改用本地引擎，从下一条消息起生效。两个引擎的压缩记录互不相通，切换后会从完整对话重新开始。',
-    engineNames: {bili:'Bili（默认）', local:'本地引擎'},
+    companionDefault: '新伙伴主对话的默认引擎',
+    defaultSaved: '已保存。已有会话的引擎保持不变。',
+    defaultFailed: '未能保存默认引擎，请刷新后重试。',
+    engineHint: '仅用于已授权且能确认是首轮的新主对话。普通任务和委派任务默认用 Bili。可单独切换下方会话，从下一条消息生效。两个引擎的压缩记录互相独立。',
+    engineNames: {bili:'Bili', local:'本地引擎'},
     engineSelect: name => `${name} 的压缩引擎`,
     engineSwitching: '正在检查并切换…',
     engineSwitched: (name, engine) => `${name} 已改用${engine === 'local' ? '本地引擎' : ' Bili'}，发送下一条消息后生效。`,
@@ -294,8 +297,11 @@ const strings = {
       'compaction-failed': 'Engine compaction failed', 'compaction-unconfirmed': 'Engine compaction result unconfirmed',
     },
     engineTitle: 'Compression engine',
-    engineHint: 'Bili is the default. You can switch a single session to the local engine, starting with your next message. The two engines do not share compressed content, so a switch starts again from the full chat.',
-    engineNames: {bili:'Bili (default)', local:'Local engine'},
+    companionDefault: 'Default engine for new companion main chats',
+    defaultSaved: 'Saved. Existing sessions keep their engines.',
+    defaultFailed: 'Could not save the default. Refresh and try again.',
+    engineHint: 'Applies to authorized main chats with a verified first turn. Regular and delegated tasks default to Bili. Changes to sessions below take effect on the next message. Each engine keeps separate compressed content.',
+    engineNames: {bili:'Bili', local:'Local engine'},
     engineSelect: name => `Compression engine for ${name}`,
     engineSwitching: 'Checking and switching…',
     engineSwitched: (name, engine) => `${name} now uses ${engine === 'local' ? 'the local engine' : 'Bili'}, starting with your next message.`,
@@ -900,9 +906,27 @@ async function init() {
   prev.addEventListener('click', () => { nativePage--; void refreshNativeSessions(); });
   next.addEventListener('click', () => { nativePage++; void refreshNativeSessions(); });
 
-  // Switching an engine affects one chat only and never happens by itself.
+  // The default is independent of each saved session choice.
   const engineList = document.querySelector('#engine-list');
   const engineNotice = document.querySelector('#engine-notice');
+  const defaultSelect = document.querySelector('#companion-default');
+  let savedDefault, savingDefault = false, defaultRevision = 0;
+  defaultSelect.append(...['local','bili'].map(engine => {
+    const option = element('option', labels.engineNames[engine]);
+    option.value = engine;
+    return option;
+  }));
+  defaultSelect.addEventListener('change', async () => {
+    const engine = defaultSelect.value;
+    defaultSelect.disabled = savingDefault = true;
+    const reply = await ask('companion-default', 30000, undefined, {engine}).catch(() => null);
+    const ok = reply?.ok && reply.engine === engine;
+    if (ok) savedDefault = engine;
+    defaultSelect.value = savedDefault;
+    defaultSelect.disabled = savingDefault = false;
+    defaultRevision++;
+    showEngineNotice(ok ? labels.defaultSaved : labels.defaultFailed, ok ? 'success' : 'error');
+  });
   const engineRows = 8;
   let engineChats = [], engineStates = {}, switching = false;
   const engineReason = code => labels.engineReasons[code] ?? labels.engineReasons.other;
@@ -930,7 +954,7 @@ async function init() {
   function renderEngines() {
     const term = sessionSearch.value.trim().toLowerCase();
     const found = engineChats.filter(session => [session.label, session.id, session.model].some(value => value?.toLowerCase().includes(term)));
-    document.querySelector('#engine-choice').hidden = !engineChats.length;
+    document.querySelector('#engine-choice').hidden = false;
     engineList.replaceChildren(...found.slice(0, engineRows).map(session => {
       const row = element('li');
       const name = session.label || session.id.slice(0, 12), state = engineStates[session.id];
@@ -963,7 +987,12 @@ async function init() {
   }
   sessionSearch.addEventListener('input', renderEngines);
   async function refreshEngines() {
+    const revision = defaultRevision;
     const reply = await ask('engines', 30000).catch(() => null);
+    if (revision === defaultRevision && !savingDefault && ['local','bili'].includes(reply?.companionDefault)) {
+      defaultSelect.value = savedDefault = reply.companionDefault;
+      defaultSelect.disabled = false;
+    }
     if (!reply?.engines || switching) return;
     engineStates = reply.engines.sessions;
     renderEngines();

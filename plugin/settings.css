@@ -604,6 +604,7 @@ body {
   padding: 0;
 }
 
+.engine-default,
 .engine-list li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -625,6 +626,7 @@ body {
   color: var(--bc-warning);
 }
 
+.engine-default .filter-select,
 .engine-list .filter-select {
   width: auto;
   min-width: 112px;
@@ -635,10 +637,12 @@ body {
 }
 
 @media (max-width: 420px) {
+  .engine-default,
   .engine-list li {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .engine-default .filter-select,
   .engine-list .filter-select {
     width: 100%;
   }

@@ -28,11 +28,11 @@ function fixture(t, { config = tuning, target = id => ({ kind: 'task', id }), wr
     await Promise.all([state.worker, ...state.extraWorkers].map(worker => worker?.stop()));
     fs.rmSync(directory, { recursive: true, force: true });
   });
-  state.start = async () => {
+  state.start = async (storedKV = kv) => {
     await state.worker?.stop();
     state.worker = startWorker(env, { timeoutMs: 15000 });
     const worker = { onNotification: listener => state.worker.onNotification(listener), request: (method, params) => state.worker.request(method, params) };
-    state.host = createHost({ worker: wrap(worker, state), kv, now: () => Date.now() + state.clock, resolveSession: id => state.target(id), ...options });
+    state.host = createHost({ worker: wrap(worker, state), kv: storedKV, now: () => Date.now() + state.clock, resolveSession: id => state.target(id), ...options });
     return state;
   };
   const chat = (format = 'anthropic', id = 'chat-' + format) => {
@@ -1262,4 +1262,101 @@ for (const harness of [claudeHarness, piHarness('openai'), grokHarness]) test('C
   const moved = client(state, harness, 'moved');
   await remind(moved);
   assert.deepEqual(asks(await moved.send(moved.lookUp(edited(logChat)))), harness === claudeHarness ? ['gateway-loaded', 1, 0] : ['quiet', 0, 0]);
+});
+
+// An unmarked chat can be a pre-upgrade Bili chat. Use Cindy history, never
+// the model's (possibly compacted) input, as positive evidence of a first turn.
+function companionFixture(t, config = tuning) {
+  const reads = [], overrides = new Map();
+  const state = fixture(t, {config,
+    target: id => id.startsWith('task-') ? {kind:'task',id} : {kind:'bot',id:'companion'},
+    chatHistory: async (_, tool, args) => {
+      if (tool !== 'get_chat_history') return {};
+      const id = args.session_ids[0];
+      reads.push({id, args});
+      const row = {sessionId:id,role:'user',createdAt:new Date().toISOString()};
+      return {structuredContent:{ok:true,messages:[row],hasMore:false,...overrides.get(id)}};
+    },
+  });
+  const ask = async engine => (await state.host.fromSettings({reqId:randomUUID(),
+    type:engine ? 'companion-default' : 'engines', query:{engine}})).at(-1);
+  const send = async id => {
+    const sent = await state.chat('anthropic',id).send([user('hello')]);
+    const opened = state.host.nodeReplies.filter(item => item.method === 'runtime/open').at(-1).reply.result;
+    assert.equal(opened.ready,true);
+    assert.ok(sent.reply?.receipt);
+    return opened.engine;
+  };
+  return Object.assign(state,{reads,overrides,ask,send});
+}
+
+test('new main chats inherit once, default survives restart, manual choices and tasks win',async t=>{
+  const state=companionFixture(t); await state.start();
+  assert.equal((await state.ask()).companionDefault,'local');
+  assert.equal(await state.send('first'),'local');
+  assert.equal(state.reads[0].args.limit,1);
+  assert.equal(state.reads[0].args.include_rewound,true);
+  assert.equal((await state.ask('other')).ok,false);
+  const key=state.host.kv._nativeOwnerKey;
+  assert.equal((await state.ask('bili')).ok,true);
+  assert.equal(state.host.kv._nativeOwnerKey,key);
+  assert.equal(await state.send('first'),'local');
+  assert.equal(await state.send('second'),'bili');
+  const saved=state.host.kv;
+  await state.start(saved);
+  assert.equal((await state.ask()).companionDefault,'bili');
+  assert.equal((await state.ask('local')).ok,true);
+  assert.equal(await state.send('second'),'bili');
+  assert.equal(await state.send('first'),'local');
+  assert.equal((await state.chat('anthropic','first').select('bili')).ok,true);
+  assert.equal(await state.send('first'),'bili');
+  assert.equal(await state.send('third'),'local');
+  for(const id of ['task-regular','task-delegated'])assert.equal(await state.send(id),'bili');
+  assert.deepEqual(state.reads.map(r=>r.id),['first','second','third']);
+});
+
+test('upgraded implicit Bili chats, older, partial and denied histories keep Bili',async t=>{
+  const state=companionFixture(t); await state.start();
+  const params={ownerKey:state.host.kv._nativeOwnerKey,namespace:'local'};
+  const snapshot={revision:1,schema:1,sessions:[{id:'legacy',kind:'bot',requests:1}],events:[]};
+  assert.equal((await state.worker.request('runtime/activity',{...params,snapshot})).result,1);
+  assert.equal(await state.send('legacy'),'bili');
+  assert.equal(state.reads.length,0);
+  for(const [id,page] of Object.entries({prior:{hasMore:true},partial:{cloud_incomplete:true},denied:{ok:false},
+    missing:{messages:[]}, old:{messages:[{sessionId:'old',role:'user',createdAt:'2020-01-01'}]},
+    other:{messages:[{sessionId:'x',role:'user',createdAt:new Date().toISOString()}]}})) {
+    state.overrides.set(id,page);
+    assert.equal(await state.send(id),'bili',id);
+  }
+  assert.equal(fs.existsSync(path.join(state.account,'local/selection.json')),false);
+});
+
+test('a failed first local check uses Bili on the same request and saves the reason',async t=>{
+  const state=companionFixture(t,{messageTimestamps:true}); await state.start();
+  assert.equal(await state.send('blocked'),'bili');
+  const saved=(await state.ask()).engines.sessions.blocked;
+  assert.equal(saved.fallback.reason,'option-messageTimestamps');
+  state.setConfig(tuning);
+  assert.equal(await state.send('blocked'),'bili');
+  assert.equal(await state.send('healthy'),'local');
+});
+
+test('automatic selection preserves damaged settings and continues on Bili',async t=>{
+  const state=companionFixture(t);
+  const file=path.join(state.account,'local/selection.json');
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  fs.writeFileSync(file,'damaged');
+  await state.start();
+  assert.equal(await state.send('new'),'bili');
+  assert.equal(fs.readFileSync(file,'utf8'),'damaged');
+});
+
+test('first choices append across a restart without replacing previous selections',async t=>{
+  const state=companionFixture(t); await state.start();
+  assert.equal(await state.send('one'),'local');
+  assert.equal(await state.send('two'),'local');
+  await state.start();
+  assert.equal(await state.send('three'),'local');
+  assert.equal(await state.send('one'),'local');
+  assert.deepEqual(state.reads.map(r=>r.id),['one','two','three']);
 });

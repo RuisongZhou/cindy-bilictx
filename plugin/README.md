@@ -2,7 +2,7 @@
 
 The longer a chat gets, the more is sent to the model each time. As a chat grows, billion-context (Bili) has the current model summarize the earlier part so less is sent again. Your original Cindy chat history is always kept.
 
-It works in companion main chats and individually enabled tasks. Native compression from upstream `billion-context` is the default. You can switch a single session to the plugin's own [local engine](#local-engine).
+New authorized companion main chats use the [local engine](#local-engine) by default. Regular and delegated tasks default to native Bili.
 
 ## Getting Started
 
@@ -16,13 +16,13 @@ On the local desktop, open the context indicator under the main chat's input box
 
 ### Local engine
 
-From 0.4.0, a single session can use the local engine that comes with the plugin. Every other session stays on Bili.
+From 0.4.2, open **Sessions** in plugin settings to change the default for new companion main chats. Existing chats keep their engines. On the first full request the plugin uses history access to check for a single recent user message. Prior activity, uncertain history or a failed local startup check keeps the chat on Bili. You can override the choice for any session.
 
 1. Send a message in the session so that it appears in the plugin settings.
 2. Open **Sessions** in the plugin settings. Under **Compression engine**, choose **Local engine** for that session. The plugin runs a startup check and switches only if it passes.
-3. Send your next message. To go back, choose **Bili (default)**.
+3. Send your next message. To go back, choose **Bili**.
 
-| | Bili (default) | Local engine |
+| | Bili | Local engine |
 | --- | --- | --- |
 | What is folded | Upstream rules | A tool call folds together with its result and reasoning. Recent messages, your latest request, system and project instructions, and images always stay |
 | Several levels | Yes | Yes. Summaries are merged step by step, and the original text can still be found |
@@ -35,7 +35,7 @@ Codex deltas pass through unchanged. A submitted summary can wait in memory for 
 
 The two engines do not share compressed content. After a switch, the new engine starts again from the full chat, so the first message can send more. When you return to Bili, its earlier folds apply again if that part of the chat has not changed.
 
-If the local engine cannot start, cannot read or write its data, finds the data incomplete, or fails three times in a row, the session returns to Bili and **Sessions** gives the reason. The request that failed is sent unchanged. Both engines read the same `compress.jsonc`. The local engine cannot provide `messageTimestamps: true`, so you cannot switch to it while that is set. `visibilityMarkers` and `streamSummary` only affect the standalone Bili proxy and do nothing in Cindy with either engine.
+Once a chat uses the local engine, if the engine cannot start, cannot read or write its data, finds the data incomplete, or fails three times in a row, the session returns to Bili and **Sessions** gives the reason. The request that failed is sent unchanged. Both engines read the same `compress.jsonc`. The local engine cannot provide `messageTimestamps: true`, so you cannot switch to it while that is set. `visibilityMarkers` and `streamSummary` only affect the standalone Bili proxy and do nothing in Cindy with either engine.
 
 **Overview** lists local engine figures separately. Covered tokens are an estimate. Net savings appear only after actual usage for a single compressed request arrives.
 

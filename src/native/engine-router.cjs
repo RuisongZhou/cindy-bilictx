@@ -1,8 +1,6 @@
 'use strict';
 
-// Chooses the engine of each conversation and owns the local one. Bili is the
-// default. Only an explicit choice for one conversation selects the local
-// engine, and a fault there returns that conversation to Bili.
+// Only verified new companion chats inherit a default. Unmarked chats keep Bili.
 const fs=require('node:fs');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
@@ -25,7 +23,10 @@ class EngineRouter {
     this.failures=new Map();
   }
   get selections() {
-    if(!this.saved) {const stored=read(this.file);this.saved=stored?.schema===1?stored.sessions:{};}
+    if(!this.saved) {
+      const stored=read(this.file);
+      this.saved=stored?.schema===1 && stored.sessions && typeof stored.sessions==='object' && !Array.isArray(stored.sessions) ? stored.sessions : {};
+    }
     return this.saved;
   }
   key(sessionId) {return digest(JSON.stringify([this.lineage,sessionId]));}
@@ -82,6 +83,27 @@ class EngineRouter {
   async quarantine() {
     await this.close();
     if(fs.existsSync(this.directory))fs.renameSync(this.directory,path.join(this.base,'damaged-'+Date.now()+'-'+randomUUID().slice(0,8)));
+  }
+
+  // Automatic choices cannot evict a manual choice or quarantine an existing store.
+  async chooseFirst(sessionId,target,engine) {
+    if(target.kind!=='bot'||this.selections[this.key(sessionId)]||Object.keys(this.selections).length>=maxSelections)return false;
+    // Do not replace an unreadable, newer or externally changed selection file.
+    const disk=read(this.file);
+    if(fs.existsSync(this.file) ? disk?.schema!==1 || JSON.stringify(disk.sessions)!==JSON.stringify(this.selections)
+      : Object.keys(this.selections).length>0)return false;
+    let fallback;
+    if(engine==='local') {
+      try {await this.check();}
+      catch(error) {
+        if(error.message==='Invalid compression-only configuration')throw error;
+        engine='bili';
+        fallback={reason:error.reason??'start',at:Date.now()};
+      }
+    }
+    try {this.save(sessionId,target,{engine,fallback});}
+    catch {return false;} // Cannot persist a new choice. Leave the chat on Bili.
+    return true;
   }
 
   async select(sessionId,target,engine) {

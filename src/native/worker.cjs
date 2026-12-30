@@ -78,6 +78,19 @@ async function open(params){
   openAccount(params);
   if(session) {
     checkSession(session.sessionId,session.target);
+    const {sessionId,target}=session;
+    if(target.kind==='bot' && !router.selections[router.key(sessionId)] && (params.probeCompanion || params.firstEngine)) {
+      // Older versions only persisted explicit choices. Keep known chats on
+      // Bili even if their history was later rewound or pruned.
+      const file=path.join(root,'activity','history.json');
+      const saved=read(file);
+      const known=fs.existsSync(file) && (saved?.schema!==1 || !Array.isArray(saved.sessions) ||
+        saved.sessions.some(item=>item?.id===sessionId));
+      if(!known && params.probeCompanion)return {needsHistory:true};
+      if(!known && ['bili','local'].includes(params.firstEngine)) {
+        if(await router.chooseFirst(sessionId,target,params.firstEngine))migration.markUsed();
+      }
+    }
     if(router.engineOf(session.sessionId,session.target)==='local') {
       await router.guard(session.sessionId,session.target,async()=>{});
       return {ready:true,engine:'local'};

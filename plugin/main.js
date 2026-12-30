@@ -1663,14 +1663,44 @@ async function confirmFold(session, id, token) {
   return false;
 }
 
-// Only the settings page can choose an engine, and only for a chat whose
+// Missing choices include upgraded Bili chats. Only trust a complete first
+// turn. No history contents go to the worker, and a slow read yields to Bili.
+async function firstCompanionTurn(sessionId, deadline) {
+  const budget = Math.min(500, deadline - Date.now() - 200);
+  if (budget <= 0 || !cindy.host?.call) return false;
+  let timer;
+  try {
+    const page = await Promise.race([
+      readChatUsagePage(sessionId, {roles:['user','assistant'], limit:1, order:'asc', include_rewound:true}),
+      new Promise(resolve => { timer = setTimeout(resolve, budget); }),
+    ]);
+    const first = page?.messages[0];
+    return page?.hasMore === false && !page.nextCursor && !page.cloud_incomplete && !page.cloud_failed?.length &&
+      !page.query?.scope_filtered_session_ids?.length && page.messages.length === 1 &&
+      first?.role === 'user' && first.sessionId === sessionId && !first.rewindAt &&
+      Math.abs(Date.now() - Date.parse(first.createdAt)) <= 10 * 60 * 1000;
+  } catch { return false; }
+  finally { clearTimeout(timer); }
+}
+const companionDefault = cfg => cfg.companionDefault === 'bili' ? 'bili' : 'local';
+
+// Only the settings page can override an engine, and only for a chat whose
 // requests Cindy has already delivered. The switch waits for running requests.
 const engineResults = new Map();
-function selectEngine({ reqId, id: sessionId, query }) {
+function selectEngine({ reqId, type, id: sessionId, query }) {
   if (engineResults.has(reqId)) return engineResults.get(reqId);
   const run = async () => {
+    const engine = query?.engine;
+    if (type === 'companion-default') {
+      if (!['local','bili'].includes(engine)) return {ok:false};
+      const cfg = await settings();
+      const reply = await fetch('/kv', {method:'PUT', body:JSON.stringify({...cfg, companionDefault:engine})});
+      if (reply.ok === false) return {ok:false};
+      cfg.companionDefault = engine;
+      return {ok:true, engine};
+    }
     await restoreActivity();
-    const engine = query?.engine, known = recentSessions.get(sessionId);
+    const known = recentSessions.get(sessionId);
     if (!known || !['local', 'bili'].includes(engine)) return { ok: false, error: 'session' };
     if (maintenance.active) return { ok: false, error: 'busy' };
     const target = await cindy.targets.resolve({ session: sessionId }).catch(() => undefined);
@@ -1901,7 +1931,13 @@ async function handle(msg, payload){
     const params=await wait(runtimeParams(cfg));
     if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
     const session={sessionId,target:{kind:target.kind,id:target.id}};
-    const runtime=await wait(rpc('runtime/open',{...params,session}));
+    const probe = target.kind === 'bot' && !recentSessions.has(sessionId) && !engineBySession.has(sessionId);
+    let runtime=await wait(rpc('runtime/open',{...params,session,...(probe && {probeCompanion:true})}));
+    if (probe && runtime.needsHistory) {
+      const first = await wait(firstCompanionTurn(sessionId, msg.deadline));
+      if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
+      runtime=await wait(rpc('runtime/open',{...params,session,...(first && {firstEngine:companionDefault(cfg)})}));
+    }
     const local=runtime.engine==='local';
     noteEngine(sessionId,runtime);
     // A chat on the local engine does not start Bili, so there is no version.
@@ -2266,7 +2302,7 @@ channel.onmessage = async ({ data }) => {
     (typeof data.id!=='string'||!/^[a-f0-9]{64}$/.test(data.id)))return;
   if(data.type==='update-component'&&(typeof data.id!=='string'||!stableTag.test(data.id)))return;
   if(['maintenance-status','update-component','rollback-component','remove-component','export-local-state','import-local-state'].includes(data.type))return maintain(data);
-  if (data.type === 'select-engine') {
+  if (data.type === 'select-engine' || data.type === 'companion-default') {
     const result = await selectEngine(data);
     channel.postMessage({ from: 'brain', reqId: data.reqId, ...result });
     return;
@@ -2276,7 +2312,8 @@ channel.onmessage = async ({ data }) => {
     await restoreActivity();
     const engines = await settings().then(runtimeParams).then(params =>
       maintenanceRpc('runtime/engines', { ...params, sessionIds: [...recentSessions.keys()] })).catch(() => null);
-    channel.postMessage({ from: 'brain', reqId: data.reqId, ok: !!engines, engines });
+    channel.postMessage({ from: 'brain', reqId: data.reqId, ok: !!engines, engines,
+      companionDefault: await settings().then(companionDefault).catch(() => null) });
     return;
   }
   if (data.type === 'status' || data.type === 'dashboard') await flushActivity();
