@@ -241,3 +241,17 @@ for (const locale of ['zh-CN','en']) test(locale+' new main chat default is edit
   assert.equal(select.value,'bili');
   assert.equal(find('#engine-notice').dataset.tone,'error');
 });
+
+for (const locale of ['zh-CN','en']) test(locale+' settings explain handoff progress and changed records',async()=>{
+  const engines={sessions:{other:{engine:'local',handoffSkipped:true}}};
+  const sessions=[engineChat,{...engineChat,id:'other'}];
+  const find=await openSettings(locale,{},undefined,undefined,{stats:{stages:{},received:3},sessions,engines},
+    {'select-engine':{ok:true,engine:'local',transferring:true}});
+  const rows=()=>find('#engine-list').children;
+  assert.match(rows()[1].children[2].textContent,locale==='en'?/could not be verified/:/无法核实/);
+  const select=rows()[0].children[1];select.value='local';select.change();
+  for(let i=0;i<10;i++)await tick();
+  const waiting=locale==='en'?/matching full request/:/匹配的完整请求/;
+  assert.match(find('#engine-notice').textContent,waiting);
+  assert.match(rows()[0].children[2].textContent,waiting);
+});

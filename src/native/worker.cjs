@@ -10,6 +10,7 @@ const {OwnerMigration,ownerKeyPattern}=require('./owner-migration.cjs');
 const {EngineRouter}=require('./engine-router.cjs');
 const {Isolate}=require('./isolate.cjs');
 const bili=require('./bili-adapter.cjs');
+const biliHandoff=require('./handoff.cjs');
 const uploads=new Map();
 function scopeKey(sessionId, target, format) {
   return hash(JSON.stringify(target.kind === 'bot'
@@ -206,11 +207,20 @@ async function selectEngine(params) {
   const {sessionId,target,engine}=params;
   checkSession(sessionId,target);
   openAccount(params);
-  bili.forget(sessionId);
   try {
-    await router.select(sessionId,target,engine);
+    let handoff=engine==='local'?router.entry(sessionId,target)?.handoff:undefined;
+    if(engine==='local' && router.engineOf(sessionId,target)==='bili' && params.source) {
+      try {
+        await openNative();
+        const {format,binding}=params.source;
+        if(!binding)throw Error('Missing binding');
+        handoff=biliHandoff.source(manager,scopeKey(sessionId,target,format),format,binding).marker;
+      } catch {return {engine:'bili',error:'handoff'};}
+    }
+    await router.select(sessionId,target,engine,handoff);
+    bili.forget(sessionId);
     migration.markUsed();
-    return {engine:router.engineOf(sessionId,target)};
+    return {engine:router.engineOf(sessionId,target),transferring:!!handoff};
   } catch(error) {return {engine:router.engineOf(sessionId,target),error:error.reason??'failed'};}
 }
 // Read only, and answered without starting Bili or creating any file.
@@ -293,7 +303,24 @@ async function bridge(method,params) {
   bili.forget(sessionId);
   // One request belongs to one engine. A failure passes it through unchanged.
   if(router.engineOf(sessionId,target)==='local') {
+    // Only the worker can attach a transfer. A side request must not consume
+    // it. A failed mapping of a matching prefix returns to native compression.
+    delete input.handoff;
+    const marker=router.entry(sessionId,target)?.handoff;
+    if(marker && marker.format===input.format && input.wireName && !input.compaction) {
+      await openNative();
+      try {input.handoff=biliHandoff.match(manager,scopeKey(sessionId,target,input.format),marker,input,bili.fingerprints);}
+      catch {
+        // A changed or unreadable store is not a safe fallback. Keep the
+        // local engine, without passing unverified summaries to either path.
+        router.save(sessionId,target,{engine:'local',handoffSkipped:true});
+      }
+    }
     const result=await router.prepare(params.id,sessionId,input);
+    if(result.handoffRefused) {
+      router.save(sessionId,target,{engine:'bili',fallback:{reason:'handoff',at:Date.now()}});
+      return {...await bili.prepare(params.id,input),handoffFallback:true};
+    }
     if(!result.patch)return result;
     // Cindy stops a worker whose answer exceeds 1 MB in one line.
     if(Buffer.byteLength(JSON.stringify(result))>maxAnswerBytes) {

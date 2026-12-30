@@ -106,7 +106,7 @@ class EngineRouter {
     return true;
   }
 
-  async select(sessionId,target,engine) {
+  async select(sessionId,target,engine,handoff) {
     if(engine==='local') {
       try {await this.check();}
       catch(error) {
@@ -116,7 +116,7 @@ class EngineRouter {
       }
     } else if(engine!=='bili')throw Error('Unknown engine');
     if(this.engine&&!this.engine.dead)await this.engine.call('release',{scopes:this.scopes(sessionId,target)});
-    this.save(sessionId,target,{engine});
+    this.save(sessionId,target,{engine,handoff});
   }
   // The epoch changes with every switch and every start, so a view offered
   // before either of them can no longer be used.
@@ -143,14 +143,14 @@ class EngineRouter {
     }
   }
 
-  prepare(id,sessionId,{target,request,format,googleSdk,submissions=[],notice,compaction,contextLimit,route,wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}) {
+  prepare(id,sessionId,{target,request,format,googleSdk,handoff,submissions=[],notice,compaction,contextLimit,route,wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}) {
     this.offers.delete(sessionId);
     return this.guard(sessionId,target,async engine=>{
       const epoch=this.epoch(sessionId,target);
       const label=typeof target.label==='string'?target.label.trim().slice(0,96):undefined;
       const current=submissions.filter(batch=>batch.view?.epoch===epoch).map(({view,binding,content})=>
         ({...view,epoch:engine.info.epoch,binding,content}));
-      const result=await engine.call('prepare',{requestId:id,scope:this.scopeKey(sessionId,target,format),chat:{kind:target.kind,label},request,format,
+      const result=await engine.call('prepare',{requestId:id,scope:this.scopeKey(sessionId,target,format),chat:{kind:target.kind,label},request,format,handoff,
         noticeTier:notice?.epoch===epoch?notice.tier:undefined,selection:this.selection(sessionId,target),
         codex:format==='responses'&&route?.[2]==='codex',
         sdk:!!googleSdk,gateway:wireName?{wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}:undefined,submissions:current,compaction:!!compaction,trusted:contextLimit,route:JSON.stringify(route??null)});
@@ -171,6 +171,12 @@ class EngineRouter {
     return this.guard(sessionId,target,async engine=>{
       const result=await engine.call('confirm',{requestId:id,token,scopes:this.scopes(sessionId,target)});
       if(result.state==='committed') {
+        const entry=this.entry(sessionId,target);
+        if(result.handoff && entry?.handoff) {
+          // The SQLite confirmation wins even if clearing this hint fails.
+          // A retry finds the existing local blocks, never inserts them twice.
+          try {this.save(sessionId,target,{...entry,handoff:undefined});} catch {}
+        }
         this.offers.set(sessionId,{binding:result.binding,requestId:id,epoch:this.epoch(sessionId,target)});
         if(this.offers.size>128)this.offers.delete(this.offers.keys().next().value);
       }
@@ -200,7 +206,7 @@ class EngineRouter {
     const summaries=used.length?await this.read('sessions',used.map(entry=>entry.scopes)):undefined;
     return Object.fromEntries(sessionIds.flatMap((id,index)=>{
       const entry=entries[index];
-      return entry?[[id,{engine:entry.engine,fallback:entry.fallback,summary:summaries?.[used.indexOf(entry)]}]]:[];
+      return entry?[[id,{engine:entry.engine,fallback:entry.fallback,transferring:!!entry.handoff,handoffSkipped:entry.handoffSkipped,summary:summaries?.[used.indexOf(entry)]}]]:[];
     }));
   }
 }

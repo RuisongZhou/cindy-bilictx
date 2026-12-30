@@ -226,7 +226,7 @@ test('C07 a provider switch while a fold is being stored leaves no usable view',
   assert.deepEqual([moved.reply.blocks, moved.reply.context.measured], [1, false]);
 });
 
-test('C08 both engines keep their own b1, and Bili resumes only an unchanged history', async t => {
+test('C08 local adopts Bili b1, adds its own b2, and Bili resumes only an unchanged history', async t => {
   const state = fixture(t, { config: { ...biliTuning, ...tuning } }); await state.start();
   const chat = state.chat(), summary = name => `${name} summary: the logs were read, the gateway configuration is the suspect and nothing was changed.`;
   const { reply } = await chat.send(loginChat);
@@ -239,8 +239,8 @@ test('C08 both engines keep their own b1, and Bili resumes only an unchanged his
   assert.equal((await chat.submit([loginEntry()])).status, 'unavailable');
   assert.equal((await chat.call('decompress', { blockId: 'b1' })).status, 'unavailable');
   const switched = await chat.send(grow(loginChat));
-  assert.deepEqual([switched.reply.engine, switched.reply.blocks, count(switched.sent, 'NATIVE summary')], ['local', 0, 0]);
-  await chat.submit([loginEntry('anthropic', summary('LOCAL'))]);
+  assert.deepEqual([switched.reply.engine, switched.reply.blocks, count(switched.sent, 'NATIVE summary')], ['local', 1, 1]);
+  await chat.submit([entry('m00006','m00008',summary('LOCAL'))]);
   assert.equal(count((await chat.send(grow(loginChat, 2))).sent, 'LOCAL summary'), 1);
   assert.match((await chat.call('search_context', { query: 'summary' })).text, /LOCAL/);
   assert.equal((await chat.status()).currentEngine, undefined, 'a task shows no companion reading');
@@ -1359,4 +1359,139 @@ test('first choices append across a restart without replacing previous selection
   assert.equal(await state.send('three'),'local');
   assert.equal(await state.send('one'),'local');
   assert.deepEqual(state.reads.map(r=>r.id),['one','two','three']);
+});
+
+// Start with a real Bili fold, not a synthetic migration record.
+async function foldedBili(state,format='anthropic',extras={}) {
+  await state.start();
+  const chat=state.chat(format);
+  const send=(steps,extra={})=>chat.send(toRequest(format,steps,{...extras,...extra}));
+  const [range]=(await send(loginChat)).reply.ranges;
+  assert.equal((await chat.submit([entry(range.startRef,range.endRef,loginSummary)])).status,'pending');
+  const native=await send(grow(loginChat));
+  assert.equal(native.reply.blocks,1);
+  const choice=async()=> (await state.dashboard()).engines.sessions[chat.id];
+  return {chat,send,choice,native};
+}
+const handoffTuning={...biliTuning,...tuning};
+for(const format of formats)test('Handoff restores the verified Bili originals across restarts, '+format,async t=>{
+  const state=fixture(t,{config:handoffTuning});
+  const {chat,send,choice}=await foldedBili(state,format);
+  assert.equal((await chat.select('local')).ok,true);
+  assert.equal((await choice()).transferring,true);
+  const selection=fs.readFileSync(path.join(state.account,'local/selection.json'),'utf8');
+  assert.ok(!selection.includes(loginSummary)&&!selection.includes('ERR_A_4711'));
+  await state.start();
+  const first=await send(grow(loginChat,2));
+  assert.deepEqual([first.reply.engine,first.reply.blocks,count(first.sent,loginSummary),count(first.sent,'ERR_A_4711')],['local',1,1,0]);
+  assert.equal(count(first.sent,constraint),1);
+  assert.equal(count(first.sent,'登录一直失败'),1);
+  assert.equal((await choice()).transferring,false);
+  const db=saved(state);
+  assert.deepEqual([db.blocks.length,db.commits.length,db.originals.length],[1,0,3]);
+  assert.ok(!JSON.parse(db.sessions[0].last).cost);
+  await state.start();
+  const again=await send(grow(loginChat,3));
+  assert.equal(count(again.sent,loginSummary),1);
+  assert.equal(saved(state).blocks.length,1);
+  assert.match((await chat.call('search_context',{query:'ERR_A_4711'})).text,/b1/);
+  assert.match((await chat.call('decompress',{blockId:'b1'})).text,/ERR_A_4711/);
+  assert.equal((await chat.select('bili')).ok,true);
+  assert.equal(count((await send(grow(loginChat,4))).sent,loginSummary),1);
+  assert.equal((await chat.select('local')).ok,true);
+  assert.equal((await send(grow(loginChat,5))).reply.blocks,1);
+  assert.equal(saved(state).blocks.length,1);
+});
+
+test('Handoff ignores sibling histories, changed cache keys, deltas and unrelated sessions',async t=>{
+  const state=fixture(t,{config:handoffTuning});
+  const {chat,send,choice}=await foldedBili(state,'responses',{prompt_cache_key:'A'});
+  await chat.select('local');
+  for(const [steps,extra] of [[grow(loginChat),{previous_response_id:'delta'}],[grow(loginChat),{prompt_cache_key:'B'}],
+    [grow(loginChat).with(0,user('unrelated')),{ }]]) {
+    const next=await send(steps,extra);
+    assert.equal(count(next.sent??{},loginSummary),0);
+    assert.equal((await choice()).transferring,true);
+    assert.equal(saved(state).blocks.length,0);
+  }
+  const other=state.chat('responses','another');
+  await other.send(loginChat);await other.select('local');
+  assert.equal((await other.send(grow(loginChat))).reply.blocks,0);
+  assert.equal((await send(grow(loginChat,2))).reply.blocks,1);
+  assert.equal((await choice()).transferring,false);
+});
+
+for(const fault of ['cancel','write lock'])test('Handoff survives '+fault+' without partial publication',async t=>{
+  let interrupt=false;
+  const state=fixture(t,{config:handoffTuning,onSend:msg=>{
+    if(interrupt && fault==='cancel' && msg.action==='transform')state.clock+=11000;
+  },wrap:(worker,self)=>({...worker,async request(method,params){
+    if(!interrupt || fault!=='write lock' || method!=='bridge/confirm')return worker.request(method,params);
+    const db=new DatabaseSync(databaseOf(self));db.exec('BEGIN IMMEDIATE');
+    try{return await worker.request(method,params);}finally{db.exec('ROLLBACK');db.close();}
+  }})});
+  const {chat,send,choice}=await foldedBili(state);
+  await chat.select('local');const before=saved(state);
+  interrupt=true;assert.equal((await send(grow(loginChat,2))).reply.blocks,1);interrupt=false;
+  assert.deepEqual(saved(state),before);
+  assert.equal((await choice()).transferring,true);
+  await state.start();
+  assert.equal((await send(grow(loginChat,3))).reply.blocks,1);
+  assert.equal(saved(state).blocks.length,1);
+  assert.equal((await choice()).transferring,false);
+});
+
+test('Handoff refuses a damaged source without changing engine or the original file',async t=>{
+  const state=fixture(t,{config:handoffTuning});const {chat}=await foldedBili(state);
+  const dir=path.join(state.account,'data/billion-context/sessions/anthropic');
+  const file=path.join(dir,fs.readdirSync(dir).find(item=>item.endsWith('.json')));
+  fs.writeFileSync(file,'unreadable');
+  assert.deepEqual(await chat.select('local'),{ok:false,error:'handoff',engine:'bili'});
+  assert.equal(fs.readFileSync(file,'utf8'),'unreadable');
+});
+
+test('Handoff keeps Bili on the same request if local protection prevents safe adoption',async t=>{
+  const state=fixture(t,{config:handoffTuning});const {chat,send,choice}=await foldedBili(state);
+  state.setConfig({...handoffTuning,preserveRecentMessages:500});
+  assert.equal((await chat.select('local')).ok,true);
+  const result=await send(grow(loginChat,2));
+  assert.equal(result.reply.handoffFallback,true);
+  assert.equal(count(result.sent,loginSummary),1);
+  assert.equal(saved(state).blocks.length,0);
+  assert.equal((await choice()).engine,'bili');
+});
+
+test('Handoff isolates changed sources even if a sibling request arrives first',async t=>{
+  const state=fixture(t,{config:handoffTuning});
+  const {chat,send,choice}=await foldedBili(state);
+  await chat.select('local');
+  const dir=path.join(state.account,'data/billion-context/sessions/anthropic');
+  const file=path.join(dir,fs.readdirSync(dir).find(item=>item.endsWith('.json')));
+  const data=JSON.parse(fs.readFileSync(file,'utf8'));
+  data.payload.state.blocks[0].summary='UNVERIFIED_4781';
+  fs.writeFileSync(file,JSON.stringify(data));
+  const sibling=await send(grow(loginChat).with(0,user('sibling')));
+  assert.equal(count(sibling.sent,'UNVERIFIED_4781'),0);
+  assert.equal((await choice()).transferring,true);
+  const result=await send(grow(loginChat,2));
+  assert.equal(result.reply.engine,'local');
+  assert.equal(count(result.sent,'UNVERIFIED_4781'),0);
+  assert.equal(count(result.sent,'ERR_A_4711'),1);
+  assert.equal((await choice()).handoffSkipped,true);
+  assert.equal(saved(state).blocks.length,0);
+});
+
+test('Handoff on an existing companion uses its saved activity after restart and respects reselection',async t=>{
+  const state=fixture(t,{config:biliTuning,target:()=>({kind:'bot',id:'old-companion'})});
+  const {chat,send,choice}=await foldedBili(state);
+  await state.dashboard(); // Flush the activity checkpoint before stopping the worker.
+  await state.start();
+  assert.equal((await chat.select('local')).ok,true);
+  assert.equal((await chat.select('local')).ok,true);
+  assert.equal((await choice()).transferring,true);
+  const result=await send(grow(loginChat,2));
+  assert.equal(result.reply.engine,'local');
+  assert.equal(count(result.sent,loginSummary),1);
+  assert.equal(count(result.sent,'ERR_A_4711'),0);
+  assert.equal(saved(state).blocks.length,1);
 });

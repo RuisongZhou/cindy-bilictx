@@ -1706,15 +1706,22 @@ function selectEngine({ reqId, type, id: sessionId, query }) {
     const target = await cindy.targets.resolve({ session: sessionId }).catch(() => undefined);
     if (!target?.id || target.kind !== known.kind || (target.kind === 'task' && target.id !== sessionId)) return { ok: false, error: 'session' };
     const result = await maintenanceRpc('runtime/select-engine', { ...await runtimeParams(await settings()),
-      sessionId, target: { kind: target.kind, id: target.id }, engine });
+      sessionId, target: { kind: target.kind, id: target.id }, engine,
+      ...(engine === 'local' && known.nativeSessionId && known.context?.foldCount > 0 && {
+        source: { format:known.format, binding:known.nativeSessionId },
+      }) });
+    if (result.error) {
+      recordEvent({ state:'engine-failed', sessionId });
+      return { ok:false, engine:result.engine, error:result.error };
+    }
     // Nothing offered, queued or measured by one engine is valid for the other.
     views.delete(sessionId);
     receiptCandidates.delete(sessionId);
     contextBySession.delete(sessionId);
     engineBySession.set(sessionId, { engine: result.engine });
     publishContext(sessionId);
-    recordEvent({ state: result.error ? 'engine-failed' : 'engine-' + result.engine, sessionId });
-    return { ok: !result.error, engine: result.engine, error: result.error };
+    recordEvent({ state: 'engine-' + result.engine, sessionId });
+    return { ok: true, engine: result.engine, transferring: result.transferring };
   };
   const next = queue.then(run).catch(() => ({ ok: false, error: 'failed' }));
   queue = next;
@@ -1938,7 +1945,7 @@ async function handle(msg, payload){
       if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
       runtime=await wait(rpc('runtime/open',{...params,session,...(first && {firstEngine:companionDefault(cfg)})}));
     }
-    const local=runtime.engine==='local';
+    let local=runtime.engine==='local';
     noteEngine(sessionId,runtime);
     // A chat on the local engine does not start Bili, so there is no version.
     if(!local) {
@@ -1994,6 +2001,11 @@ async function handle(msg, payload){
     if(Date.now()+40>=msg.deadline)throw Error('Deadline');
     if (local) preparing = id;
     const result=await wait(rpc('bridge/prepare',{id}));
+    if (result.handoffFallback) {
+      local = false;
+      preparing = undefined;
+      noteEngine(sessionId, {engine:'bili', fallback:{reason:'handoff'}});
+    }
     if (result.patch) result.request = applyPatch(request, result.patch);
     const reason = preparedReason(result, wireName, params.namespace, compaction);
     noteStage(reason);

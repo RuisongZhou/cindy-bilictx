@@ -391,7 +391,8 @@ async function prepare(id,{sessionId,target,wireName:offeredName,wireNamespace,w
   // The summary prompt is not part of the conversation. If the harness fails
   // or cancels, the next turn must still match the folds prepared before it.
   if(compaction)return {...view,...observed('folded',view.blocks),nativeSessionId:binding,outcome:null};
-  atomic(file,{generation,fingerprints:prints,wireName});
+  atomic(file,{generation,fingerprints:prints,wireName,
+    ...(responses && {cache:request.prompt_cache_key ? hash(JSON.stringify(request.prompt_cache_key)) : null})});
   if(manager.status().adapterVersion >= 6) {
     usageOffers.set(sessionId,{binding,format:receipt.format,requestId:id,epoch:manager.epoch});
     if(usageOffers.size>128)usageOffers.delete(usageOffers.keys().next().value);
@@ -402,5 +403,5 @@ async function prepare(id,{sessionId,target,wireName:offeredName,wireNamespace,w
 module.exports={
   bind(value) {context=value;},
   forget(sessionId) {usageOffers.delete(sessionId);},
-  prepare,retrieve,settleUsage,boundCompanions,
+  prepare,retrieve,settleUsage,boundCompanions,fingerprints,
 };

@@ -54,7 +54,8 @@
 
 | 环节 | 源码入口 | 与 Bili 路径的差别 |
 | --- | --- | --- |
-| 选择引擎 | [engine-router.cjs](../src/native/engine-router.cjs) | 选择存在账号目录的 `local/selection.json`，手动选择优先。新伙伴主对话首次收到完整请求时，若无既有选择和活动记录，历史确认只有一条 10 分钟内的用户消息，则使用账号 KV 中的主聊默认值（初始为本地）。历史读取最多等待 500 毫秒，记录不完整、无法验证或本地自检失败时走 Bili。普通和委派任务不参与自动选择。`runtime/open` 带上会话身份，本地会话不启动 Bili，Bili 启动失败也不影响本地会话。 |
+| 选择引擎 | [engine-router.cjs](../src/native/engine-router.cjs) | 选择存在账号目录的 `local/selection.json`，手动选择优先。新伙伴主对话首次收到完整请求时，若无既有选择和活动记录，历史确认只有一条 10 分钟内的用户消息，则使用账号 KV 中的主聊默认值（初始为本地）。历史读取最多等待 500 毫秒，记录不完整、无法验证或本地自检失败时走 Bili。普通和委派任务不参与自动选择。`runtime/open` 带上会话身份，常规本地请求不启动 Bili。待迁移的会话需要打开原生组件核对来源。
+| 旧会话迁移 | [来源校验](../src/native/handoff.cjs)、[本地映射](../src/compression/handoff.mjs) | 手动切换时记录来源指纹，下一次匹配的完整请求核对有效摘要和原文。只在本地没有匹配活动块时导入。沿用本地确认事务，原生文件不作为本地写入目标。 |
 | 处理请求 | [local-runner.mjs](../src/native/local-runner.mjs)、[engine.mjs](../src/compression/engine.mjs) 的 `prepare` | 在独立 Worker 线程中运行。返回值只含新增和改动的项，其余用原请求的下标区间表示，由 `main.js` 的 `applyPatch` 还原。单行超过 1 MB 时原样放行。 |
 | 确认 | [main.js](../plugin/main.js) 的 `confirmFold`、`bridge/confirm` | 裁决送出后才提交快照，提交成功后才发布视图和计入折叠次数。回执丢失时重问一次，由数据库返回第一次的结果。仍无结果则撤销视图，记为 `unconfirmed`。 |
 | 提交摘要 | [submission.mjs](../src/compression/submission.mjs)、[fold.mjs](../src/compression/fold.mjs) | 一个视图只接受一批。有效期是 `[0,60000)` 毫秒，Bili 路径在工具入口仍接受恰好 60,000 毫秒。 |

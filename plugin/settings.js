@@ -110,14 +110,17 @@ const strings = {
     companionDefault: '新伙伴主对话的默认引擎',
     defaultSaved: '已保存。已有会话的引擎保持不变。',
     defaultFailed: '未能保存默认引擎，请刷新后重试。',
-    engineHint: '仅用于已授权且能确认是首轮的新主对话。普通任务和委派任务默认用 Bili。可单独切换下方会话，从下一条消息生效。两个引擎的压缩记录互相独立。',
+    engineHint: '仅用于已授权且能确认是首轮的新主对话。普通任务和委派任务默认用 Bili。可单独切换下方会话，从下一条消息生效。手动切到本地时，将尝试沿用已核实的 Bili 摘要。',
     engineNames: {bili:'Bili', local:'本地引擎'},
     engineSelect: name => `${name} 的压缩引擎`,
     engineSwitching: '正在检查并切换…',
     engineSwitched: (name, engine) => `${name} 已改用${engine === 'local' ? '本地引擎' : ' Bili'}，发送下一条消息后生效。`,
     engineUnchanged: (name, reason) => `没能切换 ${name}：${reason}仍在使用原来的引擎。`,
     engineFallback: reason => `本地引擎已停用，这个会话已恢复使用 Bili。${reason}`,
+    handoffSkipped: '旧记录已变化或无法核实。本地引擎未导入旧摘要。',
+    handoffPending: '等待下一次匹配的完整请求，核对并迁移 Bili 摘要。',
     engineReasons: {
+      handoff:'无法安全迁移旧摘要，已保留 Bili。',
       storage:'本地引擎无法读写数据，请检查磁盘空间。', 'storage-unavailable':'当前 Cindy 不提供本地引擎需要的数据库功能。', integrity:'本地引擎的数据不完整，重新选择后会从头开始。',
       'option-messageTimestamps':'压缩配置开启了 messageTimestamps，本地引擎不支持。', probe:'启动检查没有通过。', session:'找不到这个会话，请先发一条消息。', busy:'正在更新版本，请稍后再试。',
       other:'运行时出错。',
@@ -253,14 +256,17 @@ const strings = {
     companionDefault: 'Default engine for new companion main chats',
     defaultSaved: 'Saved. Existing sessions keep their engines.',
     defaultFailed: 'Could not save the default. Refresh and try again.',
-    engineHint: 'Applies to authorized main chats with a verified first turn. Regular and delegated tasks default to Bili. Changes to sessions below take effect on the next message. Each engine keeps separate compressed content.',
+    engineHint: 'Applies to authorized main chats with a verified first turn. Regular and delegated tasks default to Bili. Changes to sessions below take effect on the next message. Switching to Local tries to reuse verified Bili summaries.',
     engineNames: {bili:'Bili', local:'Local engine'},
     engineSelect: name => `Compression engine for ${name}`,
     engineSwitching: 'Checking and switching…',
     engineSwitched: (name, engine) => `${name} now uses ${engine === 'local' ? 'the local engine' : 'Bili'}, starting with your next message.`,
     engineUnchanged: (name, reason) => `${name} could not be switched. ${reason} The previous engine stays in use.`,
     engineFallback: reason => `The local engine was turned off and this session is back on Bili. ${reason}`,
+    handoffSkipped: 'The previous records changed or could not be verified. No Bili summaries were imported.',
+    handoffPending: 'Waiting for the next matching full request to verify and import Bili summaries.',
     engineReasons: {
+      handoff:'The previous summaries could not be safely imported. Bili remains in use.',
       storage:'The local engine cannot read or write its data. Check the free disk space.', 'storage-unavailable':'This version of Cindy lacks the database support the local engine needs.', integrity:'The local engine’s data is incomplete. Selecting it again starts afresh.',
       'option-messageTimestamps':'Your compression settings enable messageTimestamps, which the local engine does not support.', probe:'The startup check failed.', session:'This session was not found. Send a message in it first.', busy:'A version change is in progress. Try again shortly.',
       other:'It ran into an error.',
@@ -852,8 +858,9 @@ async function init() {
     renderEngines();
     try {
       const reply = await ask('select-engine', 65000, session.id, { engine });
-      engineStates = { ...engineStates, [session.id]: { ...before, engine: reply.engine ?? before?.engine ?? 'bili', fallback: undefined } };
-      if (reply.ok) showEngineNotice(labels.engineSwitched(name, reply.engine), 'success');
+      if (reply.ok) engineStates = { ...engineStates, [session.id]: { ...before, engine: reply.engine ?? before?.engine ?? 'bili', fallback: undefined, handoffSkipped:undefined, transferring:reply.transferring } };
+      if (reply.ok && reply.transferring) showEngineNotice(labels.handoffPending, 'info');
+      else if (reply.ok) showEngineNotice(labels.engineSwitched(name, reply.engine), 'success');
       else showEngineNotice(labels.engineUnchanged(name, engineReason(reply.error)), 'error');
     } catch {
       showEngineNotice(labels.engineUnchanged(name, engineReason('other')), 'error');
@@ -882,7 +889,11 @@ async function init() {
       select.disabled = switching;
       select.addEventListener('change', () => void switchEngine(session, name, select));
       row.append(title, select);
-      if (state?.fallback) {
+      if (state?.transferring) {
+        row.append(element('span', labels.handoffPending, 'session-meta'));
+      } else if (state?.handoffSkipped) {
+        row.append(element('span', labels.handoffSkipped, 'session-meta'));
+      } else if (state?.fallback) {
         const note = element('span', labels.engineFallback(engineReason(state.fallback.reason)), 'session-meta');
         note.dataset.tone = 'warning';
         row.append(note);

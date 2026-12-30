@@ -1,3 +1,4 @@
+import { adopt } from './handoff.mjs';
 import { randomUUID } from 'node:crypto';
 import { decode, frameTokens, render, sizeOf } from './wire/index.mjs';
 import { analyse, prefixDigests } from './history.mjs';
@@ -101,7 +102,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
   }
 
-  function prepare({ requestId, scope, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '', selection = '', codex = false }) {
+  function prepare({ requestId, scope, handoff, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '', selection = '', codex = false }) {
     const started = performance.now();
     const decoded = decode(request, { format, sdk });
     const receipt = describe(decoded);
@@ -160,10 +161,20 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     const codexState = isCodex ? codexHistory({ store, scope, session, items: decoded.items, boundary, cache, route, selection, policy })
       : session?.offer.codex?.offset ? { offset: session.offer.codex.offset } : undefined;
     if (codexState?.archives?.length) guide = { ...guide, archived: true };
-    let outcome = consume({ pending, session, decoded, history, policy, binding, route, wireName: guide?.wireName });
-    let blocks = outcome?.blocks ?? session?.blocks ?? [];
+    // Import into an empty lineage only. An already matching local fold wins.
+    // Never cross a server checkpoint or charge the old summary a second time.
+    const refused = () => ({ ...passed(), handoffRefused:true });
+    let inherited;
+    if (handoff && !standing) {
+      if (boundary >= 0 || codexState?.offset) return refused();
+      inherited = adopt(handoff, history, policy, now());
+      if (!inherited?.length) return refused();
+    }
+    let outcome = inherited ? undefined : consume({ pending, session, decoded, history, policy, binding, route, wireName: guide?.wireName });
+    let blocks = inherited ?? outcome?.blocks ?? session?.blocks ?? [];
     let plain;
     try { plain = compose(decoded, history, blocks, policy, { guide }); } catch (error) {
+      if (inherited && error.code === 'unsafe-view') return refused();
       if (error.code !== 'unsafe-view' || !outcome?.created.length) throw error;
       // The earlier folds were safe before this submission and still are.
       outcome = { status: 'refused', key: outcome.key, created: [], rejected: [{ reason: 'inseparable' }] };
@@ -204,7 +215,9 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       plain = compose(decoded, history, blocks, policy, { guide });
       plan = planView(blocks, plain, outcome);
     }
-    const { created, ranges, size, decision, asking, resumed, sent, nudged, cadence } = plan;
+    const { ranges, size, decision, asking, resumed, sent, nudged, cadence } = plan;
+    if (inherited && sent.tokens >= compose(decoded, history, [], policy, {guide,verified:true}).tokens) return refused();
+    const created = inherited ?? plan.created;
     // A notice of its own cause can be repeated once if its answer gets lost. A
     // repeated one cannot, nor its renewal after loading the gateway. An answer
     // that is still open only outlasts this request if asking had to wait.
@@ -218,10 +231,10 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     const offered = [...ranges[1], ...ranges[2], ...ranges[3]];
     const covered = new Set(created.filter(block => block.tier === 1).flatMap(block => fromRanges(block.covered)));
     const outstanding = unpaid(session);
-    const cost = created.length ? { request: requestId, replay: (outstanding?.replay ?? 0) + suffixTokens(history.units, plain.hidden, created),
+    const cost = !inherited && created.length ? { request: requestId, replay: (outstanding?.replay ?? 0) + suffixTokens(history.units, plain.hidden, created),
       summaries: (outstanding?.summaries ?? 0) + created.reduce((sum, block) => sum + block.summaryTokens, 0) } : outstanding;
     drafts.set(requestId, {
-      requestId, scope, binding, base: session?.revision ?? 0, expires: at + draftLife, blocks, known, created, status: outcome?.status,
+      requestId, scope, binding, handoff:!!handoff, base: session?.revision ?? 0, expires: at + draftLife, blocks, known, created, status: outcome?.status,
       consumed: created.flatMap(block => block.children), messages: history.units.slice(session?.units ?? 0),
       originals: history.units.filter(entry => covered.has(entry.seq)).map(entry => ({ seq: entry.seq, text: entry.text,
         raw: entry.kind === 'reasoning' ? JSON.stringify(entry.raw) : undefined })),
@@ -260,7 +273,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       drafts.delete(requestId);
       if (draft.expires <= now()) return { state: 'expired' };
       store.publish(draft);
-      return { state: 'committed', binding: draft.binding, revision: draft.session.revision, status: draft.status, blocksCreated: draft.created.length };
+      return { state: 'committed', binding: draft.binding, revision: draft.session.revision, status: draft.status, blocksCreated: draft.handoff ? 0 : draft.created.length, ...(draft.handoff && {handoff:true}) };
     }
     const saved = store.confirmation(key);
     if (saved && scopes && !scopes.includes(saved.scope)) throw fault('stale');

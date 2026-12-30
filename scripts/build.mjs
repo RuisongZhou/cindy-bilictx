@@ -32,7 +32,7 @@ const common = {
 // Production native runtime: use the same pinned upstream as the isolated proof.
 mkdirSync(path.join(plugin, 'node'), { recursive: true });
 await build({ ...common, target:'node22', entryPoints:[path.join(root,'src/native/worker.cjs')],
-  outfile:path.join(plugin,'node/worker.cjs'), mainFields:['module','main'],define:{__CANDY_PLUGIN_VERSION__:JSON.stringify(manifest.version)} });
+  outfile:path.join(plugin,'node/worker.cjs'), mainFields:['module','main'],define:{__CANDY_BILI_PIN__:JSON.stringify(lock.commit),__CANDY_PLUGIN_VERSION__:JSON.stringify(manifest.version)} });
 await build({...common,entryPoints:[path.join(root,'src/native/engine-runner.cjs')],outfile:path.join(plugin,'node/engine-runner.cjs')});
 // The plugin's own engine is a fixed part of this package. It has no Bili
 // version, manifest or update channel.
