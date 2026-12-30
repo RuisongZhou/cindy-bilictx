@@ -24,7 +24,7 @@
 - Anthropic / Chat 对消息和内容块中的 `cache_control` 做归一化，兼容 Claude 字符串与单文本块的切换及旧指纹。Responses 和 Google 分别按 `input`、`contents` 的原始项计算指纹。同文不同位置的消息不应去重。
 - Pi、Claude Code 延迟工具、Codex `exec`、Grok 和 Gemini SDK 的声明方式不同。`main.js` 验证网关身份，`bili-adapter.cjs` 在私有副本中将本插件的调用映射给 Bili，出站时还原。两个引擎共用 [gateway.cjs](../src/native/gateway.cjs) 说明各引擎该怎样调用网关。不能执行历史中的 JS，也不能截获同名外部工具。
 - `previous_response_id`、`conversation` 等增量请求和预热直接放行。缺正文、网关不明或时间不足时不做普通折叠。放行时本轮发送原请求，旧视图失效。后续匹配的完整历史仍能复用已确认的折叠。
-- JSON 超过 1,048,576 字符时宿主可能外置长字符串。目标授权通过后，`completeRequest` 只用当次事件声明并实际引用的句柄读 `lifecycle/original`，每页 20,000 字符，至多 6 个并发读取。校验长度、偏移、预览和末页，再核对授权。两套引擎都用完整原文比对历史、估算和归档，不跨请求缓存句柄。
+- JSON 超过 1,048,576 字符时宿主可能外置长字符串。目标授权通过后，`completeRequest` 只用当次事件声明并实际引用的句柄读 `lifecycle/original`，每页 20,000 字符，至多 6 个并发读取。校验长度、偏移、预览和末页，再核对授权。分页落在 UTF-16 代理对之间时，宿主会向两侧补全字符。只在两页重叠的代理对完全相同时去重。两套引擎都用完整原文比对历史、估算和归档，不跨请求缓存句柄。
 - 缺页、截断、失效或可疑占位符记为 `retained`，时间不足记为 `deadline`。插件对还原输入和最终输出均采用 4,194,304 个 JSON 字符的上限，超过记为 `oversized`。临近上限时，新增提示也可能导致放行。
 - 手动「压缩上下文」调用宿主 `control_session/compact`。Claude 摘要请求可在历史匹配时沿用已有折叠，不接收新摘要、不注入提醒、不推进锚点。Codex 原生压缩请求放行。宿主重写历史后按新代次处理。
 - 跨设备显示用量或发起宿主压缩不代表执行端能读取模型请求。远端供模且本端没有正文时保持 `remote-model`，不从状态栏读数推断可折叠范围。
@@ -59,6 +59,7 @@
 | 选择引擎 | [engine-router.cjs](../src/native/engine-router.cjs) | 选择存在账号目录的 `local/selection.json`，手动选择优先。新伙伴主对话首次收到完整请求时，若无既有选择和活动记录，历史确认只有一条 10 分钟内的用户消息，则使用账号 KV 中的主聊默认值（初始为本地）。历史读取最多等待 500 毫秒，记录不完整、无法验证或本地自检失败时走 Bili。普通和委派任务不参与自动选择。`runtime/open` 带上会话身份，常规本地请求不启动 Bili。待迁移的会话需要打开原生组件核对来源。
 | 旧会话迁移 | [来源校验](../src/native/handoff.cjs)、[本地映射](../src/compression/handoff.mjs) | 手动切换时记录来源指纹，下一次匹配的完整请求核对有效摘要和原文。只在本地没有匹配活动块时导入。沿用本地确认事务，原生文件不作为本地写入目标。 |
 | 处理请求 | [local-runner.mjs](../src/native/local-runner.mjs)、[engine.mjs](../src/compression/engine.mjs) 的 `prepare` | 在独立 Worker 线程中运行。返回值只含新增和改动的项，其余用原请求的下标区间表示，由 `main.js` 的 `applyPatch` 还原。两套引擎的准备结果超过 1,000,000 字节时，通过 `bridge/download` 按请求 ID 和连续偏移每页读取最多 150,000 字符，至多保留 5 秒。 |
+| 大请求核验 | 当前任务的 `status.localRewrite` | 已授权且有效的本地视图中，`readback` 显示字段数、实际读取页数和耗时，`elapsedMs` 与 `budgetMs` 分别为处理至裁决发送返回的时间及开始时的剩余预算。媒体原件逐项比对后，`mediaCheck` 仅返回保留的媒体单元数和折叠的工具媒体结果数。均为插件侧观测，不能证明模型服务实际收到的内容。 |
 | 截图退出历史 | [engine.mjs](../src/compression/engine.mjs)、[store.mjs](../src/compression/store.mjs) | 本地引擎在外置长字段前记录已确认短历史的摘要值和长度。回到短历史时，只认最后一代中完整匹配的那个版本，逐项复核指纹、路由、策略、引擎选择与折叠范围。期间若新增折叠便失效。确认时只移除多余尾部的索引，不移除任何归档原文，不执行长视图的待提交摘要。Codex 和 Bili 仍按各自的历史规则处理缩短请求。 |
 | 确认 | [main.js](../plugin/main.js) 的 `confirmFold`、`bridge/confirm` | 裁决送出后才提交快照，提交成功后才发布视图和计入折叠次数。回执丢失时重问一次，由数据库返回第一次的结果。仍无结果则撤销视图，记为 `unconfirmed`。 |
 | 提交摘要 | [submission.mjs](../src/compression/submission.mjs)、[fold.mjs](../src/compression/fold.mjs) | 一个视图只接受一批。有效期是 `[0,60000)` 毫秒，Bili 路径在工具入口仍接受恰好 60,000 毫秒。 |
