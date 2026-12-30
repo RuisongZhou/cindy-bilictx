@@ -2184,8 +2184,8 @@ async function maintenanceRpc(method,params={}){
   const reply=await cindy.node.request({method,params,timeoutMs:60000,maxTotalMs:180000});
   if(!reply.ok)throw Error('COMPONENT_WORKER_UNAVAILABLE');return reply.result;
 }
-// A plugin update brings a newer engine or adapter. Follow it without asking,
-// through the same verified switch as the button. The worker withholds
+// Only a verified component bundled in a plugin update can be activated.
+// The worker withholds
 // autoUpdate for a release that failed here or that the user left.
 let followedFrom;
 function followBundled(component) {
@@ -2252,7 +2252,7 @@ async function maintain(data){
         const result=await maintenanceRpc('component/activate-bundled',{tag:data.id});
         failed=result.state!=='activated'&&result.state!=='current';
         // Nobody asked for an automatic switch. The old engine keeps working
-        // and the button stays available, so log the failure only.
+        // so log the failure only.
         if(failed&&!data.automatic)throw Error(result.error);
         invalidateBili();
         maintenance.phase=failed?'idle':'updated';
@@ -2286,7 +2286,6 @@ async function maintain(data){
   }
 }
 
-const pendingChecks = new Set();
 const pendingSessionReads = new Set();
 let overviewRequest, measuredRequest;
 async function readNative(method, params) {
@@ -2376,45 +2375,5 @@ channel.onmessage = async ({ data }) => {
       recentRecovered, ...reportedUsage,
     }, protocols: [...protocols.values()], sessions, events: recentEvents.slice() });
     return;
-  }
-  if (data.type !== 'check-upstream') return;
-  if (pendingChecks.has(data.reqId)) return;
-  pendingChecks.add(data.reqId);
-  const respond = result => channel.postMessage({ from: 'brain', reqId: data.reqId, ...result });
-  try {
-    const reply = await cindy.fetch({
-      url: 'https://api.github.com/repos/ranxianglei/billion-context/releases/latest',
-      headers: { Accept: 'application/vnd.github+json' },
-      timeoutMs: 10000,
-    });
-    // GitHub counts anonymous lookups per public IP, so people behind the same
-    // proxy share one hourly allowance and can find it already used up.
-    const headers = reply.headers ?? {};
-    if (reply.ok && (reply.status === 429 ||
-        reply.status === 403 && (headers['x-ratelimit-remaining'] === '0' || headers['retry-after']))) {
-      const wait = Number(headers['retry-after']) * 1000;
-      const reset = Number(headers['x-ratelimit-reset']) * 1000;
-      const retryAt = wait > 0 ? Date.now() + wait : reset > Date.now() ? reset : undefined;
-      respond({ ok: false, limited: true, retryAt, error: 'GitHub rate limit' });
-      return;
-    }
-    if (!reply.ok || reply.status !== 200) throw new Error('GitHub HTTP ' + (reply.status ?? 'unknown'));
-    const release = JSON.parse(reply.body);
-    if (release.draft || release.prerelease || !stableTag.test(release.tag_name)) {
-      throw new Error('Expected an official stable release');
-    }
-    const { version: activeVersion, bundledVersion } = maintenance.component ?? {};
-    const latest = release.tag_name.slice(1).split('.').map(BigInt);
-    const active = activeVersion?.split('.').map(BigInt);
-    const differing = active ? latest.findIndex((part, index) => part !== active[index]) : -1;
-    const updateAvailable = differing >= 0 && latest[differing] > active[differing];
-    respond({ ok: true, tag: release.tag_name, updateAvailable,
-      publishedAt: typeof release.published_at === 'string' ? release.published_at : undefined,
-      notes: typeof release.body === 'string' ? release.body.trim().slice(0, 2400) : undefined,
-      installable: updateAvailable && release.tag_name === 'v' + bundledVersion });
-  } catch (error) {
-    respond({ ok: false, error: String(error?.message || error) });
-  } finally {
-    pendingChecks.delete(data.reqId);
   }
 };

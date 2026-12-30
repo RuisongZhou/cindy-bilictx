@@ -47,7 +47,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
 }
 
 export function createHost({ kv = {}, resolveSession = () => { throw Error('Unavailable target'); }, worker,
-  latestRelease = () => ({ tag_name: 'v9.9.9' }), releaseReply, contextStatus = false, modelCatalog = [], chatHistory, capabilities, now = Date.now,
+  contextStatus = false, modelCatalog = [], chatHistory, capabilities, now = Date.now,
   instanceId = '_ns__local__billion-candy', onSend } = {}) {
   let listener, channel;
   const host = { kv: { ...kv }, verdicts: [], nodeCalls: [], nodeReplies: [], summaries: [], posts: [] };
@@ -67,7 +67,7 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
       host.nodeReplies.push({ method, reply });
       return reply.error ? { ok: false } : { ok: true, result: reply.result };
     } },
-    fetch: async () => releaseReply ?? ({ ok: true, status: 200, body: JSON.stringify(latestRelease()) }),
+    fetch: async () => { throw Error('Unexpected external request'); },
   };
   if (chatHistory) cindy.host = { call: chatHistory, capabilities };
   if (contextStatus) {

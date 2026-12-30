@@ -4,7 +4,6 @@ const strings = {
     overview: '总览',
     sessions: '会话',
     logs: '日志',
-    releases: '版本',
     refresh: '刷新',
     activityTitle: '运行详情',
     runtimeScope: '以上为累计数据，更新或重启后保留。',
@@ -40,7 +39,6 @@ const strings = {
     sessionSearch: '搜索会话名称或 ID',
     logSearch: '搜索伙伴、状态或会话 ID',
     noMatches: '没有找到匹配的记录。',
-    latestNotes: tag => `${tag} 发布说明`,
     allSessions: '全部会话',
     liveSession: '运行中',
     historySession: '历史',
@@ -74,7 +72,7 @@ const strings = {
     globalScope: '按压缩后能核实的实际请求计算。',
     globalUnavailable: '暂时无法读取压缩统计。',
     globalRenderError: '压缩统计显示失败。',
-    statisticsUpgrade: '当前组件不支持此统计。前往「版本」启用内置组件。',
+    statisticsUpgrade: '当前组件不支持此统计。请更新插件。',
     billingNote: '费用按参考价估算，以实际账单为准。',
     global: {
       sessions: '会话总数', requests: '请求总数', gross: '累计节省 Token', net: '净省 Token', payback: '净省费用',
@@ -131,67 +129,23 @@ const strings = {
     localMetrics: {sessions:'会话', folds:'压缩段数', folded:'当前覆盖原文 Token', net:'净省 Token', payback:'净省费用'},
     localPending: '覆盖量是估算值。收到压缩后的单次请求用量后，才会计算净省。',
     localMeasured: (n, priced) => `已核实 ${n} 次请求${priced < n ? `，其中 ${n - priced} 次缺少报价，不计算费用` : ''}。`,
-    title: 'Bili 引擎',
-    check: '检查更新',
-    checkingBtn: '检查中…',
-    bundled: '随包内置',
-    local: '本地版本',
-    localVersions: '本地版本管理',
-    rollback: '恢复此版本',
-    active: '使用中',
-    protected: '受保护',
-    retained: '可恢复',
-    cached: '已缓存',
-    damaged: '损坏组件',
-    remove: '删除',
-    confirmDelete: '确认删除',
-    confirmRemove: (version, restorable) => restorable
-      ? '删除 ' + version + ' 后将无法再从此处恢复该版本。'
-      : '确定删除本地组件 ' + version + '？',
-    cancel: '取消',
-    removed: '已删除所选本地组件。',
-    loading: '正在读取组件版本…',
-    unavailable: '无法读取当前版本',
-    current: version => `${version} 已是最新稳定版。`,
-    enableBundled: version => '启用内置组件 ' + version,
-    bundledAvailable: '启用后，可在「本地版本管理」中恢复旧版。',
     migrationTitle: '开发版数据迁移',
     migration: {
       export: '为同一 Cindy 账号的市场版准备当前 Bili 版本、会话和用量的快照。',
-      exported: '快照已就绪。在同一账号的市场版打开「版本」页导入。',
-      'import-waiting': '如曾使用本地开发版，请先在该副本的「版本」页准备快照。',
+      exported: '快照已就绪。在同一账号的市场版打开「总览」页导入。',
+      'import-waiting': '如曾使用本地开发版，请先在该副本的「总览」页准备快照。',
       'import-ready': '已找到此账号准备的快照。导入后将继续使用原来的 Bili 版本及状态。',
       imported: '已导入开发版的 Bili 版本、会话和用量。',
     },
     migrationExport: '准备迁移快照',
     migrationImport: '导入开发版状态',
     migrationFailed: '迁移操作未完成，请稍后重试。',
-    newer: version => `可启用稳定版 ${version}。`,
-    awaitingBundle: version => '上游已发布 ' + version + '。请更新 Cindy 插件包后再切换引擎。',
-    updated: version => '已启用 Bili 引擎 v' + version + '。',
-    ahead: latest => '当前版本高于上游最新稳定版（' + latest + '）。',
-    checkFailed: '无法检查更新，请稍后重试。',
-    checkLimited: time => 'GitHub 的查询次数暂时用完了（使用代理时会与他人共用），请' + (time ? '在 ' + time + ' 后' : '稍后') + '重试。当前版本可正常使用。',
-    failed: '操作未完成，请稍后重试。',
-    reverted: '已恢复所选本地版本。',
-    automaticRollback: '新版本启动或运行异常，已自动回退到可用版本。',
-    phases: {
-      opening: '正在读取组件状态…',
-      exporting: '正在准备迁移快照…',
-      importing: '正在校验并导入迁移快照…',
-      validating: '正在校验组件完整性…',
-      probing: '正在验证原生折叠能力…',
-      'preparing-state': '正在保存回退检查点…',
-      activating: '正在启用新版本…',
-      'rolling-back': '正在恢复所选版本…',
-    },
   },
   en: {
     sections: 'Bili settings tabs',
     overview: 'Overview',
     sessions: 'Sessions',
     logs: 'Logs',
-    releases: 'Versions',
     refresh: 'Refresh',
     activityTitle: 'Activity details',
     received: 'Requests checked',
@@ -216,7 +170,6 @@ const strings = {
     sessionSearch: 'Search session names or IDs',
     logSearch: 'Search companions, statuses or session IDs',
     noMatches: 'No records match the filter.',
-    latestNotes: tag => `${tag} release notes`,
     allSessions: 'All sessions',
     liveSession: 'Live',
     historySession: 'History',
@@ -261,7 +214,7 @@ const strings = {
     globalScope: 'Based on verified requests sent after compression.',
     globalUnavailable: 'Compression statistics are unavailable.',
     globalRenderError: 'Could not display compression statistics.',
-    statisticsUpgrade: 'This component lacks these statistics. Open Versions to enable the bundled component.',
+    statisticsUpgrade: 'This component lacks these statistics. Please update the plugin.',
     billingNote: 'Costs are estimates based on reference rates. Check your bill for actual charges.',
     global: {
       sessions: 'Sessions', requests: 'Requests', gross: 'Total tokens saved', net: 'Net tokens saved',
@@ -319,60 +272,17 @@ const strings = {
     localMetrics: {sessions:'Local sessions', folds:'Compressed sections', folded:'Source tokens now covered', net:'Net tokens saved locally', payback:'Local net cost savings'},
     localPending: 'Covered tokens are an estimate. Net savings appear after usage for a single compressed request arrives.',
     localMeasured: (n, priced) => `Verified requests ${n}${priced < n ? ` · missing rates for ${n - priced}, so no cost is shown` : ''}.`,
-    title: 'Bili Engine',
-    check: 'Check for updates',
-    checkingBtn: 'Checking…',
-    bundled: 'Bundled',
-    local: 'Local',
-    localVersions: 'Local versions',
-    rollback: 'Restore',
-    active: 'Active',
-    protected: 'Protected',
-    retained: 'Restorable',
-    cached: 'Cached',
-    damaged: 'Damaged component',
-    remove: 'Delete',
-    confirmDelete: 'Confirm delete',
-    confirmRemove: (version, restorable) => restorable
-      ? 'Deleting ' + version + ' removes it as a restore option.'
-      : 'Delete local component ' + version + '?',
-    cancel: 'Cancel',
-    removed: 'Deleted the selected local component.',
-    loading: 'Reading component version…',
-    unavailable: 'Version unavailable',
-    current: version => `${version} is the latest stable release.`,
-    enableBundled: version => 'Enable bundled component ' + version,
-    bundledAvailable: 'After switching, you can restore the previous version under Local versions.',
     migrationTitle: 'Development data migration',
     migration: {
       export: 'Prepare a snapshot of your current Bili version, sessions, and usage for the marketplace copy under this Cindy account.',
-      exported: 'Snapshot ready. Open Versions in the marketplace copy under this account to import it.',
-      'import-waiting': 'If you used the local development copy, prepare a snapshot from its Versions tab.',
+      exported: 'Snapshot ready. Open Overview in the marketplace copy under this account to import it.',
+      'import-waiting': 'If you used the local development copy, prepare a snapshot from its Overview tab.',
       'import-ready': 'A snapshot prepared under this account is ready. Import it to keep your original Bili version and state.',
       imported: 'Imported the Bili version, sessions, and usage from the development copy.',
     },
     migrationExport: 'Prepare snapshot',
     migrationImport: 'Import development data',
     migrationFailed: 'The migration did not complete. Please try again.',
-    newer: version => `Stable release ${version} is ready to enable.`,
-    awaitingBundle: version => 'Upstream ' + version + ' is available. Update the Cindy plugin package to switch to this engine version.',
-    updated: version => 'Bili Engine v' + version + ' is now active.',
-    ahead: latest => 'Current version is newer than the latest stable release (' + latest + ').',
-    checkFailed: 'Could not check for updates. Please try again.',
-    checkLimited: time => 'GitHub has reached its lookup limit for this network, which is shared when you use a proxy. Try again ' + (time ? 'after ' + time : 'later') + '. Your current version still works.',
-    failed: 'Operation did not complete. Please try again.',
-    reverted: 'Restored the selected local version.',
-    automaticRollback: 'The newer component failed to start or run. A working version was restored.',
-    phases: {
-      opening: 'Reading component status…',
-      exporting: 'Preparing the migration snapshot…',
-      importing: 'Verifying and importing the snapshot…',
-      validating: 'Checking component integrity…',
-      probing: 'Verifying native folding…',
-      'preparing-state': 'Saving rollback checkpoint…',
-      activating: 'Enabling new version…',
-      'rolling-back': 'Restoring selected version…',
-    },
   },
 };
 
@@ -1173,7 +1083,7 @@ async function init() {
       renderDashboard(result);
     } catch {
       dashboardError.textContent = labels.dashboardError;
-      dashboardError.hidden = refresh.hidden;
+      dashboardError.hidden = false;
     } finally {
       dashboardLoading = false;
       refresh.disabled = false;
@@ -1189,10 +1099,8 @@ async function init() {
       document.getElementById(item.getAttribute('aria-controls')).hidden = !selected;
     }
     if (focus) tab.focus();
-    refresh.hidden = tab.id === 'tab-releases';
     dashboardError.hidden = true;
-    if (!refresh.hidden) void refreshDashboard();
-    else void run(() => ask('maintenance-status', 65000));
+    void refreshDashboard();
   }
 
   for (const [index, tab] of tabs.entries()) {
@@ -1205,305 +1113,46 @@ async function init() {
       selectTab(tabs[next], true);
     });
   }
-  refresh.addEventListener('click', refreshDashboard);
+  refresh.addEventListener('click', () => {
+    void refreshDashboard();
+    if (tabs[0].getAttribute('aria-selected') === 'true') void ask('maintenance-status', 65000).catch(() => {});
+  });
   selectTab(tabs[0]);
 
-  const statusDot = document.querySelector('#status-dot');
-  const active = document.querySelector('#active-version');
-  const sourceBadge = document.querySelector('#version-source');
-  const notice = document.querySelector('#operation');
-  const progress = document.querySelector('#progress');
-  const check = document.querySelector('#check');
-  const update = document.querySelector('#update');
-  const updateDot = document.querySelector('#bundled-update-dot');
-  const updateHint = document.querySelector('#bundled-update');
-  const versionTab = document.querySelector('#tab-releases');
   const migration = document.querySelector('#migration');
   const migrationMessage = document.querySelector('#migration-message');
   const migrationAction = document.querySelector('#migration-action');
-  const versions = document.querySelector('#versions');
-  const versionCount = document.querySelector('#version-count');
-  const versionList = document.querySelector('#version-list');
-  const releaseDetails = document.querySelector('#release-details');
-  const releaseHeading = document.querySelector('#release-heading');
-  const releaseDate = document.querySelector('#release-date');
-  const releaseNotes = document.querySelector('#release-notes');
-
-  let component = null;
-  let maintenanceActive = false;
-  let migrationCommand;
-  let busy = false;
-
-  const setNotice = (text, tone = 'info') => {
-    if (!text) {
-      notice.hidden = true;
-      notice.textContent = '';
-      notice.removeAttribute('data-tone');
-      return;
-    }
-    notice.hidden = false;
-    notice.textContent = text;
-    notice.dataset.tone = tone;
-  };
-
-  const setActiveDisplay = current => {
-    if (current?.version) {
-      overviewVersion.textContent = 'Bili v' + current.version;
-      overviewVersion.hidden = false;
-      statusDot.dataset.state = 'ready';
-      active.textContent = 'v' + current.version;
-      active.classList.remove('is-placeholder');
-      sourceBadge.hidden = false;
-      sourceBadge.textContent = current.bundled ? labels.bundled : labels.local;
-    } else {
-      statusDot.dataset.state = 'error';
-      overviewVersion.hidden = true;
-      active.textContent = labels.unavailable;
-      active.classList.add('is-placeholder');
-      sourceBadge.hidden = true;
-    }
-  };
-
-  statusDot.dataset.state = 'loading';
-  active.textContent = labels.loading;
-  active.classList.add('is-placeholder');
-
-  const setButtonsDisabled = disabled => {
-    check.disabled = disabled;
-    update.disabled = disabled || update.hidden;
-    migrationAction.disabled = disabled || !migrationCommand;
-    for (const button of versionList.querySelectorAll('button')) {
-      button.disabled = disabled;
-    }
-  };
-
+  let migrationCommand, migrating = false;
   renderMaintenance = state => {
     if (!state) return;
-    component = state.component;
-    maintenanceActive = state.active;
-    progress.hidden = !state.active;
-    update.hidden = !component?.bundledUpdate;
-    updateDot.hidden = updateHint.hidden = update.hidden;
-    if (!update.hidden) {
-      const version = 'v' + component.bundledVersion;
-      update.textContent = labels.enableBundled(version);
-      updateHint.textContent = labels.bundledAvailable;
-      versionTab.setAttribute('aria-label', labels.releases + ' · ' + update.textContent);
-    } else versionTab.removeAttribute('aria-label');
-    const migrationState = state.migration;
-    migration.hidden = !labels.migration[migrationState];
-    migrationMessage.textContent = labels.migration[migrationState] ?? '';
-    migrationCommand = migrationState === 'export' ? 'export-local-state' :
-      migrationState === 'import-ready' ? 'import-local-state' : undefined;
-    migrationAction.hidden = !migrationCommand;
-    migrationAction.textContent = migrationState === 'export' ? labels.migrationExport : labels.migrationImport;
+    const {component} = state;
+    if (component?.version) {
+      overviewVersion.textContent = 'Bili v' + component.version;
+      overviewVersion.hidden = false;
+    }
     needsStatisticsUpgrade = Boolean(component?.bundledUpdate && !component.diagnostics);
     if (needsStatisticsUpgrade && globalError.textContent === labels.globalUnavailable)
       globalError.textContent = labels.statisticsUpgrade;
     if (needsStatisticsUpgrade && !nativeAvailable && nativeInfo.textContent === labels.nativeSessionsFailed)
       nativeInfo.textContent = labels.statisticsUpgrade;
-    setButtonsDisabled(busy || state.active);
-
-    if (state.active) {
-      statusDot.dataset.state = 'loading';
-      setNotice(labels.phases[state.phase] ?? labels.loading, 'info');
-      return;
-    }
-
-    setActiveDisplay(component);
-    renderVersions(state.versions ?? []);
-
-    if (state.error) {
-      setNotice(state.error === 'MIGRATION_OPERATION_FAILED' ? labels.migrationFailed : labels.failed, 'error');
-    } else if (state.phase === 'updated') {
-      setNotice(labels.updated(component.version), 'success');
-    } else if (state.phase === 'removed') {
-      setNotice(labels.removed, 'success');
-    } else if (component?.lastRollback === 'MANUAL_ROLLBACK') {
-      setNotice(labels.reverted, 'success');
-    } else if (component?.lastRollback) {
-      setNotice(labels.automaticRollback, 'warning');
-    } else {
-      setNotice('');
-    }
+    const mode = state.migration;
+    migration.hidden = !labels.migration[mode];
+    migrationCommand = mode === 'export' ? 'export-local-state' : mode === 'import-ready' ? 'import-local-state' : undefined;
+    migrationMessage.textContent = state.error === 'MIGRATION_OPERATION_FAILED' ? labels.migrationFailed : labels.migration[mode] ?? '';
+    migrationAction.hidden = !migrationCommand;
+    migrationAction.disabled = migrating || state.active;
+    migrationAction.textContent = mode === 'export' ? labels.migrationExport : labels.migrationImport;
   };
-
-  function makeButton(label, className, onClick) {
-    const element = document.createElement('button');
-    element.type = 'button';
-    element.className = className;
-    element.textContent = label;
-    element.disabled = busy;
-    element.addEventListener('click', onClick);
-    return element;
-  }
-
-  function renderVersions(items) {
-    versions.hidden = items.length === 0;
-    versionCount.textContent = String(items.length);
-
-    const duplicateVersions = new Set(
-      items
-        .filter((item, index) => item.version && items.findIndex(other => other.version === item.version) !== index)
-        .map(item => item.version)
-    );
-
-    versionList.replaceChildren(...items.map(item => {
-      const li = document.createElement('li');
-      li.className = item.active ? 'version-item is-active' : 'version-item';
-
-      const row = document.createElement('div');
-      row.className = 'version-row';
-
-      const info = document.createElement('div');
-      info.className = 'version-info';
-
-      const name = item.version ? 'v' + item.version : item.id.slice(0, 8);
-      const display = item.version && duplicateVersions.has(item.version) ? name + ' · ' + item.id.slice(0, 8) : name;
-
-      const labelEl = document.createElement('span');
-      labelEl.className = item.version ? 'version-label' : 'version-label is-damaged';
-      labelEl.textContent = display;
-
-      const badge = document.createElement('span');
-      if (item.active) {
-        badge.className = 'badge badge-success badge-live';
-        badge.textContent = labels.active;
-      } else if (!item.version) {
-        badge.className = 'badge badge-danger';
-        badge.textContent = labels.damaged;
-      } else if (item.restorable) {
-        badge.className = 'badge badge-info';
-        badge.textContent = labels.retained;
-      } else {
-        badge.className = 'badge badge-neutral';
-        badge.textContent = labels.cached;
-      }
-
-      info.append(labelEl, badge);
-
-      const actions = document.createElement('div');
-      actions.className = 'version-actions';
-
-      row.append(info, actions);
-      li.append(row);
-
-      let confirmBar = null;
-      const closeConfirm = () => {
-        confirmBar?.remove();
-        confirmBar = null;
-      };
-
-      const renderActions = () => {
-        closeConfirm();
-        actions.replaceChildren();
-        if (item.active) {
-          const hint = document.createElement('span');
-          hint.className = 'protected-hint';
-          hint.textContent = labels.protected;
-          actions.append(hint);
-          return;
-        }
-        if (item.restorable) {
-          actions.append(makeButton(labels.rollback, 'btn btn-sm btn-secondary', () =>
-            run(() => ask('rollback-component', 65000, item.id))
-          ));
-        }
-        const deleteBtn = makeButton(labels.remove, 'btn btn-sm btn-ghost-danger', () => {
-          if (confirmBar) return;
-          confirmBar = document.createElement('div');
-          confirmBar.className = 'confirm-bar';
-
-          const message = document.createElement('span');
-          message.className = 'confirm-text';
-          message.textContent = labels.confirmRemove(display, item.restorable);
-
-          const confirmActions = document.createElement('div');
-          confirmActions.className = 'confirm-actions';
-
-          const cancelBtn = makeButton(labels.cancel, 'btn btn-sm btn-secondary', () => {
-            closeConfirm();
-            deleteBtn.focus();
-          });
-          const confirmBtn = makeButton(labels.confirmDelete, 'btn btn-sm btn-danger', () =>
-            run(() => ask('remove-component', 65000, item.id))
-          );
-
-          confirmActions.append(cancelBtn, confirmBtn);
-          confirmBar.append(message, confirmActions);
-          li.append(confirmBar);
-          cancelBtn.focus();
-        });
-        actions.append(deleteBtn);
-      };
-
-      renderActions();
-      return li;
-    }));
-  }
-
-  async function run(action, { checking = false } = {}) {
-    if (busy || maintenanceActive) return;
-    busy = true;
-    setButtonsDisabled(true);
-    if (checking) check.textContent = labels.checkingBtn;
-    try {
-      await action();
-    } catch {
-      progress.hidden = true;
-      setActiveDisplay(component);
-      setNotice(labels.failed, 'error');
-    } finally {
-      busy = false;
-      check.textContent = labels.check;
-      setButtonsDisabled(maintenanceActive);
-    }
-  }
-
-  check.addEventListener('click', () => run(async () => {
-    releaseDetails.hidden = true;
-    const state = await ask('maintenance-status', 65000);
-    if (!state.ok) return;
-    progress.hidden = false;
-    setNotice('');
-    try {
-      const result = await ask('check-upstream');
-      if (result.ok && result.notes) {
-        releaseHeading.textContent = labels.latestNotes(result.tag);
-        releaseNotes.textContent = result.notes;
-        const published = Date.parse(result.publishedAt);
-        releaseDate.hidden = !Number.isFinite(published);
-        if (!releaseDate.hidden) releaseDate.textContent = date.format(published);
-        releaseDetails.hidden = false;
-      }
-      if (result.limited) {
-        setNotice(labels.checkLimited(result.retryAt && clock.format(result.retryAt)), 'info');
-      } else if (!result.ok) {
-        setNotice(labels.checkFailed, 'error');
-      } else if (result.installable) {
-        setNotice(labels.newer(result.tag), 'info');
-      } else if (result.tag === 'v' + component?.version) {
-        setNotice(labels.current(result.tag), 'success');
-      } else if (result.updateAvailable) {
-        setNotice(labels.awaitingBundle(result.tag), 'info');
-      } else {
-        setNotice(labels.ahead(result.tag), 'info');
-      }
-    } catch {
-      setNotice(labels.checkFailed, 'error');
-    } finally {
-      progress.hidden = true;
-    }
-  }, { checking: true }));
-
-  update.addEventListener('click', () => {
-    if (component?.bundledUpdate) void run(() => ask('update-component', 65000, 'v' + component.bundledVersion));
+  migrationAction.addEventListener('click', async () => {
+    if (!migrationCommand || migrationAction.disabled) return;
+    migrationAction.disabled = migrating = true;
+    const result = await ask(migrationCommand, 65000).catch(() => null);
+    migrating = false;
+    migrationAction.disabled = false;
+    if (!result?.ok) migrationMessage.textContent = labels.migrationFailed;
+    else void refreshDashboard();
   });
-  migrationAction.addEventListener('click', () => {
-    if (migrationCommand) void run(() => ask(migrationCommand, 65000));
-  });
-
-  void run(() => ask('maintenance-status', 65000));
+  void ask('maintenance-status', 65000).catch(() => {});
 }
 
 void init();

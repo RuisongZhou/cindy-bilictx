@@ -26,14 +26,6 @@
           </svg>
           <span data-label="logs"></span>
         </button>
-        <button class="tab" id="tab-releases" type="button" role="tab" aria-controls="releases" aria-selected="false" tabindex="-1">
-          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M8 2.2 13 5v6l-5 2.8L3 11V5l5-2.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
-            <path d="M8 8v5.8M8 8l5-3M8 8 3 5" stroke="currentColor" stroke-width="1.2" opacity="0.7"/>
-          </svg>
-          <span data-label="releases"></span>
-          <span id="bundled-update-dot" class="tab-indicator" aria-hidden="true" hidden></span>
-        </button>
       </div>
       <button id="refresh" class="btn btn-secondary btn-refresh" type="button">
         <svg class="btn-icon refresh-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -82,8 +74,8 @@
         <p id="measured-status" class="footnote" role="status"></p>
       </section>
       <details id="diagnostics" class="card diagnostics">
-        <summary class="versions-summary">
-          <span class="versions-summary-left">
+        <summary class="section-summary">
+          <span class="section-summary-left">
             <span data-label="activityTitle"></span>
             <span id="activity-summary" class="summary-note"></span>
           </span>
@@ -101,6 +93,16 @@
         <ul id="protocol-list" class="protocol-list"></ul>
         <p id="protocol-empty" class="empty-hint" data-label="protocolEmpty" hidden></p>
         <p class="footnote" data-label="runtimeScope"></p>
+      </details>
+      <details id="migration" class="card" hidden>
+        <summary class="section-summary">
+          <span data-label="migrationTitle"></span>
+          <span class="chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="migration-row">
+          <p id="migration-message" class="info-hint" role="status"></p>
+          <button id="migration-action" type="button" class="btn btn-secondary" hidden></button>
+        </div>
       </details>
     </section>
 
@@ -159,62 +161,6 @@
       <div id="event-card" class="card log-card" hidden>
         <ol id="event-list" class="event-list"></ol>
       </div>
-    </section>
-
-    <section id="releases" class="card engine-card" role="tabpanel" aria-labelledby="tab-releases" tabindex="0" hidden>
-      <div class="engine-hero">
-        <div class="engine-header">
-          <div class="engine-meta">
-            <h3 id="engine-title" class="card-title" data-label="title"></h3>
-            <div class="version-readout">
-              <span id="status-dot" class="status-dot" data-state="loading" aria-hidden="true"></span>
-              <span id="active-version" class="version-code" role="status"></span>
-              <span id="version-source" class="badge badge-neutral" hidden></span>
-            </div>
-          </div>
-          <div class="header-actions">
-            <button id="check" type="button" class="btn btn-secondary" data-label="check" disabled></button>
-            <button id="update" type="button" class="btn btn-update" hidden disabled></button>
-          </div>
-        </div>
-
-        <div id="progress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" hidden>
-          <span class="progress-bar"></span>
-        </div>
-      </div>
-
-      <div id="operation" class="notice" role="status" aria-live="polite" hidden></div>
-      <p id="bundled-update" class="notice" data-tone="info" role="status" hidden></p>
-
-      <section id="migration" class="migration" aria-labelledby="migration-title" hidden>
-        <h4 id="migration-title" class="card-title" data-label="migrationTitle"></h4>
-        <div class="migration-row">
-          <p id="migration-message" class="info-hint" role="status"></p>
-          <button id="migration-action" type="button" class="btn btn-secondary" hidden></button>
-        </div>
-      </section>
-
-      <details id="release-details" class="versions-drawer" hidden>
-        <summary class="versions-summary">
-          <span class="versions-summary-left">
-            <span id="release-heading"></span>
-            <span id="release-date" class="badge badge-neutral" hidden></span>
-          </span>
-          <span class="chevron" aria-hidden="true"></span>
-        </summary>
-        <pre id="release-notes" class="release-notes"></pre>
-      </details>
-
-      <details id="versions" class="versions-drawer" open hidden>
-        <summary class="versions-summary">
-          <span class="versions-summary-left">
-            <span data-label="localVersions"></span>
-            <span id="version-count" class="count-pill"></span>
-          </span>
-          <span class="chevron" aria-hidden="true"></span>
-        </summary>
-        <ul id="version-list" class="version-list"></ul>
-      </details>
     </section>
 
   </main>

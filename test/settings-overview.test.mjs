@@ -26,7 +26,7 @@ async function openSettings(locale, overview, usage, session, dashboard, replies
   };
   const document = {
     documentElement: {}, createElement: element, querySelector: find, getElementById: find,
-    querySelectorAll: selector => selector === '[role="tab"]' ? ['tab-overview','tab-sessions','tab-logs','tab-releases'].map(find) : [],
+    querySelectorAll: selector => selector === '[role="tab"]' ? ['tab-overview','tab-sessions','tab-logs'].map(find) : [],
   };
   class BroadcastChannel {
     postMessage({type,reqId}) {
@@ -138,19 +138,26 @@ test('setup steps replace the zeros only until Bili has seen a chat',async()=>{
   assert.deepEqual(panes(await open({received:0,stages:{},historyAvailable:false})),[true,false,false,false]);
 });
 
-for (const [locale, limited, plain] of [['zh-CN',/查询次数暂时用完.*在 .+ 后重试/,/无法检查更新/],['en',/lookup limit.*after .+\./,/Could not check/]]) {
-  test(locale+' update check explains a used-up GitHub allowance',async()=>{
-    const answer = {ok:false,limited:true,retryAt:1_798_006_770_000};
-    const find = await openSettings(locale,null,null,null,null,{'check-upstream':answer});
-    await tick();
-    find('#check').click();
-    for (let i=0;i<10;i++) await tick();
-    assert.match(find('#operation').textContent,limited);
-    assert.equal(find('#operation').dataset.tone,'info');
-    delete answer.limited;
-    find('#check').click();
-    for (let i=0;i<10;i++) await tick();
-    assert.match(find('#operation').textContent,plain);
+test('settings have three tabs and no GitHub version lookup permission',()=>{
+  const html=fs.readFileSync(new URL('../plugin/settings.html',import.meta.url),'utf8');
+  const manifest=JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json',import.meta.url),'utf8'));
+  assert.deepEqual([...html.matchAll(/role="tab" aria-controls="([^"]+)"/g)].map(match=>match[1]),['overview','sessions','logs']);
+  assert.doesNotMatch(html+script,/tab-releases|check-upstream|release-notes|bundled-update/);
+  assert.ok(!manifest.network);
+  assert.match(html.slice(html.indexOf('id="overview"'),html.indexOf('id="sessions"')), /id="migration-action"/);
+});
+
+for(const [locale,mode,command,after] of [['zh-CN','export','export-local-state','exported'],['en','import-ready','import-local-state','imported']]) {
+  test(locale+' overview keeps the migration action available',async()=>{
+    const reply=migration=>({type:'maintenance-state',ok:true,maintenance:{migration,active:false}});
+    const find=await openSettings(locale,{},null,null,{}, {'maintenance-status':reply(mode),[command]:reply(after)});
+    assert.equal(find('#migration').hidden,false);
+    const button=find('#migration-action');
+    assert.equal(button.hidden,false);
+    assert.match(button.textContent,/准备迁移快照|Import development data/);
+    await button.click();
+    assert.equal(button.hidden,true);
+    assert.match(find('#migration-message').textContent,/快照已就绪.*总览|Imported/);
   });
 }
 

@@ -263,8 +263,7 @@ test('a declined release stays off across plugin updates and fresh installs use 
   const ownerKey=randomUUID();
   const env=f.env;
   let worker=startWorker(env,{entry:f.entry,timeoutMs:15000});
-  let releaseTag='v0.1.219';
-  const hostFor=()=>createHost({worker,kv:{_nativeOwnerKey:ownerKey},latestRelease:()=>({tag_name:releaseTag})});
+  const hostFor=()=>createHost({worker,kv:{_nativeOwnerKey:ownerKey}});
   try {
     const original=await worker.request('runtime/open',{ownerKey});
     assert.equal(original.result.component.version,'0.1.216');
@@ -326,16 +325,10 @@ test('a declined release stays off across plugin updates and fresh installs use 
     await worker.request('component/remove',{id:staleId});
     assert(fs.existsSync(checkpointPath),'component cache cleanup must leave state directories alone');
     assert(!host.nodeCalls.some(value=>value.method.startsWith('bridge/')));
-    const future=(await host.fromSettings({type:'check-upstream',reqId:'check-future'})).at(-1);
-    assert(future.updateAvailable);
-    assert.equal(future.installable,false);
-    const unavailable=(await host.fromSettings({type:'update-component',reqId:'update-future',id:releaseTag})).at(-1);
+    const unavailable=(await host.fromSettings({type:'update-component',reqId:'update-future',id:'v0.1.219'})).at(-1);
     assert.equal(unavailable.ok,false);
     assert.equal(unavailable.maintenance.component.version,'0.1.216');
 
-    releaseTag='v0.1.218';
-    const check=(await host.fromSettings({type:'check-upstream',reqId:'check-bundled'})).at(-1);
-    assert(check.installable);
     assert.equal((await worker.request('component/status',{})).result.version,'0.1.216');
     // A verified local copy of the target release takes priority over the bundle.
     const manifestCopy=JSON.parse(fs.readFileSync(path.join(f.current,'component.json'),'utf8'));
@@ -347,15 +340,12 @@ test('a declined release stays off across plugin updates and fresh installs use 
     fs.cpSync(f.current,cachedRelease,{recursive:true});
     fs.writeFileSync(path.join(cachedRelease,'engine.cjs'),bytes);
     fs.writeFileSync(path.join(cachedRelease,'component.json'),cachedManifest);
-    const applied=(await host.fromSettings({type:'update-component',reqId:'update-bundled',id:check.tag})).at(-1);
+    const applied=(await host.fromSettings({type:'update-component',reqId:'update-bundled',id:'v0.1.218'})).at(-1);
     assert(applied.ok);
     assert.equal(applied.maintenance.phase,'updated');
     const installed=applied.maintenance.component;
     assert.equal(installed.version,'0.1.218');
     assert.equal(installed.componentId,cachedId);
-    const current=(await host.fromSettings({type:'check-upstream',reqId:'check-current'})).at(-1);
-    assert.equal(current.updateAvailable,false);
-    assert.equal(current.installable,false);
     const listed=(await host.fromSettings({type:'maintenance-status',reqId:'list-versions'})).at(-1);
     assert.deepEqual(listed.maintenance.versions.map(({version,active,restorable})=>({version,active,restorable})),[
       {version:'0.1.218',active:true,restorable:false},
