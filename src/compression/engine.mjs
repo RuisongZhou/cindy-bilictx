@@ -102,7 +102,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
   }
 
-  function prepare({ requestId, scope, handoff, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '', selection = '', codex = false }) {
+  function prepare({ requestId, scope, handoff, externalized = false, chat = {}, request, format, sdk = false, guide, pending, submissions, noticeTier, compaction = false, trusted, route = '', selection = '', codex = false }) {
     const started = performance.now();
     const decoded = decode(request, { format, sdk });
     const receipt = describe(decoded);
@@ -120,10 +120,24 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     // Even an appended checkpoint ends the generation. No submission may
     // cross it, even if the server retained every item of the previous input.
     if (session && boundary >= 0 && decoded.units[session.units - 1].item < boundary) session = undefined;
-    // Only a complete prefix match can select a submitted batch. Never report
-    // another history's refusal here. consume still checks revision and route.
-    if (submissions) pending = session && submissions.find(batch => batch.binding === session.binding);
     const policy = resolvePolicy(settings, { trusted, maxOutput: decoded.maxOutput });
+    // A screenshot can disappear again. Accept only the exact shorter request
+    // confirmed before externalization, with the very same set of folds. A
+    // shared prefix alone never authorizes a rewind or a submitted summary.
+    let rewind = false;
+    if (!session && !externalized && !compaction && !isCodex && !handoff && policy.injectTool) {
+      const last = store.current(scope), anchor = last?.offer.beforeLarge;
+      if (anchor && last.units > decoded.units.length && anchor.units === decoded.units.length &&
+          anchor.digest === digests.at(-1) && anchor.selection === selection && last.route === route &&
+          last.policy === policy.version && !last.offer.codex && last.nextBlock === anchor.nextBlock &&
+          decoded.units.every((unit, i) => unit.print === last.known[i].print) &&
+          last.blocks.every(block => block.covered.every(([, end]) => end <= anchor.units))) {
+        rewind = true;
+        session = { ...last, units:anchor.units, digest:anchor.digest, offer:{}, usage:undefined, cadence:freshCadence() };
+      }
+    }
+    if (rewind) pending = undefined;
+    else if (submissions) pending = session && submissions.find(batch => batch.binding === session.binding);
     const history = analyse(decoded.units, session?.known);
     // What an earlier notice leaves behind is only good for the same route,
     // settings and choice of engine, on top of the same complete history.
@@ -233,8 +247,12 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     const outstanding = unpaid(session);
     const cost = !inherited && created.length ? { request: requestId, replay: (outstanding?.replay ?? 0) + suffixTokens(history.units, plain.hidden, created),
       summaries: (outstanding?.summaries ?? 0) + created.reduce((sum, block) => sum + block.summaryTokens, 0) } : outstanding;
+    const beforeLarge = externalized && standing && !created.length && !isCodex && !session.offer.codex &&
+      session.route === route && session.policy === policy.version && session.offer.selection === selection
+      ? session.offer.beforeLarge ?? (!session.offer.externalized && session.units < history.units.length
+        ? { units:session.units, digest:session.digest, nextBlock:session.nextBlock, selection } : undefined) : undefined;
     drafts.set(requestId, {
-      requestId, scope, binding, handoff:!!handoff, base: session?.revision ?? 0, expires: at + draftLife, blocks, known, created, status: outcome?.status,
+      requestId, scope, binding, rewind, handoff:!!handoff, base: session?.revision ?? 0, expires: at + draftLife, blocks, known, created, status: outcome?.status,
       consumed: created.flatMap(block => block.children), messages: history.units.slice(session?.units ?? 0),
       originals: history.units.filter(entry => covered.has(entry.seq)).map(entry => ({ seq: entry.seq, text: entry.text,
         raw: entry.kind === 'reasoning' ? JSON.stringify(entry.raw) : undefined })),
@@ -242,7 +260,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       session: {
         binding, scope, generation, revision: (session?.revision ?? 0) + 1, units: history.units.length, digest: digests.at(-1),
         nextBlock: (session?.nextBlock ?? 1) + created.length, confirmed: digest(requestId + token), format: decoded.format, policy: policy.version, route, cadence,
-        offer: { nudged, codex: codexState, renewal: nudged && !lookup ? { tier: decision.tier, selection, resumed: resumed || undefined } : undefined, recovery,
+        offer: { nudged, selection, externalized, beforeLarge, codex: codexState, renewal: nudged && !lookup ? { tier: decision.tier, selection, resumed: resumed || undefined } : undefined, recovery,
           ranges: offered.map(({ tier, startRef, endRef, first, last }) => ({ tier, startRef, endRef, first, last })) },
         last: { request: requestId, estimate: sent.tokens, avoided: active.reduce((sum, block) => sum + block.originalTokens - block.carrierTokens, 0), cost },
         usage: session?.route === route ? session.usage : undefined, economics: session?.economics, context,

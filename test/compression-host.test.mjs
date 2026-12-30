@@ -8,7 +8,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createHost, payloadEvent, root, startWorker } from './harness.mjs';
-import { asks, constraint, entry, filler, formats, gatewayName, growth, interruptedNotice, itemsOf, logChat, logEntries, loginChat, loginSummary, opening, result, call as toolCall, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
+import { image, asks, constraint, entry, filler, formats, gatewayName, growth, interruptedNotice, itemsOf, logChat, logEntries, loginChat, loginSummary, opening, result, call as toolCall, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
 
 const tuning = { turnAligned: true };
 const biliTuning = { nudgeGrowthTokens: 1000, preserveRecentMessages: 2, preserveRecentTokens: 200, minCompressRangeChars: 1000, messageTimestamps: false };
@@ -267,6 +267,7 @@ test('C09 a storage fault passes the request through once and returns only that 
   // One request it cannot read says nothing about the engine.
   assert.equal((await healthy.send({ ...toRequest('responses', loginChat), input: [{ type: 'compaction_trigger' }] })).action, 'allow');
   assert.equal((await healthy.send(loginChat)).reply.engine, 'local');
+  await state.dashboard(); // Flush the activity checkpoint before testing a cold restart.
   await state.worker.stop();
   const directory = path.join(state.account, 'local/v1');
   fs.renameSync(directory, directory + '-away');
@@ -423,7 +424,7 @@ test('an account keeps its local folds when it moves to the marketplace copy', a
   assert(packages.length && packages.every(name => !name.includes('components')));
 });
 
-test('large chats travel as changes, and one that cannot is passed through', async t => {
+test('large chats use patches and oversized changes travel in pages', async t => {
   const state = fixture(t); await state.start();
   const chat = state.chat('responses');
   // Three bytes per character: the whole request would not fit in one answer.
@@ -435,8 +436,8 @@ test('large chats travel as changes, and one that cannot is passed through', asy
   assert(Buffer.byteLength(JSON.stringify(sent)) > 1_100_000 && Buffer.byteLength(JSON.stringify(reply.patch)) < 200_000);
   assert.deepEqual(sent.tools, toRequest('responses', large).tools);
   const pasted = [user('记录'.repeat(200000)), say('ok'), user('Latest'), ...tailSteps];
-  assert.equal((await chat.send(pasted)).action, 'allow');
-  assert.equal((await state.dashboard()).stats.lastReason, 'oversized');
+  assert.equal(count((await chat.send(pasted)).sent, '记录'.repeat(200000)), 1);
+  assert(state.host.nodeCalls.some(call => call.method === 'bridge/download'));
   assert.equal((await chat.send(large)).action, 'transform');
 });
 
@@ -1494,4 +1495,221 @@ test('Handoff on an existing companion uses its saved activity after restart and
   assert.equal(count(result.sent,loginSummary),1);
   assert.equal(count(result.sent,'ERR_A_4711'),0);
   assert.equal(saved(state).blocks.length,1);
+});
+
+function synthetic() {
+  const originals = new Map();
+  let serial = 0;
+  return {
+    originals,
+    compact(request) {
+      const retained = [];
+      const body = JSON.parse(JSON.stringify(request, (_, value) => {
+        if (typeof value !== 'string' || value.length <= 4000) return value;
+        const token = (++serial).toString(16).padStart(16,'0');
+        originals.set(token,value);
+        retained.push({ token, chars:value.length, preview:value.slice(0,2000) });
+        return '__cindy_retained__:' + token;
+      }));
+      return { request:body, retained };
+    },
+    async chatHistory(scope, op, args) {
+      if(scope !== 'lifecycle' || op !== 'original') return {isError:true};
+      const { token, offset, limit } = args, original = originals.get(token) ?? '';
+      const text = original.slice(offset,offset+limit), end = offset + text.length;
+      return {content:[{text:JSON.stringify({ok:true,text,chars:original.length,nextOffset:end < original.length ? end : null})}]};
+    },
+  };
+}
+
+async function largeEvent(state, sim, chat, raw, mutate = () => {}) {
+  const event = payloadEvent(chat.id,raw,{deadlineMs:5000});
+  Object.assign(event.data,sim.compact(raw));
+  mutate(event);
+  const start = performance.now();
+  const verdicts = await state.host.emit(event);
+  assert.equal(verdicts.length,1);
+  const {action,request:sent} = verdicts[0];
+  const ms = Math.round(performance.now()-start);
+  assert(!JSON.stringify(sent ?? {}).includes('__cindy_retained__:'));
+  return {action,sent,ms,reply:state.host.nodeReplies.findLast(item => item.method === 'bridge/prepare')?.reply.result};
+}
+
+function withShot(format, steps, data) {
+  const raw = toRequest(format,[...steps,image()]);
+  return JSON.parse(JSON.stringify(raw).replace('iVBORw0KGgo=',data));
+}
+
+for (const [index,format] of formats.entries()) test('W05 restored history and rotated handles, '+format, async t => {
+  const sim = synthetic(), state = fixture(t,sim); await state.start();
+  const chat = state.chat(format);
+  await local(chat); await chat.send(loginChat);
+  assert.equal((await chat.submit([loginEntry(format)])).status,'pending');
+  const steps = grow(loginChat);
+  const short = await chat.send(steps);
+  assert.equal(count(short.sent,'[Folded section b1'),1);
+  const data = 'A'.repeat([1100000,2000000,3000000,4100000][index]);
+  const raw = withShot(format,steps,data);
+  const bytes = JSON.stringify(raw).length;
+  const big = await largeEvent(state,sim,chat,raw);
+  t.diagnostic(format+' '+bytes+' JSON chars, '+big.ms+' ms');
+  assert.equal(big.action,'transform');
+  assert.equal(count(big.sent,data),1);
+  assert.equal(count(big.sent,'[Folded section b1'),1);
+  assert.equal(count(big.sent,'ERR_A_4711'),0);
+  assert.equal(count((await chat.send(steps)).sent,'[Folded section b1'),1);
+  assert.equal(count((await largeEvent(state,sim,chat,raw)).sent,'[Folded section b1'),1);
+  const other = state.chat(format,'other-'+format);
+  await local(other);
+  assert.equal(count((await largeEvent(state,sim,other,raw)).sent,'[Folded section b1'),0);
+  const edit = JSON.parse(JSON.stringify(raw).replace(/(ERR_A_4711.{3000})./,'$1!'));
+  assert(JSON.stringify(edit) !== JSON.stringify(raw));
+  assert.equal(count((await largeEvent(state,sim,chat,edit)).sent,'[Folded section b1'),0);
+});
+
+test('W05 notice and accepted summary with retained screenshot, signed exchange and cache boundary', async t => {
+  const sim = synthetic(), state = fixture(t,sim); await state.start();
+  const chat = state.chat(); await local(chat,opening); await chat.send(opening);
+  const steps = [opening[0],loginChat[1],logChat[1],{...logChat[2],picture:true},...logChat.slice(3)];
+  const raw = toRequest('anthropic',steps);
+  const parts = raw.messages.flatMap(message => message.content);
+  parts.find(part => part.type === 'tool_result').content[1].source.data = 'B'.repeat(1200000);
+  parts.at(-1).cache_control = {type:'ephemeral'};
+  const first = await largeEvent(state,sim,chat,raw);
+  assert.equal(count(first.sent,'[Context notice,'),1);
+  assert.equal(count(first.sent,'sig:先看日志'),1);
+  assert.equal((await chat.submit(logEntries(first.reply,'W05'))).status,'pending');
+  const next = await largeEvent(state,sim,chat,raw);
+  assert.equal(count(next.sent,'[Folded section b1'),1);
+  for(const key of ['sig:先看日志','B'.repeat(1024),'tool_use_id','OLD_LOG_6120']) assert.equal(count(next.sent,key),0,key.slice(0,20));
+  assert.equal(count(next.sent,'ephemeral'),1);
+  const restored = await chat.call('decompress',{blockId:'b1',find:'Tool image unavailable'});
+  assert.match(restored.text,/Tool image unavailable/);
+  assert.match((await chat.call('decompress',{blockId:'b1',find:'OLD_LOG_6120'})).text,/OLD_LOG_6120/);
+  const changed = JSON.parse(JSON.stringify(raw).replace(/B{3001}/,'B'.repeat(3000)+'C'));
+  assert.equal(count((await largeEvent(state,sim,chat,changed)).sent,'[Folded section b1'),0);
+});
+
+test('W05 refuse incomplete content, stale tokens, reserved literals, timeout and real overflow before prepare', async t => {
+  const sim = synthetic(), state = fixture(t,sim); await state.start();
+  const chat = state.chat(); await local(chat); await chat.send(loginChat);
+  const raw = withShot('anthropic',loginChat,'A'.repeat(1100000));
+  const before = state.host.nodeCalls.filter(c=>c.method==='bridge/prepare').length;
+  for (const [reason,mutate] of [
+    ['retained',()=>sim.originals.clear()],
+    ['retained',e=>e.data.retained[0].chars++],
+    ['retained',e=>e.data.retained[0].preview='changed'],
+    ['retained',e=>e.data.retained.pop()],
+    ['retained',e=>e.data.request.system='__cindy_retained__:ffffffffffffffff'],
+    ['oversized',e=>e.data.retained.at(-1).chars=4194305],
+    ['deadline',e=>e.deadline=Date.now()+5],
+  ]) {
+    assert.equal((await largeEvent(state,sim,chat,raw,mutate)).action,'allow');
+    assert.equal((await state.dashboard()).stats.lastReason,reason);
+  }
+  assert.equal(state.host.nodeCalls.filter(c=>c.method==='bridge/prepare').length,before);
+  assert.equal((await chat.submit([loginEntry('anthropic')])).status,'unavailable');
+  const medium = withShot('anthropic',loginChat,'A'.repeat(940000));
+  assert.equal((await chat.send(medium)).action,'transform');
+  assert.equal((await chat.send({...medium,system:'X'.repeat(4194304)})).action,'allow');
+  assert.equal((await state.dashboard()).stats.lastReason,'oversized');
+});
+
+test('W05 native Bili returns the original inline image via bounded worker pages', async t => {
+  const sim = synthetic(), state = fixture(t,sim); await state.start();
+  const chat = state.chat(), data = 'C'.repeat(1120000);
+  await chat.send(loginChat);
+  const big = await largeEvent(state,sim,chat,withShot('anthropic',grow(loginChat),data));
+  assert.equal(big.action,'transform');
+  assert.equal(count(big.sent,data),1);
+  assert(state.host.nodeCalls.some(call => call.method === 'bridge/download'));
+  assert.equal((await chat.submit([loginEntry('anthropic')])).status,'pending');
+});
+
+test('W05 previously folded native history survives a retained request and remains readable', async t => {
+  const sim = synthetic(), state = fixture(t,{...sim,config:handoffTuning});
+  const {chat} = await foldedBili(state);
+  const big = await largeEvent(state,sim,chat,withShot('anthropic',grow(loginChat,2),'D'.repeat(1150000)));
+  assert.equal(big.action,'transform');
+  assert.equal(count(big.sent,'ERR_A_4711'),0);
+  assert.equal(count(big.sent,loginSummary),1);
+  assert.match((await chat.call('decompress',{blockId:'b1',find:'ERR_A_4711'})).text,/ERR_A_4711/);
+});
+
+test('W05 exact prior view only, no stale summary or edited short history after restart', async t => {
+  const sim = synthetic(), state = fixture(t,sim); await state.start();
+  const chat = state.chat(); await local(chat); await chat.send(loginChat);
+  await chat.submit([loginEntry('anthropic')]);
+  const steps = grow(loginChat), raw = withShot('anthropic',steps,'E'.repeat(1080000));
+  await chat.send(steps);
+  await largeEvent(state,sim,chat,raw);
+  await state.start();
+  const exact = await chat.send(steps);
+  assert.equal(exact.reply.blocks,1);
+  assert.match((await chat.call('decompress',{blockId:'b1',find:'ERR_A_4711'})).text,/ERR_A_4711/);
+  await largeEvent(state,sim,chat,raw);
+  assert.equal((await chat.submit([loginEntry('anthropic','UNTRUSTED_PENDING')])).status,'pending');
+  const changed = await chat.send(steps.with(-1,user('changed tail')));
+  assert.equal(changed.reply.blocks,0);
+  assert.equal(count(changed.sent,'UNTRUSTED_PENDING'),0);
+  assert.equal(count(changed.sent,'ERR_A_4711'),1);
+});
+
+test('W05 output overhead over the limit cancels local draft and large input survives page splits', async t => {
+  const sim = synthetic(), state = fixture(t,sim); await state.start();
+  const chat = state.chat(); await local(chat); await chat.send(loginChat);
+  const raw = withShot('anthropic',loginChat,'A');
+  const source = raw.messages.at(-1).content.at(-1).source;
+  source.data = 'A'.repeat(4194305-JSON.stringify(raw).length);
+  assert.equal(JSON.stringify(raw).length,4194304);
+  assert.equal((await largeEvent(state,sim,chat,raw)).action,'allow');
+  assert.equal((await state.dashboard()).stats.lastReason,'oversized');
+  const text = 'X'.repeat(19999)+'🌍'+('"\n\\'.repeat(1000));
+  raw.system = text;
+  source.data = source.data.slice(0,1200000);
+  const {sent} = await largeEvent(state,sim,chat,raw);
+  assert.equal(sent.system[0].text,text);
+  assert.equal(count(sent,source.data),1);
+});
+
+test('W05 mid-read timeout and target revocation never prepare or post a late verdict', async t => {
+  const sim = synthetic();
+  let revoked = false, slow = true, reads = 0;
+  const state = fixture(t,{
+    target: id => revoked ? undefined : {kind:'task',id},
+    async chatHistory(...args) {
+      if (args[0] === 'lifecycle') {
+        reads++;
+        if (slow) await wait(130);
+        else revoked = true;
+      }
+      return sim.chatHistory(...args);
+    },
+  });
+  await state.start();
+  const chat = state.chat(), raw = withShot('anthropic',loginChat,'G'.repeat(1200000));
+  const timeout = await largeEvent(state,sim,chat,raw,e=>e.deadline=Date.now()+100);
+  assert.equal(timeout.action,'allow');
+  await wait(150);
+  assert(reads>0 && reads<=6);
+  assert.equal(state.host.verdicts.filter(v=>v.type==='event-verdict').length,1);
+  assert.equal((await state.dashboard()).stats.lastReason,'deadline');
+  slow = false;
+  assert.equal((await largeEvent(state,sim,chat,raw)).action,'allow');
+  assert.equal((await state.dashboard()).stats.lastReason,'retained');
+  assert(!state.host.nodeCalls.some(c=>c.method.startsWith('bridge/')));
+});
+
+test('W05 queued short-view summary can commit on first retained turn at a one-second deadline', async t => {
+  const sim = synthetic(), state = fixture(t,sim); await state.start();
+  const chat = state.chat(); await local(chat); await chat.send(loginChat);
+  assert.equal((await chat.submit([loginEntry('anthropic')])).status,'pending');
+  const raw = withShot('anthropic',grow(loginChat),'Q'.repeat(1400000));
+  const big = await largeEvent(state,sim,chat,raw,e=>e.deadline=Date.now()+1000);
+  assert.equal(big.action,'transform');
+  assert.equal(count(big.sent,'[Folded section b1'),1);
+  assert.equal(count(big.sent,'ERR_A_4711'),0);
+  assert.equal(count(big.sent,'Q'.repeat(1400000)),1);
+  assert.match((await chat.call('decompress',{blockId:'b1',find:'ERR_A_4711'})).text,/ERR_A_4711/);
+  assert(!JSON.stringify(saved(state)).includes('__cindy_retained__:'));
 });

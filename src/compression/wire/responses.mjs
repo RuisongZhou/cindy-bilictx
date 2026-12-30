@@ -1,4 +1,4 @@
-import { unit, json, plainText, unsupported } from './shared.mjs';
+import { unit, resultContent, json, plainText, unsupported } from './shared.mjs';
 
 const textTypes = new Set(['input_text', 'output_text', 'text']);
 const calls = new Map([['function_call', 'arguments'], ['custom_tool_call', 'input'], ['local_shell_call', 'action'],
@@ -34,8 +34,8 @@ function decodeItem(entry, item, units) {
   if (calls.has(type) && entry.call_id) return units.push(unit(item, -1, 'assistant', 'call', json(entry[calls.get(type)]), entry,
     { callId: entry.call_id, name: entry.name ?? type }));
   if (isResult(type) && entry.call_id) {
-    const { text, other } = plainText(entry.output, textTypes);
-    return units.push(unit(item, -1, 'tool', 'result', text, entry, { callId: entry.call_id, media: other === 'media', fixed: other }));
+    const { text, other, media } = resultContent(entry.output, textTypes, 'responses');
+    return units.push(unit(item, -1, 'tool', 'result', text, entry, { callId: entry.call_id, media: media || other === 'media', fixed: other }));
   }
   // Tool catalogs, hosted calls and anything unknown stay exactly as sent.
   // Two configuration updates in a row are rejected.

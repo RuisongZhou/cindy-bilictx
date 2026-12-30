@@ -813,7 +813,7 @@ function recordRequest(sessionId, target, request, result, state) {
     id: sessionId,
     label: typeof target.label === 'string' ? target.label.slice(0, 96) : undefined,
     kind: target.kind,
-    model: typeof request?.model === 'string' ? request.model.slice(0, 96) : undefined,
+    model: typeof request?.model === 'string' && !reservedHandle.test(request.model) ? request.model.slice(0, 96) : undefined,
     format: result?.receipt.format,
     requests: (previous?.requests ?? 0) + 1,
     at: Date.now(),
@@ -1628,6 +1628,85 @@ async function recentCompanions() {
 
 // The local engine answers with what changed. Everything else is the request
 // that Cindy delivered.
+const requestLimit = 4_194_304;
+const reservedHandle = /__cindy_retained__:[a-f0-9]{16}/;
+
+// Handles are capabilities from this event, never content IDs. Reconstruct the
+// exact input before routing, hashing, counting or writing anything to disk.
+async function completeRequest(data, wait, deadline) {
+  const { request, retained = [] } = data;
+  const invalid = () => { throw Error('retained'); };
+  if (!Array.isArray(retained)) invalid();
+  const fields = new Map();
+  for (const field of retained) {
+    const { token, chars, preview } = field ?? {};
+    if (typeof token !== 'string' || !/^[a-f0-9]{16}$/.test(token) || fields.has(token) ||
+        !Number.isSafeInteger(chars) || chars <= 256 || typeof preview !== 'string' || preview.length > Math.min(chars, 2000)) invalid();
+    fields.set(token, { chars, preview, uses: 0, pages: [] });
+  }
+  const body = JSON.stringify(request);
+  if (!body || body.length > requestLimit) throw Error('oversized');
+  if (!fields.size && !reservedHandle.test(body)) return { request, serialized: body };
+  let length = body.length;
+  JSON.stringify(request, (key, value) => {
+    if (reservedHandle.test(key)) invalid();
+    if (typeof value === 'string' && reservedHandle.test(value)) {
+      const field = fields.get(value.slice(-16));
+      if (!field || value !== '__cindy_retained__:' + value.slice(-16)) invalid();
+      length += field.chars - value.length;
+      if (length > requestLimit) throw Error('oversized');
+      field.uses++;
+    }
+    return value;
+  });
+  const jobs = [];
+  for (const [token, field] of fields) {
+    if (!field.uses) invalid();
+    for (let offset = 0; offset < field.chars; offset += 20000) jobs.push({token, field, offset});
+  }
+  // Keep the number of outstanding host calls bounded. A failed page stops
+  // the other readers too, even when the host replies after the hook expires.
+  let next = 0, stopped = false;
+  async function reader() {
+    while (!stopped && next < jobs.length) {
+      if (Date.now()+40 >= deadline) throw Error('Deadline');
+      const { token, field, offset } = jobs[next++];
+      const reply = await wait(cindy.host.call('lifecycle','original',{ token, offset, limit:20000 }));
+      if (reply.isError) invalid();
+      const page = JSON.parse(reply.content[0].text);
+      const end = Math.min(offset + 20000, field.chars);
+      if (page.ok !== true || page.chars !== field.chars || typeof page.text !== 'string' ||
+          page.text.length !== end-offset || page.nextOffset !== (end === field.chars ? null : end)) invalid();
+      field.pages[offset/20000] = page.text;
+    }
+  }
+  try { await Promise.all(Array.from({length: Math.min(6, jobs.length)}, reader)); }
+  catch (error) { if (error?.message === 'Deadline') throw error; invalid(); }
+  finally { stopped = true; }
+  for (const field of fields.values()) {
+    field.text = field.pages.join('');
+    if (!field.text.startsWith(field.preview) || reservedHandle.test(field.text)) invalid();
+    length += (JSON.stringify(field.text).length - 2 - field.chars) * field.uses;
+    if (length > requestLimit) throw Error('oversized');
+  }
+  const serialized = JSON.stringify(request, (_, value) => typeof value === 'string' && reservedHandle.test(value)
+    ? fields.get(value.slice(-16)).text : value);
+  return { request: JSON.parse(serialized), serialized };
+}
+
+async function preparedReply(id, wait, deadline) {
+  const reply = await wait(rpc('bridge/prepare',{id}));
+  if (!reply.paged) return reply;
+  let text = '';
+  while (text.length < reply.paged) {
+    if (Date.now()+40 >= deadline) throw Error('Deadline');
+    const part = await wait(rpc('bridge/download',{id,offset:text.length}));
+    if (typeof part !== 'string' || !part.length || text.length + part.length > reply.paged) throw Error('Invalid page');
+    text += part;
+  }
+  return JSON.parse(text);
+}
+
 function applyPatch(request, { list, items, fields }) {
   return { ...request, ...fields, [list]: items.flatMap(item => Array.isArray(item) ? request[list].slice(...item) : [item.item]) };
 }
@@ -1759,9 +1838,9 @@ function observeCodexDelta(sessionId, request, route, now) {
 function localSubmissions(prior, routeKey, now, bodyLength) {
   if (prior.routeKey !== routeKey) return [];
   const batches = [];
-  // Reserve space for the other fields under the 1,100,000 character bridge
+  // Reserve space for the other fields under the bounded bridge
   // limit. Also bound retained content when JSON escaping expands a batch.
-  let room = 1085000 - bodyLength, remaining = 128000;
+  let room = requestLimit + 150000 - bodyLength, remaining = 128000;
   const waiting = prior.waiting ?? [];
   for (const batch of prior.pending ? [prior.pending, ...waiting] : waiting) {
     if (!batchAlive(batch, now)) continue;
@@ -1904,7 +1983,8 @@ async function handle(msg, payload){
   }
   if (msg.type !== 'event') return;
   if(msg.name!=='will-model-request'||!msg.hookId)return;
-  const {sessionId, request} = msg.data;
+  const {sessionId} = msg.data;
+  let request = msg.data.request;
   const started = Date.now();
   let submitted = false;
   let bypassReason;
@@ -1925,14 +2005,9 @@ async function handle(msg, payload){
     target=await wait(cindy.targets.resolve({session:sessionId}));
     if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
     if(!target?.id||(target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId))) { noteStage('target'); return allow(msg.hookId); }
-    const serialized = msg.data.retained?.length ? undefined : JSON.stringify(request);
-    if(!serialized || serialized.length>950000){
-      bypassReason = msg.data.retained?.length ? 'retained' : 'oversized';
-      noteStage(bypassReason);
-      stats.state='oversized';
-      recordRequest(sessionId, target, request, undefined, stats.state);
-      return allow(msg.hookId);
-    }
+    let serialized;
+    ({request, serialized} = await completeRequest(msg.data, wait, msg.deadline));
+    if (msg.data.retained?.length && !await wait(sameTarget({sessionId,target}))) throw Error('retained');
     const windowLookup=modelWindow(sessionId,route);
     const cfg=await wait(settings());
     const params=await wait(runtimeParams(cfg));
@@ -1991,22 +2066,27 @@ async function handle(msg, payload){
     const id = crypto.randomUUID();
     const metadata = JSON.stringify({sessionId,contextLimit,target:{kind:target.kind,id:target.id,label},wireName,
       wireNamespace:responseGateway?.namespace,wireCustom:responseGateway?.custom,wireToolSummary,deferredGateway,googleSdk,compaction,
-      ...(local ? {format,notice,route:routeInfo,submissions} : {pending})});
+      ...(local ? {format,notice,route:routeInfo,submissions,externalized:!!msg.data.retained?.length} : {pending})});
     // Both fragments are JSON.stringify output. Reuse the size-checked body.
     const text = metadata.slice(0,-1) + ',"request":' + serialized + '}';
-    for(let offset=0;offset<text.length;offset+=16000){
+    preparing = id;
+    for(let offset=0;offset<text.length;offset+=40000){
       if(Date.now()+40>=msg.deadline)throw Error('Deadline');
-      await wait(rpc('bridge/upload',{id,offset,text:text.slice(offset,offset+16000)}));
+      await wait(rpc('bridge/upload',{id,offset,text:text.slice(offset,offset+40000)}));
     }
     if(Date.now()+40>=msg.deadline)throw Error('Deadline');
-    if (local) preparing = id;
-    const result=await wait(rpc('bridge/prepare',{id}));
+    const result=await preparedReply(id, wait, msg.deadline);
     if (result.handoffFallback) {
       local = false;
       preparing = undefined;
       noteEngine(sessionId, {engine:'bili', fallback:{reason:'handoff'}});
     }
     if (result.patch) result.request = applyPatch(request, result.patch);
+    if (result.request) {
+      const output = JSON.stringify(result.request);
+      if (output.length > requestLimit) throw Error('oversized');
+      if (reservedHandle.test(output)) throw Error('retained');
+    }
     const reason = preparedReason(result, wireName, params.namespace, compaction);
     noteStage(reason);
     stats.nudgeOutcome = result.nudgeOutcome;
@@ -2092,10 +2172,10 @@ async function handle(msg, payload){
     if (result.confirm) await settled.catch(() => {});
     return verdict;
   }catch(error){
-    bypassReason = error?.message === 'Deadline' ? 'deadline' : 'failed';
+    bypassReason = ['retained','oversized'].includes(error?.message) ? error.message : error?.message === 'Deadline' ? 'deadline' : 'failed';
     noteStage(bypassReason);
-    stats.errors++;
-    stats.state='bypassed';
+    if (bypassReason === 'failed' || bypassReason === 'deadline') stats.errors++;
+    stats.state = bypassReason === 'oversized' ? 'oversized' : 'bypassed';
     if (preparing) void rpc('bridge/cancel',{id:preparing}).catch(() => {});
     if (target) recordRequest(sessionId, target, request, undefined, stats.state);
     return allow(msg.hookId);

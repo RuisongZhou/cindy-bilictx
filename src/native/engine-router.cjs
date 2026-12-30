@@ -143,14 +143,14 @@ class EngineRouter {
     }
   }
 
-  prepare(id,sessionId,{target,request,format,googleSdk,handoff,submissions=[],notice,compaction,contextLimit,route,wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}) {
+  prepare(id,sessionId,{target,request,format,googleSdk,handoff,externalized,submissions=[],notice,compaction,contextLimit,route,wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}) {
     this.offers.delete(sessionId);
     return this.guard(sessionId,target,async engine=>{
       const epoch=this.epoch(sessionId,target);
       const label=typeof target.label==='string'?target.label.trim().slice(0,96):undefined;
       const current=submissions.filter(batch=>batch.view?.epoch===epoch).map(({view,binding,content})=>
         ({...view,epoch:engine.info.epoch,binding,content}));
-      const result=await engine.call('prepare',{requestId:id,scope:this.scopeKey(sessionId,target,format),chat:{kind:target.kind,label},request,format,handoff,
+      const result=await engine.call('prepare',{requestId:id,scope:this.scopeKey(sessionId,target,format),chat:{kind:target.kind,label},request,format,handoff,externalized,
         noticeTier:notice?.epoch===epoch?notice.tier:undefined,selection:this.selection(sessionId,target),
         codex:format==='responses'&&route?.[2]==='codex',
         sdk:!!googleSdk,gateway:wireName?{wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway}:undefined,submissions:current,compaction:!!compaction,trusted:contextLimit,route:JSON.stringify(route??null)});

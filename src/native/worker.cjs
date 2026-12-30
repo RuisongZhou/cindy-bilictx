@@ -274,16 +274,45 @@ async function boundCompanions(candidates) {
   rest.forEach(({sessionId},index)=>{if(local?.[index])found.add(sessionId);});
   return [...found];
 }
-const maxAnswerBytes=1000000;
+// Both engines share the same bounded transport. A new item in a local
+// patch can itself contain a multi-megabyte value. Bili returns a full copy.
+const downloads=new Map();
+const bridgeLimit=4_194_304+200_000;
+async function answer(id,input) {
+  const result=await prepareInput(id,input);
+  const text=JSON.stringify(result);
+  if(Buffer.byteLength(text)<=1_000_000)return result;
+  if(text.length>bridgeLimit || downloads.size>=8){
+    if(result.confirm)await router.cancel(id);
+    return {engine:result.engine,receipt:result.receipt,state:'oversized',blocks:0,processingMs:result.processingMs};
+  }
+  const entry={text,offset:0};
+  downloads.set(id,entry);
+  setTimeout(()=>{if(downloads.get(id)===entry)downloads.delete(id);},5000).unref();
+  return {paged:text.length};
+}
 async function bridge(method,params) {
   if(method==='bridge/upload'){
     for(const [key,value]of uploads)if(Date.now()-value.created>5000)uploads.delete(key);
-    if(typeof params.id!=='string'||!Number.isInteger(params.offset)||params.offset<0||typeof params.text!=='string'||params.text.length>16000)throw Error('Invalid upload');
+    if(typeof params.id!=='string'||!Number.isInteger(params.offset)||params.offset<0||typeof params.text!=='string'||params.text.length>40000)throw Error('Invalid upload');
     if(params.offset===0&&uploads.size<8)uploads.set(params.id,{text:'',created:Date.now()});
-    const upload=uploads.get(params.id);if(!upload||upload.text.length!==params.offset||upload.text.length+params.text.length>1100000)throw Error('Invalid upload sequence');
+    const upload=uploads.get(params.id);if(!upload||upload.text.length!==params.offset||upload.text.length+params.text.length>bridgeLimit)throw Error('Invalid upload sequence');
     upload.text+=params.text;return true;
   }
-  if(method==='bridge/cancel')return router.cancel(params.id);
+  if(method==='bridge/download'){
+    const entry=downloads.get(params.id);
+    if(!entry || entry.offset!==params.offset)throw Error('Invalid download sequence');
+    // Even a fully escaped JSON string fits in one 1 MB stdout line.
+    const part=entry.text.slice(entry.offset,entry.offset+150000);
+    entry.offset+=part.length;
+    if(entry.offset===entry.text.length)downloads.delete(params.id);
+    return part;
+  }
+  if(method==='bridge/cancel'){
+    uploads.delete(params.id);
+    downloads.delete(params.id);
+    return router.cancel(params.id);
+  }
   if(['bridge/submitted','bridge/confirm','bridge/retrieve'].includes(method)) {
     const {sessionId,target}=params;
     checkSession(sessionId,target);
@@ -298,7 +327,10 @@ async function bridge(method,params) {
   }
   if(method!=='bridge/prepare')throw Error('Unknown method');
   const upload=uploads.get(params.id);uploads.delete(params.id);if(!upload)throw Error('Missing upload');
-  const input=JSON.parse(upload.text),{sessionId,target}=input;
+  return answer(params.id,JSON.parse(upload.text));
+}
+async function prepareInput(id,input) {
+  const {sessionId,target}=input;
   checkSession(sessionId,target);
   bili.forget(sessionId);
   // One request belongs to one engine. A failure passes it through unchanged.
@@ -316,22 +348,17 @@ async function bridge(method,params) {
         router.save(sessionId,target,{engine:'local',handoffSkipped:true});
       }
     }
-    const result=await router.prepare(params.id,sessionId,input);
+    const result=await router.prepare(id,sessionId,input);
     if(result.handoffRefused) {
       router.save(sessionId,target,{engine:'bili',fallback:{reason:'handoff',at:Date.now()}});
-      return {...await bili.prepare(params.id,input),handoffFallback:true};
+      return {...await bili.prepare(id,input),handoffFallback:true};
     }
     if(!result.patch)return result;
-    // Cindy stops a worker whose answer exceeds 1 MB in one line.
-    if(Buffer.byteLength(JSON.stringify(result))>maxAnswerBytes) {
-      await router.cancel(params.id);
-      return {engine:result.engine,receipt:result.receipt,state:'oversized',blocks:0,processingMs:result.processingMs};
-    }
     migration.markUsed();
     return result;
   }
   if(!api)throw Error('Runtime not open');
-  return bili.prepare(params.id,input);
+  return bili.prepare(id,input);
 }
 createInterface({input:process.stdin}).on('line',line=>{
   let message;

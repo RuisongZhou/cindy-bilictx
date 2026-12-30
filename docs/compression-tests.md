@@ -117,7 +117,7 @@ node scripts/verify-compression-reference.mjs
 | W02 | OpenAI Chat，经 Pi 和受管 ACP；另加同名外部工具 | 保留 `tool_calls/tool_call_id`、系统说明和非目标工具。无可信网关不注入。 |
 | W03 | 完整 Responses，含 Codex `exec`、`additional_tools`、普通函数和历史 JS | 工具目录、命名空间、历史参数原样保留且不执行。`previous_response_id`、`conversation`、预热及 Codex 原生压缩保持原样。 |
 | W04 | Gemini 原生与 SDK 形态，显式和隐式配对、同名并行工具 | 保留 `contents/parts`、`systemInstruction` 位置及调用签名。配对有歧义时不猜测。 |
-| W05 | `retained`、超过大小限制、缺正文、远端供模、无可信窗口、极端压力且无可折叠项 | 不完整请求保持原样。无可信窗口不展示虚假百分比。高压不能触发本地静默截断、额外模型请求或自动宿主压缩。 |
+| W05 | `retained`、超过大小限制、缺正文、远端供模、无可信窗口、极端压力且无可折叠项 | 合成请求往返跨过 1 MiB，完整读回后沿用已确认折叠、提醒和接收新摘要。覆盖句柄轮换、相同预览后的改动、会话隔离、旧截图配对与签名、缓存标记、双引擎分页、四协议耗时、4 MiB 边界。读回失败、超时和超限分别报告原因并保持原样。无可信窗口不展示虚假百分比。高压不能触发本地静默截断、额外模型请求或自动宿主压缩。 |
 | W06 | `turnAligned`、`injectTool`、`injectNudge`、`requireNudge`、`requireRecommendation` 各自改变；回切旧版 | 本地选项不泄漏到旧版。分别验证工具开关、提醒开关与提交限制，显式配置无法满足时有明确原因。 |
 | W07 | 重复回执、单轮多请求、用量来源切换、缺价格 | 按请求去重。多请求累计不能冒充单次真实样本，估算不能冒充计费节省，缺少报价时不推算金额。 |
 

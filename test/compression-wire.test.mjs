@@ -318,3 +318,32 @@ test('a notice precedes a Gemini tool result, except for Claude models behind Go
     host.close();
   }
 });
+
+for (const format of formats) test('W05 inline tool screenshots fold atomically, opaque media stay fixed, '+format, () => {
+  const request = toRequest(format,loginChat);
+  const data = 'Z'.repeat(60000), url = 'data:image/png;base64,'+data;
+  let parts;
+  if (format === 'google') {
+    const answer = request.contents.flatMap(item=>item.parts).find(part=>part.functionResponse).functionResponse;
+    parts = answer.parts = [{inlineData:{mimeType:'image/png',data}}];
+  } else if (format === 'responses') {
+    const answer = request.input.find(item=>item.type==='function_call_output');
+    parts = answer.output = [{type:'input_text',text:answer.output},{type:'input_image',image_url:url}];
+  } else if (format === 'openai') {
+    const answer = request.messages.find(item=>item.role==='tool');
+    parts = answer.content = [{type:'text',text:answer.content},{type:'image_url',image_url:{url}}];
+  } else {
+    const answer = request.messages.flatMap(item=>item.content).find(part=>part.type==='tool_result');
+    parts = answer.content = [{type:'text',text:answer.content},{type:'image',source:{type:'base64',media_type:'image/png',data}}];
+  }
+  const read = () => analyse(decode(request,{format}).units).units.find(item=>item.kind==='result');
+  assert.equal(read().fixed,undefined);
+  assert(read().tokens < 3000 && read().media);
+  parts.push({type:'unknown'});
+  assert(read().fixed);
+  parts.pop();
+  const {host,sent} = foldOnce(format,request,append(format,request,say('ok'),user('next')),format==='openai'?'m00003':'m00002',format==='openai'?'m00009':'m00008',{settings:{turnAligned:true}});
+  assert(!has(sent,data) && !has(sent,'call_a') && !has(sent,'ERR_A_4711'));
+  assert(has(sent,constraint));
+  host.close();
+});

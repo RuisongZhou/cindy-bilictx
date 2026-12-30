@@ -204,6 +204,12 @@ export function openStore({ DatabaseSync, file, lineage, check = false, onStep =
       transaction(() => {
         const { binding, session, created, consumed, originals, messages, submission } = draft;
         if ((row(binding)?.revision ?? 0) !== draft.base) throw fault('stale');
+        // Only unarchived tail fingerprints can leave the confirmed view.
+        // Never remove a message with a stored original or trim on prepare.
+        if (draft.rewind) {
+          if (created.length || messages.length || sql('SELECT 1 FROM originals WHERE binding = ? AND seq > ?').get(binding,session.units)) throw fault('stale');
+          sql('DELETE FROM messages WHERE binding = ? AND seq > ?').run(binding,session.units);
+        }
         const addMessage = sql('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
         for (const entry of messages) addMessage.run(binding, entry.seq, entry.item, String(entry.part), entry.role, entry.kind, entry.name ?? null, entry.callId ?? null, entry.print, entry.tokens);
         const addOriginal = sql('INSERT INTO originals VALUES (?, ?, ?, ?, ?)');

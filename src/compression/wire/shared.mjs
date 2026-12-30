@@ -35,3 +35,21 @@ export const isInjected = text => wrapper.test(text) || instructions.test(text);
 export const isInstruction = text => instructions.test(text);
 
 export const unsupported = reason => ({ unsupported: reason });
+
+// Only recognised inline screenshots inside a paired tool exchange qualify.
+// Raw wire data still determines the history digest. The searchable archive
+// stores the accompanying text and explicitly states the limit of readback.
+const imageData = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+function screenshot(part, format) {
+  if (format === 'responses') return part?.type === 'input_image' && typeof part.image_url === 'string' && imageData.test(part.image_url);
+  if (format === 'openai') return part?.type === 'image_url' && typeof part.image_url?.url === 'string' && imageData.test(part.image_url.url);
+  const source = format === 'google' ? part?.inlineData : part?.type === 'image' && part.source?.type === 'base64' && part.source;
+  return typeof source?.data === 'string' && /^image\/(?:png|jpeg|gif|webp)$/.test(source.mimeType ?? source.media_type) && /^[A-Za-z0-9+/]+={0,2}$/.test(source.data);
+}
+export function resultContent(content, types, format, response) {
+  const google = format === 'google';
+  const { text, other } = google ? {text:json(response), other:content?.length ? 'media' : undefined} : plainText(content, types);
+  if (other !== 'media' || !Array.isArray(content) || !content.every(part => screenshot(part, format) ||
+      (!google && (typeof part === 'string' || (types.has(part?.type) && typeof part.text === 'string'))))) return { text, other };
+  return { text: [text, '[Tool image unavailable in decompress. See original conversation.]'].filter(Boolean).join('\n'), media:true };
+}

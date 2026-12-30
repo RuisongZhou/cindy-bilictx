@@ -1,4 +1,4 @@
-import { unit, json, plainText } from './shared.mjs';
+import { unit, resultContent, json, plainText } from './shared.mjs';
 
 const textTypes = new Set(['text']);
 const partsOf = content => typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : [];
@@ -20,8 +20,8 @@ function decodePart(item, role, part, index) {
       break;
     case 'tool_result': {
       if (role !== 'user' || !part.tool_use_id) break;
-      const { text, other } = plainText(part.content, textTypes);
-      return unit(item, index, 'tool', 'result', text, part, { callId: part.tool_use_id, media: other === 'media', fixed: other });
+      const { text, other, media } = resultContent(part.content, textTypes, 'anthropic');
+      return unit(item, index, 'tool', 'result', text, part, { callId: part.tool_use_id, media: media || other === 'media', fixed: other });
     }
     case 'image': case 'document':
       return unit(item, index, role, 'media', '', part, { media: true, fixed: 'media' });

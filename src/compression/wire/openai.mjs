@@ -1,4 +1,4 @@
-import { unit, json, plainText } from './shared.mjs';
+import { unit, resultContent, json, plainText } from './shared.mjs';
 
 const textTypes = new Set(['text']);
 const reasoningFields = ['reasoning_content', 'reasoning', 'reasoning_details'];
@@ -42,8 +42,8 @@ function decodeMessage(message, item, units) {
       break;
     case 'tool':
       if (message.tool_call_id) {
-        const { text, other } = plainText(message.content, textTypes);
-        units.push(unit(item, 'content', 'tool', 'result', text, message.content, { callId: message.tool_call_id, name: message.name, media: other === 'media', fixed: other }));
+        const { text, other, media } = resultContent(message.content, textTypes, 'openai');
+        units.push(unit(item, 'content', 'tool', 'result', text, message.content, { callId: message.tool_call_id, name: message.name, media: media || other === 'media', fixed: other }));
       }
   }
   if (units.length === start) units.push(unit(item, -1, message?.role === 'assistant' ? 'assistant' : 'user', 'opaque', '', message, { fixed: 'opaque' }));

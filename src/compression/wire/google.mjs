@@ -1,4 +1,4 @@
-import { unit, json, unsupported, isObject } from './shared.mjs';
+import { unit, resultContent, json, unsupported, isObject } from './shared.mjs';
 
 function decodePart(item, role, part, index) {
   const signed = !!(part?.thoughtSignature ?? part?.thought_signature);
@@ -10,7 +10,8 @@ function decodePart(item, role, part, index) {
     return unit(item, index, role, 'call', json(part.functionCall.args), part, { signed, callId: part.functionCall.id, name: part.functionCall.name });
   if (isObject(part?.functionResponse)) {
     const { id, name, response, parts } = part.functionResponse;
-    return unit(item, index, 'tool', 'result', json(response), part, { callId: id, name, ...(parts?.length ? { media: true, fixed: 'media' } : {}) });
+    const { text, other, media } = resultContent(parts, null, 'google', response);
+    return unit(item, index, 'tool', 'result', text, part, { callId: id, name, media: media || other === 'media', fixed: other });
   }
   const media = !!(part?.inlineData || part?.fileData);
   return unit(item, index, role, media ? 'media' : 'opaque', '', part, { signed, media, fixed: media ? 'media' : 'opaque' });

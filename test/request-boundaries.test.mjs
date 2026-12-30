@@ -649,7 +649,7 @@ test('an idle chat stays ready while its expired view still rejects a summary', 
   await send();
   assert.equal(await compress(),'pending');
   // A real failure is still reported, however long the chat then stays idle.
-  const huge=event({...request,messages:[{role:'user',content:'x'.repeat(950001)}]});
+  const huge=event({...request,messages:[{role:'user',content:'x'.repeat(4194305)}]});
   huge.deadline=now+2000;
   await host.emit(huge);
   now+=61000;

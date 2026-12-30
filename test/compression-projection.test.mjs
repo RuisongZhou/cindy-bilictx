@@ -75,7 +75,7 @@ test('H05 signed reasoning, its parallel calls and their results stay or fold to
     const kept = result('p2', filler('kept', 900));
     const steps = [user('Start'), think('Plan'), call('p1'), call('p2'), result('p1', filler('p1', 9000)), format === 'anthropic' ? { ...kept, picture: true } : kept, say('Seen'), ...tailSteps];
     const view = createView(history(format, steps), [], plain);
-    assert.deepEqual(fold(view, format, 2, 7), format === 'anthropic' ? [7] : [2, 3, 4, 5, 6, 7], format);
+    assert.deepEqual(fold(view, format, 2, 7), [2, 3, 4, 5, 6, 7], format);
   }
   // Hosted calls stay. Folding the only message between two of them would join
   // two assistant turns, unless a summary takes that place.
