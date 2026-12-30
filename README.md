@@ -159,7 +159,7 @@ cindy-bilictx/
 ├── test/                    # 原生折叠、隔离边界、版本切换、恢复与更新集成测试
 ├── upstream/billion-context/# 唯一上游源码子模块
 ├── upstream.lock.json       # 上游版本与精确 commit 锁定文件
-└── .github/workflows/       # 每日自动检查上游发行版并发起 PR 的工作流
+└── .github/workflows/       # 手动检查上游发行版并发起 PR 的工作流
 ```
 
 ## 上游跟踪与独立组件机制
@@ -168,7 +168,7 @@ cindy-bilictx/
 
 - 上游源码由 Git 子模块与 `upstream.lock.json` 精确锁定，仅跟踪官方稳定发行版（拒绝 draft 与预发布版本）。
 - `npm run upstream:update` 会先拉取目标发行标签并执行完整构建与测试；验证失败自动恢复原版本，验证通过后更新子模块指针、`upstream.lock.json` 与 `plugin/ghost.json` 版本号，并暂存改动但不自动提交或推送。
-- 仓库配置了 `.github/workflows/upstream-check.yml`，每日定时检查上游新版本，验证通过后自动发起 Pull Request 供人工评审。
+- 仓库配置了 `.github/workflows/upstream-check.yml`，仅在手动触发时检查上游新版本，验证通过后自动发起 Pull Request 供人工评审。
 
 ### 独立组件适配层
 

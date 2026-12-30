@@ -1,11 +1,9 @@
-# Daily check for a new billion-context release. A release that builds and passes the
+# Manual check for a new billion-context release. A release that builds and passes the
 # synthetic suite is proposed as a pull request. Nothing is merged automatically, and
 # nothing is installed into a running Cindy: install the rebuilt .cindy by hand after review.
 name: upstream-check
 
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch: {}
 
 permissions:
