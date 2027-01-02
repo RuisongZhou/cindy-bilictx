@@ -347,3 +347,24 @@ for (const format of formats) test('W05 inline tool screenshots fold atomically,
   assert(has(sent,constraint));
   host.close();
 });
+
+// Sizes only. The encrypted text stands for more than the summary beside it.
+test('W08 encrypted reasoning counts as input in every form a provider returns it', () => {
+  const size = (format, request) => { const entry = analyse(decode(request, { format }).units).units.find(unit => unit.kind === 'reasoning'); return [entry.chars, entry.tokens]; };
+  const sealed = 'A'.repeat(8000), ask = { role: 'user', content: 'go' };
+  const claude = part => size('anthropic', { model: 'x', max_tokens: 10, messages: [ask, { role: 'assistant', content: [part, { type: 'text', text: 'done' }] }] });
+  assert.deepEqual(claude({ type: 'thinking', thinking: '', signature: sealed }), [8000, 2000]);
+  assert.deepEqual(claude({ type: 'redacted_thinking', data: sealed }), [8000, 2000]);
+  assert.deepEqual(claude({ type: 'thinking', thinking: 'short summary', signature: sealed }), [8000, 2000]);
+  // Never the sum: whichever says more.
+  assert.deepEqual(claude({ type: 'thinking', thinking: 't'.repeat(9000), signature: sealed }), [9000, 2250]);
+  assert.deepEqual(claude({ type: 'thinking', thinking: '推'.repeat(3000), signature: sealed }), [8000, 3000]);
+  assert.deepEqual(claude({ type: 'thinking', thinking: 't'.repeat(400) }), [400, 100]);
+  const codex = entry => size('responses', { model: 'x', input: [{ role: 'user', content: 'go' }, { type: 'reasoning', id: 'rs', ...entry }, { role: 'assistant', content: 'done' }] });
+  assert.deepEqual(codex({ summary: [], encrypted_content: sealed }), [5350, 1338]);
+  assert.deepEqual(codex({ summary: [], encrypted_content: 'A'.repeat(800) }), [0, 0]);
+  assert.deepEqual(codex({ summary: [], encrypted_content: null }), [0, 0]);
+  const chat = fields => size('openai', { model: 'x', messages: [ask, { role: 'assistant', content: 'done', ...fields }] });
+  assert.deepEqual(chat({ reasoning_details: [{ type: 'reasoning.encrypted', data: sealed }, { type: 'reasoning.text', text: 't'.repeat(400) }] }), [8400, 2100]);
+  assert.deepEqual(chat({ reasoning: 't'.repeat(400), reasoning_details: [{ type: 'reasoning.text', text: 't'.repeat(400) }] }), [400, 100]);
+});

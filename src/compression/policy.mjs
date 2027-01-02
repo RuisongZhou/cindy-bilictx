@@ -28,6 +28,10 @@ export function resolvePolicy(settings = {}, { trusted, maxOutput } = {}) {
     high: ratio(settings.maxContextLimit, 0.75), emergency: ratio(settings.emergencyThresholdPercent, 0.95), firstSight: 0.45,
     growth, growthFloor: Math.max(20000, 0.45 * growth), tierThresholds: { 1: growth, 2: Math.round(1.5 * growth), 3: Math.round(1.5 * growth) },
     minBenefit: settings.minPressureBenefitTokens ?? Math.max(5000, Math.round(limit * 0.01)),
+    // Beyond the window a small gain is better than none. A fifth still leaves
+    // more than a summary and its frame cost, so no fold is asked for in vain.
+    overflowBenefit: Math.ceil((settings.minPressureBenefitTokens ?? Math.max(5000, Math.round(limit * 0.01))) / 5),
+    overflowChars: Math.ceil((settings.minCompressRangeChars ?? settings.minCompressRange ?? 5000) / 5),
     holdRounds: Math.floor(settings.maxEstimateHoldRounds ?? 2), requireSample: settings.requireUsageSampleForPressure !== false,
     tiers: settings.tiers !== false, tierCounts: { 2: 1000, 3: 2000 },
     minChars: settings.minCompressRangeChars ?? settings.minCompressRange ?? 5000,
@@ -41,6 +45,10 @@ export function resolvePolicy(settings = {}, { trusted, maxOutput } = {}) {
   };
 }
 
+// One signal for offering, counting and accepting small ranges. An assumed
+// window proves nothing: the model may simply have a larger one.
+export const overflows = (policy, tokens) => policy.windowKnown && tokens >= policy.window;
+
 export const freshCadence = () => ({ baseline: 0, shown: 0, shownByTier: {}, estimates: 0, stalled: false });
 
 // Raw messages only count once their text reaches the minimum that a fold needs.
@@ -52,10 +60,11 @@ export const effectiveTokens = (ranges, minChars) =>
 // `resume` is the tier of a notice whose answer was lost before it was applied.
 export function decide(policy, cadence, { tokens, source, pending, resume }) {
   const usage = tokens / policy.window;
-  const emergency = usage >= policy.emergency;
+  const overflow = overflows(policy, tokens), minBenefit = overflow ? policy.overflowBenefit : policy.minBenefit;
+  const emergency = overflow || usage >= policy.emergency;
   const pressure = emergency || usage >= policy.high;
   const estimates = source === 'estimate' ? cadence.estimates + 1 : 0;
-  const held = pressure && source === 'estimate' && policy.requireSample && estimates <= policy.holdRounds;
+  const held = pressure && source === 'estimate' && policy.requireSample && estimates <= policy.holdRounds && !overflow;
   const amount = { 1: pending[1], 2: pending[2], 3: pending[3] };
   const largest = Math.max(amount[1], amount[2], amount[3]);
   const reference = cadence.shown || cadence.baseline || tokens;
@@ -69,11 +78,11 @@ export function decide(policy, cadence, { tokens, source, pending, resume }) {
   let tier = null, reason = 'growth';
   if (pressure) {
     reason = held ? 'waiting-for-usage' : 'pressure';
-    const skipMessages = stalled && Math.max(amount[2], amount[3]) >= policy.minBenefit;
+    const skipMessages = stalled && Math.max(amount[2], amount[3]) >= minBenefit;
     let best = null;
     for (const candidate of policy.tiers ? [1, 2, 3] : [1])
       if (!(candidate === 1 && skipMessages) && amount[candidate] > (best ? amount[best] : 0)) best = candidate;
-    if (best && amount[best] >= policy.minBenefit) { if (!held) tier = best; } else reason = 'nothing-worthwhile';
+    if (best && amount[best] >= minBenefit) { if (!held) tier = best; } else reason = 'nothing-worthwhile';
   } else if (grown || firstSight) {
     if (stalled && massive(3) && amount[3] > amount[2] && rested(3)) tier = 3;
     else if (stalled && massive(2) && rested(2)) tier = 2;
@@ -94,7 +103,7 @@ export function decide(policy, cadence, { tokens, source, pending, resume }) {
     tier = resume;
     reason = 'interrupted';
   }
-  return { tier, reason: tier || pressure ? reason : 'quiet', emergency, pressure, held, usage, estimates, amount };
+  return { tier, reason: tier || pressure ? reason : 'quiet', overflow, emergency, pressure, held, usage, estimates, amount };
 }
 
 // Reference points only move down with the context, so growth is always

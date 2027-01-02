@@ -1,4 +1,4 @@
-import { unit, resultContent, json, plainText } from './shared.mjs';
+import { unit, resultContent, json, lengthOf, plainText } from './shared.mjs';
 
 const textTypes = new Set(['text']);
 const partsOf = content => typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : [];
@@ -10,10 +10,10 @@ function decodePart(item, role, part, index) {
       if (typeof part.text === 'string') return unit(item, index, role, 'text', part.text, part, { editable: true });
       break;
     case 'thinking':
-      if (role === 'assistant') return unit(item, index, role, 'reasoning', part.thinking, part, { signed: true });
+      if (role === 'assistant') return unit(item, index, role, 'reasoning', part.thinking, part, { signed: true, sealed: lengthOf(part.signature) });
       break;
     case 'redacted_thinking':
-      if (role === 'assistant') return unit(item, index, role, 'reasoning', '', part, { signed: true });
+      if (role === 'assistant') return unit(item, index, role, 'reasoning', '', part, { signed: true, sealed: lengthOf(part.data) });
       break;
     case 'tool_use':
       if (role === 'assistant' && part.id) return unit(item, index, role, 'call', json(part.input), part, { callId: part.id, name: part.name });

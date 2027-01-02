@@ -1826,6 +1826,8 @@ function selectEngine({ reqId, type, id: sessionId, query }) {
 // A tool call only identifies the Cindy session. Keep readback scoped to its
 // latest view. Only already-submitted batches may wait for a different history
 // to return. They live on that view so every invalidation drops them too.
+// Chats whose last summary could not be read. They get one direct retry.
+const unreadable = new Set();
 const viewLife = 60000, codexWait = 15 * viewLife;
 const batchAlive = (batch, now) => now >= batch.created && now - batch.created < (batch.deferred ? codexWait : viewLife);
 const hasWaiting = (view, now) => (view.pending?.deferred && batchAlive(view.pending, now)) ||
@@ -1962,6 +1964,8 @@ async function handle(msg, payload){
         return answer(msg, reply);
       } catch { return answer(msg, unavailable); }
     }
+    if (msg.tool === 'compress' && fresh && view.local && typeof msg.args?.content === 'string' && msg.args.content.length > 128000)
+      return answer(msg,{status:'invalid',applied:false,message:'Nothing was queued: content is longer than 128000 characters. Send shorter summaries or fewer ranges.'});
     if (msg.tool !== 'compress' || !fresh ||
         typeof msg.args?.content !== 'string' || msg.args.content.length > 128000)
       return answer(msg,{status:'unavailable',applied:false,message:'No fresh authorized Bili view for this conversation. Continue normally.'});
@@ -1972,10 +1976,32 @@ async function handle(msg, payload){
         : 'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.' });
     // One view takes one batch. Sending it again changes nothing, and another
     // batch cannot replace the first.
-    if (view.local && view.pending) return view.pending.content === msg.args.content ? queued()
+    const taken = () => view.pending.content === msg.args.content ? queued()
       : answer(msg,{status:'refused',applied:false,message:'Another summary for this view is already waiting. Continue normally; the next notice offers what is left.'});
+    if (view.local && view.pending) return taken();
     if (view.local && !view.local.accepts)
       return answer(msg,{status:'refused',applied:false,message:'The user only allows folding after a context notice. Continue normally.'});
+    // A batch that cannot be read as a whole would only fail with the next
+    // request, when its summary is already lost. Say so now and keep the view
+    // open. Without an answer the next request still decides.
+    if (view.local) {
+      const { target } = view;
+      const { problem, retry } = await rpc('bridge/inspect', { sessionId, target, content: msg.args.content }).catch(() => ({})) ?? {};
+      if (views.get(sessionId) !== view)
+        return answer(msg, { status: 'unavailable', applied: false, message: 'The summary was not accepted. Continue normally.' });
+      if (view.pending) return taken();
+      if (problem) {
+        const again = retry && !unreadable.has(sessionId);
+        unreadable.delete(sessionId);
+        if (again) {
+          unreadable.add(sessionId);
+          if (unreadable.size > 128) unreadable.delete(unreadable.values().next().value);
+        }
+        return answer(msg, { status: 'invalid', applied: false, message: `Nothing was queued: ${problem} ` +
+          (again ? 'Correct this and call compress once more with the same ranges, without waiting for a notice.' : 'Continue normally and do not call compress again until a notice asks for it.') });
+      }
+      unreadable.delete(sessionId);
+    }
     // After a history switch this could be a late call from the former view.
     // Only the calling history will receive the matching tool result.
     const offered = view.local && view.overlapUntil > Date.now()
@@ -1988,6 +2014,7 @@ async function handle(msg, payload){
       const noted = await rpc('bridge/submitted', { sessionId, target, format, binding, epoch, revision }).catch(() => undefined);
       if (noted?.state !== 'submitted' || views.get(sessionId) !== view)
         return answer(msg, { status: 'unavailable', applied: false, message: 'The summary was not accepted. Continue normally.' });
+      if (view.pending) return taken();
     }
     stages.submitted++;
     saveActivity();

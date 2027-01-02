@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { countTokens } from '../src/compression/tokens.mjs';
 import { carrierText } from '../src/compression/prompt.mjs';
 import { parseSubmission } from '../src/compression/submission.mjs';
+import { createEngine } from '../src/compression/engine.mjs';
 import { openStore } from '../src/compression/store.mjs';
 import { asks, call, constraint, entry, filler, formats, gatewayName, growth, guide, itemsOf, logChat, logEntries, loginChat, loginSummary, openEngine, opening, outcomeOf, result, say, tailSteps, toRequest, user } from './compression-fixtures.mjs';
 
@@ -620,4 +621,85 @@ test('C20 cancelling a checkpoint with a full prefix grants no archive and consu
   assert.equal(accepted.outcome, null);
   assert.equal(read(accepted).archived, true);
   assert.equal(host.store.totals().folds, 1);
+});
+
+// Sixty short tool rounds whose weight is in reasoning that nobody can read.
+const sealedRounds = (format, rounds = 60) => {
+  const seal = 'A'.repeat(8000);
+  if (format === 'responses') return { model: 'x', instructions: 'Synthetic assistant.', input: [{ role: 'user', content: 'Start' },
+    ...Array.from({ length: rounds }, (_, index) => [{ type: 'reasoning', id: 'rs' + index, summary: [], encrypted_content: seal },
+      { type: 'function_call', call_id: 'c' + index, name: 'bash', arguments: '{}' }, { type: 'function_call_output', call_id: 'c' + index, output: 'ok' }]).flat(),
+    { role: 'assistant', content: 'done' }, { role: 'user', content: 'Next' }] };
+  return { model: 'x', max_tokens: 100, messages: [{ role: 'user', content: 'Start' },
+    ...Array.from({ length: rounds }, (_, index) => [{ role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: seal }, { type: 'tool_use', id: 'c' + index, name: 'bash', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c' + index, content: 'ok' }] }]).flat(),
+    { role: 'assistant', content: 'done' }, { role: 'user', content: 'Next' }] };
+};
+const extend = (format, request) => { const list = format === 'responses' ? 'input' : 'messages';
+  return { ...request, [list]: [...request[list], { role: 'assistant', content: 'ok' }, { role: 'user', content: 'Go on' }] }; };
+
+for (const format of ['anthropic', 'responses']) test('F09 a history that is heavy with encrypted reasoning is offered and folded, ' + format, () => {
+  const host = openEngine(), request = sealedRounds(format), window = format === 'responses' ? 150000 : 200000;
+  const first = host.send(request, { format, trusted: window });
+  assert.equal(first.nudgeOutcome, 'injected');
+  assert(first.ranges.reduce((sum, range) => sum + range.tokens, 0) > 50000);
+  const summary = 'Sixty short commands were run and all of them succeeded. Nothing was changed and the next step is open.';
+  const entries = first.ranges.filter(range => range.tier === 1).map(range => entry(range.startRef, range.endRef, summary));
+  const second = host.send(extend(format, request), { format, trusted: window, pending: host.offer(first, entries) });
+  assert.equal(outcomeOf(second).outcome, 'applied');
+  assert(second.context.windowTokens < first.context.windowTokens / 4);
+  // What stays keeps its encrypted part, and what left is restored as such.
+  assert(count(second.request, 'A'.repeat(8000)) < 10);
+  assert(host.read(second, format, 'decompress', { blockId: 'b1' }).text.includes('not readable'));
+  host.close();
+});
+
+test('F09 a sample from before reasoning was counted is not mistaken for growth', () => {
+  const host = openEngine(), format = 'anthropic', request = sealedRounds(format), window = 400000;
+  const first = host.send(request, { format, trusted: window });
+  host.engine.settle({ binding: first.nativeSessionId, requestId: first.usageRequestId, receipt: 'r1', counts: { input: 130000, cached: 0, output: 10 } });
+  const session = host.store.current('scope-' + format), measured = host.prepare(extend(format, request), { format, trusted: window });
+  assert.equal(measured.context.measured, true);
+  assert(Math.abs(measured.context.windowTokens - 130000) < 200);
+  // The same receipt as an older version stored it: no version, reasoning left out.
+  session.usage = { request: first.usageRequestId, tokens: 130000, estimate: 2000 };
+  const { store } = host, old = createEngine({ store: { ...store, find: (...args) => { const found = store.find(...args); return found && { ...found, usage: session.usage }; } } });
+  const reply = old.prepare({ requestId: 'after-update', scope: 'scope-' + format, request: extend(format, request), format, guide, trusted: window });
+  assert.equal(reply.context.measured, false);
+  assert(reply.context.windowTokens < 135000, String(reply.context.windowTokens));
+  host.close();
+});
+
+test('F10 beyond the window a small leftover is offered, counted and accepted by one rule', () => {
+  const format = 'anthropic', steps = [user('Start'), say('k'.repeat(4400)), user('Next'), ...tailSteps.slice(0, 1), user('Now')];
+  const summary = 'The first answer was recorded in full, the objective in m00001 stays open and nothing else has changed.';
+  const run = trusted => {
+    const host = openEngine({ settings: { preserveRecentMessages: 2, preserveRecentTokens: 100 } });
+    const first = host.send(chat(steps), { format, trusted });
+    const second = host.send(chat([...steps, say('ok'), user('next')]), { format, trusted, pending: host.offer(first, [entry('m00001', 'm00002', summary)]) });
+    host.close();
+    return { offered: first.ranges.map(range => [range.startRef, range.endRef]), nudge: first.nudgeOutcome, outcome: outcomeOf(second) };
+  };
+  const within = run(200000), beyond = run(3000);
+  assert.deepEqual([within.offered, within.nudge, within.outcome.outcome, within.outcome.rejected[0].reason], [[], 'not-injected', 'refused', 'too-small']);
+  assert.equal(beyond.offered.length, 1);
+  assert.deepEqual([beyond.nudge, beyond.outcome.outcome, beyond.outcome.blocksCreated], ['injected', 'applied', 1]);
+});
+
+test('F11 a batch nobody can read is described without quoting it', () => {
+  const host = openEngine({ settings: { maxSummaryLength: 500 } }), secret = 'SECRET_SUMMARY ';
+  const problem = content => host.engine.inspect({ content }).problem;
+  const good = JSON.stringify([entry('m00002', 'm00008', secret.repeat(5))]);
+  for (const accepted of [good, JSON.stringify(good), '```json\n' + good + '\n```', 'm00002–m00008 Topic\n' + secret.repeat(5)]) assert.deepEqual(host.engine.inspect({ content: accepted }), {});
+  // Single ranges are judged with the history, so they never hold up the rest.
+  assert.deepEqual(host.engine.inspect({ content: JSON.stringify([entry('m2x', 'm00008', secret.repeat(5)), entry('m00009', 'm00002', secret)]) }), {});
+  for (const [content, expected] of [
+    [good.replace('SECRET', 'SEC\nRET'), /not valid JSON.*line break/], [good.replace('SECRET', 'SEC"RET'), /not valid JSON.*quotation mark/],
+    [good.replace(/]$/, ',]'), /not valid JSON.*comma/], [secret, /which range/], ['', /no range/], ['[]', /no range/], ['{"ranges":5}', /JSON array/],
+    [JSON.stringify([entry('m00002', 'm00008', secret), { startId: 'm00009', text: secret }]), /entry 2 of 2 has no text in endId and summary/],
+    [JSON.stringify([null]), /entry 1 of 1/], [JSON.stringify([entry('m00002', 'm00008', ' ')]), /entry 1 is empty/],
+    [JSON.stringify([entry('m00002', 'm00008', 'x'.repeat(501))]), /501 characters. At most 500/], [JSON.stringify([entry('m00002', 'm00008', 'short')]), /At least 50/],
+    [JSON.stringify(Array(101).fill(entry('m00002', 'm00008', secret))), /101 ranges/],
+  ]) { const text = problem(content); assert.match(text ?? '', expected); assert(!text.includes('SECRET')); }
+  host.close();
 });

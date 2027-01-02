@@ -131,6 +131,46 @@ test('C01 one view takes one batch, however often it is sent', async t => {
   assert.deepEqual(await stages(state).then(({ submitted, applied }) => ({ submitted, applied })), { submitted: 1, applied: 1 });
 });
 
+test('C01 an unreadable batch is explained at once, and its correction folds without a new notice', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  const broken = JSON.stringify([loginEntry()]).replace('排查', '排查"'), kv = () => JSON.stringify(state.host.kv);
+  const first = await chat.submit(broken);
+  assert.equal(first.status, 'invalid');
+  assert.match(first.message, /Nothing was queued: content is not valid JSON.*once more/);
+  assert(!first.message.includes('排查') && !kv().includes('排查'));
+  assert.equal((await stages(state)).submitted, 0);
+  // The harness sends the answer first. The same refs still name the same messages.
+  const second = grow(loginChat);
+  await chat.send(second);
+  assert.equal((await chat.submit([loginEntry()])).status, 'pending');
+  const { reply } = await chat.send(grow(second));
+  assert.equal(reply.blocks, 1);
+  assert.deepEqual(await stages(state).then(({ submitted, applied }) => ({ submitted, applied })), { submitted: 1, applied: 1 });
+});
+
+test('C01 a second unreadable batch in a row ends the retries', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  const answers = [await chat.submit('no range'), await chat.submit('no range'), await chat.submit([loginEntry()])];
+  assert.deepEqual(answers.map(answer => answer.status), ['invalid', 'invalid', 'pending']);
+  assert.match(answers[1].message, /until a notice asks/);
+});
+
+test('C01 two batches that arrive together cannot replace each other', async t => {
+  const state = fixture(t); await state.start();
+  const chat = state.chat(); await local(chat);
+  await chat.send(loginChat);
+  const calls = ['first', 'second'];
+  await Promise.all(calls.map((callId, index) => state.host.emit({ type: 'tool-call', tool: 'compress', callId,
+    args: { content: JSON.stringify([loginEntry('anthropic', loginSummary + (index ? ' Other.' : ''))]), session_context: { session_id: chat.id } } })));
+  const answers = calls.map(callId => state.host.verdicts.find(item => item.type === 'tool-result' && item.callId === callId).result.status);
+  assert.deepEqual(answers.sort(), ['pending', 'refused']);
+  assert.equal((await stages(state)).submitted, 1);
+});
+
 for (const [age, usable] of [[59999, true], [60000, false], [60001, false]]) test(`C02 a view that is ${age} ms old is ${usable ? 'still valid' : 'expired'}`, async t => {
   let time = 1_800_000_000_000;
   const state = fixture(t, { now: () => time }); await state.start();
@@ -1114,7 +1154,7 @@ test('C17 the note is one fact without text, repeats change nothing, and older s
   assert.equal(sent.length, 1);
   const [{ params }] = sent;
   assert.deepEqual(Object.keys(params).sort(), ['binding', 'epoch', 'format', 'revision', 'sessionId', 'target']);
-  assert.equal(count(messages, 'CHECKWORD_5518'), 0);
+  assert.equal(count(sent, 'CHECKWORD_5518'), 0);
   const after = saved(state);
   assert.deepEqual(after, { ...before, sessions: before.sessions.map(row => ({ ...row, offer: { ...row.offer, recovery: { ...row.offer.recovery, submitted: true } } })) });
   assert.deepEqual(Object.keys(after.sessions[0].offer.recovery).sort(), ['selection', 'submitted', 'tier']);
@@ -1654,7 +1694,7 @@ test('W05 exact prior view only, no stale summary or edited short history after 
   assert.equal(exact.reply.blocks,1);
   assert.match((await chat.call('decompress',{blockId:'b1',find:'ERR_A_4711'})).text,/ERR_A_4711/);
   await largeEvent(state,sim,chat,raw);
-  assert.equal((await chat.submit([loginEntry('anthropic','UNTRUSTED_PENDING')])).status,'pending');
+  assert.equal((await chat.submit([loginEntry('anthropic','UNTRUSTED_PENDING: this summary belongs to a view that no longer applies.')])).status,'pending');
   const changed = await chat.send(steps.with(-1,user('changed tail')));
   assert.equal(changed.reply.blocks,0);
   assert.equal(count(changed.sent,'UNTRUSTED_PENDING'),0);

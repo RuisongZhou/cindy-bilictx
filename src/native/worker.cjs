@@ -313,6 +313,10 @@ async function bridge(method,params) {
     downloads.delete(params.id);
     return router.cancel(params.id);
   }
+  if(method==='bridge/inspect') {
+    checkSession(params.sessionId,params.target);
+    return router.engineOf(params.sessionId,params.target)==='local'?router.inspect(params.content):{};
+  }
   if(['bridge/submitted','bridge/confirm','bridge/retrieve'].includes(method)) {
     const {sessionId,target}=params;
     checkSession(sessionId,target);

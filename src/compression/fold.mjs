@@ -61,8 +61,10 @@ export function applySubmission({ entries, offered, history, blocks, policy, off
     if (separate.length && pick.span[0] <= separate.at(-1).span[1]) reject(pick.entry, 'overlap');
     else separate.push(pick);
   }
-  // Raw messages have to be worth a summary. Sections were judged before.
-  if (separate.length && separate.every(pick => pick.fold) && separate.reduce((sum, pick) => sum + pick.fold.chars, 0) < policy.minChars) {
+  // Raw messages have to be worth a summary. Sections were judged before. The
+  // view that offered the ranges decides how little is enough.
+  const minChars = offer.overflow ? policy.overflowChars : policy.minChars;
+  if (separate.length && separate.every(pick => pick.fold) && separate.reduce((sum, pick) => sum + pick.fold.chars, 0) < minChars) {
     for (const { entry } of separate) reject(entry, 'too-small');
     separate.length = 0;
   }

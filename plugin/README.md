@@ -6,6 +6,8 @@ New authorized companion main chats use the [local engine](#local-engine) by def
 
 Starting with 0.4.3, the plugin reads large fields held by Cindy in pages within the current authorization. Incomplete reads, timeouts and inputs or outputs above 4,194,304 JSON characters leave the request unchanged. The local engine can fold older inline tool screenshots together with the corresponding calls. Restore returns accompanying text. View the images in the original chat.
 
+Starting with 0.4.4, the local engine counts encrypted reasoning from Claude, Responses and OpenAI Chat toward context use and foldable content, so long chats with a lot of reasoning get their notice in time. Readings can go up after the update. Beyond a known window the notice comes at once and smaller sections are accepted. A summary that cannot be read is explained right away. Gemini reasoning signatures are not counted yet.
+
 ## Getting Started
 
 1. Install and enable **billion-context**.

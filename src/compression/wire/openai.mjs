@@ -1,13 +1,18 @@
-import { unit, resultContent, json, plainText } from './shared.mjs';
+import { unit, resultContent, json, lengthOf, plainText } from './shared.mjs';
 
 const textTypes = new Set(['text']);
 const reasoningFields = ['reasoning_content', 'reasoning', 'reasoning_details'];
+
+// A detail carries readable text, a summary, encrypted data or a signature.
+const sealedLength = details => !Array.isArray(details) ? 0 : details.reduce((sum, detail) =>
+  sum + Math.max(lengthOf(detail?.text), lengthOf(detail?.summary), lengthOf(detail?.data), lengthOf(detail?.signature)), 0);
 
 function decodeAssistant(message, item, units) {
   const reasoning = reasoningFields.filter(field => message[field] !== undefined && message[field] !== null && message[field] !== '');
   if (reasoning.length) {
     const text = reasoning.map(field => message[field]).find(value => typeof value === 'string') ?? '';
-    units.push(unit(item, 'reasoning', 'assistant', 'reasoning', text, reasoning.map(field => [field, message[field]]), { signed: true }));
+    units.push(unit(item, 'reasoning', 'assistant', 'reasoning', text, reasoning.map(field => [field, message[field]]),
+      { signed: true, sealed: sealedLength(message.reasoning_details) }));
   }
   const { text, other } = plainText(message.content, textTypes);
   if (text || other) units.push(unit(item, 'content', 'assistant', other ? 'opaque' : 'text', text, message.content,

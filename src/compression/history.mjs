@@ -1,4 +1,4 @@
-import { countTokens, digest } from './tokens.mjs';
+import { digest, sizeOfUnit } from './tokens.mjs';
 import { isInjected, isInstruction } from './wire/shared.mjs';
 
 export const refOf = seq => 'm' + String(seq).padStart(5, '0');
@@ -48,8 +48,9 @@ function pairExchanges(units) {
 // again. `measure: false` skips the token counts.
 export function analyse(source, known = [], { measure = true } = {}) {
   const units = source.map((entry, index) => ({
-    ...entry, seq: index + 1, fixed: entry.fixed || undefined, chars: entry.text.length,
-    tokens: !measure ? 0 : known[index]?.print === entry.print && entry.print ? known[index].tokens : countTokens(entry.text),
+    ...entry, seq: index + 1, fixed: entry.fixed || undefined, chars: Math.max(entry.text.length, entry.sealed ?? 0),
+    // Older versions stored encrypted reasoning as empty. Count it again.
+    tokens: !measure ? 0 : !entry.sealed && known[index]?.print === entry.print && entry.print ? known[index].tokens : sizeOfUnit(entry),
     injected: entry.kind === 'text' && entry.role === 'user' && isInjected(entry.text),
   }));
   // An assistant turn is an unbroken run of assistant units. A reasoning block

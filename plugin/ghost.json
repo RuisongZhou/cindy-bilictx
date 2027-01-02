@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Summarizes earlier messages so long chats send less to the model. Works in authorized companion main chats and individually enabled tasks, and keeps your original history.",
   "whenToUse": "Submit context compression summaries after a notice in the request, search or restore folded original text in the current authorized conversation, or check billion-context compression status.",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -27,7 +27,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "修复长对话加入大截图后已有摘要暂时失效、提醒和新摘要中断的问题。本地和 Bili 引擎在授权、时限和大小允许时读回完整请求并继续压缩。本地引擎可将旧工具截图随调用一起折叠，恢复时返回随附文字，图片请在原对话查看。无法完整读回、超时或超过限制时照常发送原请求，状态中可查看原因。",
+  "releaseNotes": "以下改动只影响使用本地引擎的会话。修复推理较多的长对话不提醒压缩的问题：模型返回的加密推理现在会计入上下文用量和可折叠量，升级后用量读数可能上升。上下文超出已知窗口时会立即提醒，较小的片段也可折叠。摘要格式有误时当场说明原因，模型可立即更正一次。Gemini 的推理签名暂不计入。无需重新授权或调整设置。",
   "mcpApps": {
     "ui": {
       "resources": [

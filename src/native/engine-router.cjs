@@ -159,6 +159,11 @@ class EngineRouter {
       return result;
     });
   }
+  // Reads the form of a summary and nothing else. Never starts an engine or
+  // counts a failure, because the next request checks the same again.
+  async inspect(content) {
+    return this.engine&&!this.engine.dead?this.engine.call('inspect',{content}):{};
+  }
   // Notes that a notice was answered, for the view that offered it and only
   // while the engine and choice that made it are still in use.
   submitted(sessionId,target,{format,binding,epoch,revision}) {

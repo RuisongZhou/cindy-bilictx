@@ -71,3 +71,22 @@ test('C16 a lost answer skips the wait for growth and no other condition', () =>
   assert.deepEqual(ask({ 1: 50000 }, { resume: 1, tokens: 150000, source: 'estimate' }), [null, 'waiting-for-usage']);
   assert.deepEqual(ask({ 1: 4999 }, { resume: 1, tokens: 150000 }), [null, 'nothing-worthwhile']);
 });
+
+test('beyond a known window small gains count and an estimate no longer waits', () => {
+  const ask = (policy, tokens, pending, extra) => { const { tier, reason, overflow } = decide(policy, freshCadence(), { tokens, source: 'usage', pending: { 1: 0, 2: 0, 3: 0, ...pending }, ...extra }); return [tier, reason, overflow]; };
+  const policy = resolvePolicy({}, { trusted: 200000 }), estimate = { source: 'estimate' };
+  assert.deepEqual([policy.overflowBenefit, policy.overflowChars], [1000, 1000]);
+  // One token below the window every earlier rule stands.
+  assert.deepEqual(ask(policy, 199999, { 2: 3250 }), [null, 'nothing-worthwhile', false]);
+  assert.deepEqual(ask(policy, 199999, { 1: 60000 }, estimate), [null, 'waiting-for-usage', false]);
+  assert.deepEqual(ask(policy, 200000, { 2: 3250 }), [2, 'pressure', true]);
+  assert.deepEqual(ask(policy, 200000, { 1: 60000 }, estimate), [1, 'pressure', true]);
+  // What a summary costs itself is still no reason to ask.
+  assert.deepEqual([ask(policy, 280000, { 1: 999 }), ask(policy, 280000, { 1: 1000 })], [[null, 'nothing-worthwhile', true], [1, 'pressure', true]]);
+  // 200K is only assumed here, and the measured size disproves it.
+  const unknown = resolvePolicy({}, {});
+  assert.deepEqual(ask(unknown, 280000, { 2: 3250 }), [null, 'nothing-worthwhile', false]);
+  assert.deepEqual(ask(unknown, 280000, { 1: 60000 }, estimate), [null, 'waiting-for-usage', false]);
+  const tuned = resolvePolicy({ minCompressRangeChars: 900, minPressureBenefitTokens: 2000 }, { trusted: 200000 });
+  assert.deepEqual([tuned.overflowChars, tuned.overflowBenefit], [180, 400]);
+});

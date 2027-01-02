@@ -5,10 +5,12 @@
 //   role   system | user | assistant | tool
 //   kind   text | reasoning | call | result | media | opaque
 //   fixed  why this unit can never be folded, if it cannot
+//   sealed length of the text behind encrypted reasoning, if there is any
 export function unit(item, part, role, kind, text, raw, extra) {
   return { item, part, role, kind, text: text ?? '', raw, ...extra };
 }
 
+export const lengthOf = value => typeof value === 'string' ? value.length : 0;
 export const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
 export const json = value => typeof value === 'string' ? value : JSON.stringify(value ?? {});
 

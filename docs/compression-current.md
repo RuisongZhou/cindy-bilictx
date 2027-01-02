@@ -62,6 +62,7 @@
 | 大请求核验 | 当前任务的 `status.localRewrite` | 已授权且有效的本地视图中，`readback` 显示字段数、实际读取页数和耗时，`elapsedMs` 与 `budgetMs` 分别为处理至裁决发送返回的时间及开始时的剩余预算。媒体原件逐项比对后，`mediaCheck` 仅返回保留的媒体单元数和折叠的工具媒体结果数。均为插件侧观测，不能证明模型服务实际收到的内容。 |
 | 截图退出历史 | [engine.mjs](../src/compression/engine.mjs)、[store.mjs](../src/compression/store.mjs) | 本地引擎在外置长字段前记录已确认短历史的摘要值和长度。回到短历史时，只认最后一代中完整匹配的那个版本，逐项复核指纹、路由、策略、引擎选择与折叠范围。期间若新增折叠便失效。确认时只移除多余尾部的索引，不移除任何归档原文，不执行长视图的待提交摘要。Codex 和 Bili 仍按各自的历史规则处理缩短请求。 |
 | 确认 | [main.js](../plugin/main.js) 的 `confirmFold`、`bridge/confirm` | 裁决送出后才提交快照，提交成功后才发布视图和计入折叠次数。回执丢失时重问一次，由数据库返回第一次的结果。仍无结果则撤销视图，记为 `unconfirmed`。 |
+| 格式预检 | [submission.mjs](../src/compression/submission.mjs) 的 `inspectSubmission`、`bridge/inspect` | 本地引擎在回复 `pending` 前检查整批格式，无法使用时当场返回 `invalid` 和原因。正文只进入 Worker 内存。Bili 路径仍在下一次请求时校验。 |
 | 提交摘要 | [submission.mjs](../src/compression/submission.mjs)、[fold.mjs](../src/compression/fold.mjs) | 一个视图只接受一批。有效期是 `[0,60000)` 毫秒，Bili 路径在工具入口仍接受恰好 60,000 毫秒。 |
 | Codex 增量 | [main.js](../plugin/main.js) 的 `observeCodexDelta` | 工具授权仍按 60 秒检查。已接收的摘要遇到同路由增量可以在内存等候完整回放，最长从原视图起算 15 分钟。 |
 | Codex 服务器压缩 | [codex.mjs](../src/compression/codex.mjs)、[retrieve.mjs](../src/compression/retrieve.mjs) | 按保留的用户消息核对来源，只读检索至多 3 代旧块。旧块不参与新历史的改写和计费统计。 |

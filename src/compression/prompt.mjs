@@ -59,7 +59,8 @@ export function rangeLine(range, units) {
 const listed = 40;
 export function reminder({ decision, ranges, units, policy }) {
   const used = `${size(Math.round(decision.usage * policy.window))} tokens${policy.windowKnown ? `, ${Math.round(100 * decision.usage)}% of the window,` : ''}`;
-  const lead = decision.emergency ? 'The context is almost full. Do this before anything else:'
+  const lead = decision.overflow ? 'The context no longer fits. Do this before anything else:'
+    : decision.emergency ? 'The context is almost full. Do this before anything else:'
     : decision.pressure ? 'The context is close to its limit. Do this before the next step:' : 'Do this now, then continue with the task:';
   const shown = ranges.length > listed ? [...ranges].sort((a, b) => b.tokens - a.tokens).slice(0, listed).sort((a, b) => ranges.indexOf(a) - ranges.indexOf(b)) : ranges;
   return `About ${used} are in use. ${lead} submit one compress call that covers these ranges.

@@ -14,6 +14,16 @@ export function countTokens(text) {
   return wide + Math.ceil((text.length - wide) / 4);
 }
 
+// Counts of an older version cannot be compared with the ones of this version.
+export const estimatorVersion = 2;
+
+// Providers return reasoning encrypted, next to a short summary or to no text
+// at all. They still count all of it as input. `sealed` is the length of text
+// that the encrypted part stands for. It includes what the summary says, so the
+// larger one of the two counts, never their sum.
+export const sealedTokens = entry => Math.ceil((entry.sealed ?? 0) / 4);
+export const sizeOfUnit = entry => Math.max(countTokens(entry.text), sealedTokens(entry));
+
 // Images and files have no text to measure. This is only used for the size of
 // a request, never for savings.
 export const mediaTokens = 1600;

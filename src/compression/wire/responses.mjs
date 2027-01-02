@@ -1,4 +1,4 @@
-import { unit, resultContent, json, plainText, unsupported } from './shared.mjs';
+import { unit, resultContent, json, lengthOf, plainText, unsupported } from './shared.mjs';
 
 const textTypes = new Set(['input_text', 'output_text', 'text']);
 const calls = new Map([['function_call', 'arguments'], ['custom_tool_call', 'input'], ['local_shell_call', 'action'],
@@ -10,6 +10,10 @@ const roles = new Set(['system', 'developer', 'assistant', 'user']);
 const isMessage = item => roles.has(item?.role) && (item.type === undefined || item.type === 'message');
 // Codex sends its own compaction as an ordinary turn that ends with this prompt.
 const compactPrompt = 'You are performing a CONTEXT CHECKPOINT COMPACTION.';
+
+// Codex estimates its own encrypted reasoning like this: base64 without its
+// padding to bytes, less a fixed envelope (estimate_reasoning_length).
+const sealedLength = value => Math.max(0, Math.floor(lengthOf(value) * 3 / 4) - 650);
 
 function decodeMessage(message, item, units) {
   const role = ['system', 'developer'].includes(message.role) ? 'system' : message.role === 'assistant' ? 'assistant' : 'user';
@@ -29,7 +33,7 @@ function decodeItem(entry, item, units) {
   const type = entry?.type;
   if (type === 'reasoning') {
     const text = [...entry.summary ?? [], ...entry.content ?? []].map(part => part?.text).filter(Boolean).join('\n');
-    return units.push(unit(item, -1, 'assistant', 'reasoning', text, entry, { signed: true }));
+    return units.push(unit(item, -1, 'assistant', 'reasoning', text, entry, { signed: true, sealed: sealedLength(entry.encrypted_content) }));
   }
   if (calls.has(type) && entry.call_id) return units.push(unit(item, -1, 'assistant', 'call', json(entry[calls.get(type)]), entry,
     { callId: entry.call_id, name: entry.name ?? type }));

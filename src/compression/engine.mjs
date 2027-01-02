@@ -5,13 +5,13 @@ import { analyse, prefixDigests } from './history.mjs';
 import { activeBlocks, blockRanges, createView, fromRanges, messageRanges } from './project.mjs';
 import { gatewayLookup } from './lookup.mjs';
 import { cacheIdentity, checkpoint, codexHistory } from './codex.mjs';
-import { advance, afterFold, decide, effectiveTokens, freshCadence, resolvePolicy } from './policy.mjs';
+import { advance, afterFold, decide, effectiveTokens, freshCadence, overflows, resolvePolicy } from './policy.mjs';
 import { applySubmission, carriers, publicOutcome } from './fold.mjs';
 import { interruptedText, notice, outcomeText, reminder, remainderText, tagTexts, transportNote } from './prompt.mjs';
-import { parseSubmission, submissionKey } from './submission.mjs';
+import { inspectSubmission, parseSubmission, submissionKey } from './submission.mjs';
 import { restore, search } from './retrieve.mjs';
 import { fault, stateSchema } from './store.mjs';
-import { countTokens, digest } from './tokens.mjs';
+import { countTokens, digest, estimatorVersion, sizeOfUnit } from './tokens.mjs';
 import { echoedTags } from '../native/reply-tags.cjs';
 
 export const engineKind = 'local';
@@ -31,7 +31,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       canPrepareResponses: format === 'responses' && !unsupported, canPrepareOpenAIChat: format === 'openai' && !unsupported,
       canPrepareGoogle: format === 'google' && !unsupported };
     // Cindy shows the size of a complete Responses input that is sent as it is.
-    if (receipt.canPrepareResponses) receipt.inputTokens = frameTokens(decoded) + units.reduce((sum, entry) => sum + countTokens(entry.text), 0);
+    if (receipt.canPrepareResponses) receipt.inputTokens = frameTokens(decoded) + units.reduce((sum, entry) => sum + sizeOfUnit(entry), 0);
     return receipt;
   }
 
@@ -95,8 +95,11 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
     return { ...applySubmission({ entries, offered, history, blocks: session.blocks, policy, offer: session.offer, nextBlock, at: now() }), key };
   }
 
-  function measure(session, route, tokens) {
-    const sample = session?.route === route ? session.usage : undefined;
+  function measure(session, route, tokens, units) {
+    let sample = session?.route === route ? session.usage : undefined;
+    // An estimate from before encrypted reasoning was counted would make that
+    // reasoning look like new growth. The next receipt replaces the sample.
+    if (sample && sample.estimator !== estimatorVersion && units.some(entry => entry.sealed)) sample = undefined;
     if (!sample) return { tokens, source: 'estimate' };
     // A measured request corrects the estimate of the ones that build on it.
     return { tokens: Math.max(0, Math.round(sample.tokens + tokens - sample.estimate)), source: sample.request === session.last.request ? 'usage' : 'estimate' };
@@ -205,10 +208,11 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
         distilled: created.some(block => block.tier > 1) });
 
       const view = createView(history, blocks, policy);
-      const ranges = { 1: messageRanges(view, policy.minChars), 2: policy.tiers ? blockRanges(view, 1) : [], 3: policy.tiers ? blockRanges(view, 2) : [] };
+      const size = measure(session, route, plain.tokens, history.units), overflow = overflows(policy, size.tokens);
+      const minChars = overflow ? policy.overflowChars : policy.minChars;
+      const ranges = { 1: messageRanges(view, minChars), 2: policy.tiers ? blockRanges(view, 1) : [], 3: policy.tiers ? blockRanges(view, 2) : [] };
       const standingTokens = tier => view.active.reduce((sum, block) => block.tier === tier ? sum + block.summaryTokens : sum, 0);
-      const size = measure(session, route, plain.tokens);
-      let decision = decide(policy, cadence, { ...size, resume: outcome ? undefined : interrupted?.tier, pending: { 1: effectiveTokens(ranges[1], policy.minChars), 2: standingTokens(1), 3: standingTokens(2),
+      let decision = decide(policy, cadence, { ...size, resume: outcome ? undefined : interrupted?.tier, pending: { 1: effectiveTokens(ranges[1], minChars), 2: standingTokens(1), 3: standingTokens(2),
         counts: { 2: view.active.filter(block => block.tier === 1).length, 3: view.active.filter(block => block.tier === 2).length } } });
       if (renewTier && !decision.tier && ranges[renewTier]?.length && (session || decision.amount[1] >= policy.growth))
         decision = { ...decision, tier: renewTier, reason: 'gateway-loaded' };
@@ -272,9 +276,9 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       session: {
         binding, scope, generation, revision: (session?.revision ?? 0) + 1, units: history.units.length, digest: digests.at(-1),
         nextBlock: (session?.nextBlock ?? 1) + created.length, confirmed: digest(requestId + token), format: decoded.format, policy: policy.version, route, cadence,
-        offer: { nudged, selection, externalized, beforeLarge, codex: codexState, renewal: nudged && !lookup ? { tier: decision.tier, selection, resumed: resumed || undefined } : undefined, recovery,
+        offer: { nudged, overflow: decision.overflow || undefined, selection, externalized, beforeLarge, codex: codexState, renewal: nudged && !lookup ? { tier: decision.tier, selection, resumed: resumed || undefined } : undefined, recovery,
           ranges: offered.map(({ tier, startRef, endRef, first, last }) => ({ tier, startRef, endRef, first, last })) },
-        last: { request: requestId, estimate: sent.tokens, avoided: active.reduce((sum, block) => sum + block.originalTokens - block.carrierTokens, 0), cost },
+        last: { request: requestId, estimate: sent.tokens, estimator: estimatorVersion, avoided: active.reduce((sum, block) => sum + block.originalTokens - block.carrierTokens, 0), cost },
         usage: session?.route === route ? session.usage : undefined, economics: session?.economics, context,
         requests: (session?.requests ?? 0) + 1, kind: chat.kind ?? 'task', label: chat.label, model: typeof request.model === 'string' ? request.model.slice(0, 96) : undefined,
         created: session?.created ?? at, seen: at,
@@ -286,6 +290,13 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
       outcome: outcome ? { content: [{ type: 'text', text: JSON.stringify(publicOutcome(outcome)) }], isError: false } : null,
       view: { epoch, revision: (session?.revision ?? 0) + 1, units: history.units.length, accepts: !policy.requireNudge || nudged,
         noticeTier: nudged && !lookup && !resumed ? decision.tier : undefined, recoverable: nudged && !resumed }, confirm: token, usageRequestId: requestId };
+  }
+
+  // Says what makes a whole batch unusable, while the model can still correct
+  // it. Anything that only concerns single ranges is decided with the history.
+  function inspect({ content }) {
+    const { problem } = inspectSubmission(content, resolvePolicy(settings));
+    return problem ? { problem, retry: settings.requireNudge !== true } : {};
   }
 
   // The model has answered the notice of the confirmed view. Only this fact is
@@ -347,7 +358,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
           sum.spent += (replay * Math.max(0, (price.cacheWrite ?? price.input) - price.cacheRead) + summaries * price.output) / 1e6;
         }
       }
-      return { usage: { request: requestId, tokens: total, estimate: session.last.estimate }, economics: sum };
+      return { usage: { request: requestId, tokens: total, estimate: session.last.estimate, estimator: session.last.estimator }, economics: sum };
     });
   }
 
@@ -368,7 +379,7 @@ export function createEngine({ store, settings = {}, epoch = randomUUID(), now =
   }
 
   return {
-    epoch, prepare, submitted, confirm, retrieve, settle, overview,
+    epoch, prepare, inspect, submitted, confirm, retrieve, settle, overview,
     cancel: ({ requestId }) => drafts.delete(requestId),
     // Drops unconfirmed work of one conversation when its engine changes.
     release({ scopes }) { for (const draft of [...drafts.values()]) if (scopes.includes(draft.scope)) drafts.delete(draft.requestId); return true; },
